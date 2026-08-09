@@ -14,6 +14,7 @@ from main import (
     update_announcement_timer,
 )
 from models import Cache, Event
+from text import no_upcoming_events_message
 
 
 class TestRemoveJobIfExists:
@@ -423,7 +424,7 @@ class TestGetRaveMessage:
         ):
             message = await get_rave_message(context)
 
-        assert message is not None
+        assert no_upcoming_events_message in message
         mock_update_cache.assert_not_awaited()
 
     @pytest.mark.asyncio
