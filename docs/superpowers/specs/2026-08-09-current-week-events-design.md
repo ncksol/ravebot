@@ -84,9 +84,13 @@ the calendar integration boundary and avoids changes to downstream consumers.
 
 - Teamup request and JSON failures keep returning `None`, preserving the last
   good cache.
-- An invalid `CALENDAR_TIMEZONE` raises `ZoneInfoNotFoundError` while the date
-  range is calculated. `get_events()` catches that specific error, logs the
-  invalid configuration, returns `None`, and does not call Teamup.
+- An invalid `CALENDAR_TIMEZONE` causes `ZoneInfo()` to raise one of:
+  - `ZoneInfoNotFoundError` for an unknown timezone key.
+  - `ValueError` for an empty or malformed key.
+  - `TypeError` for a non-string value (e.g. `None`).
+
+  `get_events()` catches all three, logs the invalid configuration, returns
+  `None`, and does not call Teamup.
 - A valid empty Teamup response remains `[]`, allowing the cache to represent
   a week with no remaining events.
 - Individual malformed events continue to be logged and skipped.
@@ -101,7 +105,11 @@ Add focused tests in `apps/bot/tests/test_events_calendar.py` for:
 - A UTC instant that falls on the next date in `Europe/London`, proving that
   the configured timezone controls the window.
 - `get_events()` sending the helper's inclusive start and end dates to Teamup.
-- An invalid calendar timezone returning `None` without making an HTTP request.
+- An invalid calendar timezone (`"Invalid/Timezone"`) returning `None` without
+  making an HTTP request.
+- An empty-string timezone and a `None` timezone (parameterized) each
+  returning `None` without making an HTTP request, exercising `ValueError` and
+  `TypeError` respectively.
 
 Existing calendar and cache tests should continue to pass unchanged except for
 any request assertion updated to reflect the new range.

@@ -12,6 +12,18 @@ from settings import CalendarConfiguration
 def _get_current_week_range(
     now: datetime.datetime | None = None,
 ) -> tuple[datetime.date, datetime.date]:
+    """Return the (today, this_sunday) date range using the configured timezone.
+
+    The range is inclusive: start is the local date of *now* (or today when
+    *now* is ``None``) and end is the following Sunday (or today when today is
+    already Sunday).
+
+    Raises:
+        ValueError: if *now* is a naive datetime (no tzinfo / utcoffset).
+        ZoneInfoNotFoundError, ValueError, TypeError: propagated from
+            ``ZoneInfo()`` when the timezone key is invalid; callers should
+            catch these and treat them as a configuration error.
+    """
     timezone = ZoneInfo(CalendarConfiguration.timezone)
     if now is None:
         local_date = datetime.datetime.now(timezone).date()
@@ -54,10 +66,9 @@ def get_events() -> "list[Event] | None":
 
     try:
         start_date, end_date = _get_current_week_range()
-    except ZoneInfoNotFoundError as e:
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as e:
         logger.error(
-            f"Invalid calendar timezone "
-            f"'{CalendarConfiguration.timezone}': {e}"
+            f"Invalid calendar timezone '{CalendarConfiguration.timezone}': {e}"
         )
         return None
 

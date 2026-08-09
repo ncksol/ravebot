@@ -16,23 +16,17 @@ class TestCurrentWeekRange:
         ("now", "expected_start", "expected_end"),
         [
             (
-                datetime.datetime(
-                    2026, 8, 3, 12, tzinfo=datetime.timezone.utc
-                ),
+                datetime.datetime(2026, 8, 3, 12, tzinfo=datetime.timezone.utc),
                 datetime.date(2026, 8, 3),
                 datetime.date(2026, 8, 9),
             ),
             (
-                datetime.datetime(
-                    2026, 8, 5, 12, tzinfo=datetime.timezone.utc
-                ),
+                datetime.datetime(2026, 8, 5, 12, tzinfo=datetime.timezone.utc),
                 datetime.date(2026, 8, 5),
                 datetime.date(2026, 8, 9),
             ),
             (
-                datetime.datetime(
-                    2026, 8, 9, 12, tzinfo=datetime.timezone.utc
-                ),
+                datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
                 datetime.date(2026, 8, 9),
                 datetime.date(2026, 8, 9),
             ),
@@ -50,9 +44,7 @@ class TestCurrentWeekRange:
         assert result == (expected_start, expected_end)
 
     def test_current_week_range_uses_calendar_timezone(self):
-        now = datetime.datetime(
-            2026, 8, 9, 23, 30, tzinfo=datetime.timezone.utc
-        )
+        now = datetime.datetime(2026, 8, 9, 23, 30, tzinfo=datetime.timezone.utc)
 
         with patch(
             "events_calendar.CalendarConfiguration.timezone",
@@ -150,6 +142,24 @@ class TestGetEvents:
         with patch(
             "events_calendar.CalendarConfiguration.timezone",
             "Invalid/Timezone",
+        ):
+            result = get_events()
+
+        assert result is None
+        mock_get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad_tz",
+        [
+            pytest.param("", id="empty-string"),
+            pytest.param(None, id="none"),
+        ],
+    )
+    @patch("events_calendar.requests.get")
+    def test_get_events_invalid_timezone_value_or_type(self, mock_get, bad_tz):
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            bad_tz,
         ):
             result = get_events()
 

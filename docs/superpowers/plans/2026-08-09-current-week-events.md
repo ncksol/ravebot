@@ -210,6 +210,14 @@ def get_events() -> "list[Event] | None":
             f"'{CalendarConfiguration.timezone}': {e}"
         )
         return None
+```
+
+**User-approved change:** The original plan caught only `ZoneInfoNotFoundError`.
+The final review found that `ZoneInfo()` also raises `ValueError` for an empty
+or malformed key and `TypeError` for a non-string value. The user approved
+broadening the clause to `except (ZoneInfoNotFoundError, ValueError, TypeError)`.
+The implemented code uses that tuple; the code block above is retained for
+historical reference.
 
     api_url = (
         f"{CalendarConfiguration.api_url}/events?"
@@ -229,7 +237,8 @@ Run:
 pytest tests\test_events_calendar.py -k "current_week_range or uses_current_week_range or invalid_timezone" -v
 ```
 
-Expected: `7 passed`, including the three parameterized weekday cases.
+Expected: `9 passed`, including the three parameterized weekday cases and the
+two new `invalid_timezone_value_or_type` parameterized cases.
 
 - [ ] **Step 5: Run the complete calendar test module**
 
@@ -239,7 +248,7 @@ Run:
 pytest tests\test_events_calendar.py -v
 ```
 
-Expected: `15 passed`.
+Expected: `17 passed`.
 
 - [ ] **Step 6: Verify the cache-preservation regression test**
 
