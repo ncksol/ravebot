@@ -4,6 +4,7 @@ import os
 from collections import defaultdict
 from collections.abc import Mapping
 import threading
+from zoneinfo import ZoneInfoNotFoundError
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, TelegramError
@@ -25,6 +26,7 @@ from dice import process_dice_event
 from models import Cache
 from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration
 from events_calendar import (
+    get_calendar_date,
     get_calendar_link,
     get_events,
     create_calendar_event,
@@ -743,17 +745,25 @@ async def clean_up_old_announcement(
         logger.warning(f"Failed to delete old announcement: {e.message}")
 
 
+def _cache_needs_refresh(cache: Cache | None) -> bool:
+    if cache is None:
+        return True
+    if cache.last_update.tzinfo is None or cache.last_update.utcoffset() is None:
+        return True
+    try:
+        return get_calendar_date(cache.last_update) != get_calendar_date()
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return True
+
+
 async def get_rave_message(context: ContextTypes.DEFAULT_TYPE):
-    cache = context.chat_data.get("cache", Cache(datetime.datetime.now(), []))
-    if (
-        not cache.events
-        or (datetime.datetime.now().date() - cache.last_update.date()).days >= 1
-    ):
+    cache = context.chat_data.get("cache")
+    if _cache_needs_refresh(cache):
         await update_cache(context)
         cache = context.chat_data.get("cache", cache)
 
     message = upcoming_events_header
-    if not cache.events:
+    if cache is None or not cache.events:
         message += no_upcoming_events_message
     else:
         for event in cache.events:
@@ -767,7 +777,9 @@ async def update_cache(context: ContextTypes.DEFAULT_TYPE):
     if events is None:
         logger.warning("API failure, keeping existing cache")
         return
-    cache = context.chat_data.get("cache", Cache(datetime.datetime.now(), []))
+    cache = context.chat_data.get("cache")
+    if cache is None:
+        cache = Cache(datetime.datetime.now(datetime.timezone.utc), [])
     cache.update(events)
     context.chat_data["cache"] = cache
     logger.info(f"Cache updated with {len(events)} events")
