@@ -3,6 +3,7 @@ from unittest.mock import patch, MagicMock
 import datetime
 from events_calendar import (
     _get_current_week_range,
+    get_calendar_date,
     get_events,
     search_event,
     create_calendar_event,
@@ -52,6 +53,36 @@ class TestCurrentWeekRange:
         ):
             result = _get_current_week_range(now)
 
+        assert result == (
+            datetime.date(2026, 8, 10),
+            datetime.date(2026, 8, 16),
+        )
+
+    def test_production_clock_uses_calendar_timezone(self):
+        class FrozenDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(
+                    2026,
+                    8,
+                    9,
+                    23,
+                    30,
+                    tzinfo=datetime.timezone.utc,
+                )
+                return current if tz is None else current.astimezone(tz)
+
+        with (
+            patch("events_calendar.datetime.datetime", FrozenDateTime),
+            patch(
+                "events_calendar.CalendarConfiguration.timezone",
+                "Europe/London",
+            ),
+        ):
+            local_date = get_calendar_date()
+            result = _get_current_week_range()
+
+        assert local_date == datetime.date(2026, 8, 10)
         assert result == (
             datetime.date(2026, 8, 10),
             datetime.date(2026, 8, 16),

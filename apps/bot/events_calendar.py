@@ -9,6 +9,18 @@ from models import Event
 from settings import CalendarConfiguration
 
 
+def get_calendar_date(
+    now: datetime.datetime | None = None,
+) -> datetime.date:
+    """Return the date of an aware instant in the configured calendar timezone."""
+    timezone = ZoneInfo(CalendarConfiguration.timezone)
+    if now is None:
+        return datetime.datetime.now(timezone).date()
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now.astimezone(timezone).date()
+
+
 def _get_current_week_range(
     now: datetime.datetime | None = None,
 ) -> tuple[datetime.date, datetime.date]:
@@ -24,14 +36,7 @@ def _get_current_week_range(
             ``ZoneInfo()`` when the timezone key is invalid; callers should
             catch these and treat them as a configuration error.
     """
-    timezone = ZoneInfo(CalendarConfiguration.timezone)
-    if now is None:
-        local_date = datetime.datetime.now(timezone).date()
-    else:
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("now must be timezone-aware")
-        local_date = now.astimezone(timezone).date()
-
+    local_date = get_calendar_date(now)
     sunday = local_date + datetime.timedelta(days=6 - local_date.weekday())
     return local_date, sunday
 
