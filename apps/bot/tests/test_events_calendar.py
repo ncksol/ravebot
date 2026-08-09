@@ -2,12 +2,101 @@ import pytest
 from unittest.mock import patch, MagicMock
 import datetime
 from events_calendar import (
+    _get_current_week_range,
+    get_calendar_date,
     get_events,
     search_event,
     create_calendar_event,
     get_calendar_link,
 )
 from models import Event
+
+
+class TestCurrentWeekRange:
+    @pytest.mark.parametrize(
+        ("now", "expected_start", "expected_end"),
+        [
+            (
+                datetime.datetime(2026, 8, 3, 12, tzinfo=datetime.timezone.utc),
+                datetime.date(2026, 8, 3),
+                datetime.date(2026, 8, 9),
+            ),
+            (
+                datetime.datetime(2026, 8, 5, 12, tzinfo=datetime.timezone.utc),
+                datetime.date(2026, 8, 5),
+                datetime.date(2026, 8, 9),
+            ),
+            (
+                datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+                datetime.date(2026, 8, 9),
+                datetime.date(2026, 8, 9),
+            ),
+        ],
+    )
+    def test_current_week_range_stops_on_sunday(
+        self, now, expected_start, expected_end
+    ):
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            "Europe/London",
+        ):
+            result = _get_current_week_range(now)
+
+        assert result == (expected_start, expected_end)
+
+    def test_current_week_range_uses_calendar_timezone(self):
+        now = datetime.datetime(2026, 8, 9, 23, 30, tzinfo=datetime.timezone.utc)
+
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            "Europe/London",
+        ):
+            result = _get_current_week_range(now)
+
+        assert result == (
+            datetime.date(2026, 8, 10),
+            datetime.date(2026, 8, 16),
+        )
+
+    def test_production_clock_uses_calendar_timezone(self):
+        class FrozenDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(
+                    2026,
+                    8,
+                    9,
+                    23,
+                    30,
+                    tzinfo=datetime.timezone.utc,
+                )
+                return current if tz is None else current.astimezone(tz)
+
+        with (
+            patch("events_calendar.datetime.datetime", FrozenDateTime),
+            patch(
+                "events_calendar.CalendarConfiguration.timezone",
+                "Europe/London",
+            ),
+        ):
+            local_date = get_calendar_date()
+            result = _get_current_week_range()
+
+        assert local_date == datetime.date(2026, 8, 10)
+        assert result == (
+            datetime.date(2026, 8, 10),
+            datetime.date(2026, 8, 16),
+        )
+
+    def test_current_week_range_rejects_naive_now(self):
+        now = datetime.datetime(2026, 8, 5, 12)
+
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            "Europe/London",
+        ):
+            with pytest.raises(ValueError, match="timezone-aware"):
+                _get_current_week_range(now)
 
 
 class TestGetEvents:
@@ -58,6 +147,55 @@ class TestGetEvents:
         events = get_events()
 
         assert len(events) == 0
+
+    @patch("events_calendar._get_current_week_range")
+    @patch("events_calendar.requests.get")
+    def test_get_events_uses_current_week_range(
+        self, mock_get, mock_get_current_week_range
+    ):
+        mock_get_current_week_range.return_value = (
+            datetime.date(2026, 8, 5),
+            datetime.date(2026, 8, 9),
+        )
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"events": []}
+        mock_get.return_value = mock_response
+
+        result = get_events()
+
+        assert result == []
+        assert mock_get.call_args.args[0].endswith(
+            "/events?startDate=2026-08-05&endDate=2026-08-09"
+        )
+
+    @patch("events_calendar.requests.get")
+    def test_get_events_invalid_timezone(self, mock_get):
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            "Invalid/Timezone",
+        ):
+            result = get_events()
+
+        assert result is None
+        mock_get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad_tz",
+        [
+            pytest.param("", id="empty-string"),
+            pytest.param(None, id="none"),
+        ],
+    )
+    @patch("events_calendar.requests.get")
+    def test_get_events_invalid_timezone_value_or_type(self, mock_get, bad_tz):
+        with patch(
+            "events_calendar.CalendarConfiguration.timezone",
+            bad_tz,
+        ):
+            result = get_events()
+
+        assert result is None
+        mock_get.assert_not_called()
 
 
 class TestSearchEvent:

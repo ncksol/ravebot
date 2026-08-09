@@ -14,6 +14,7 @@ from main import (
     update_announcement_timer,
 )
 from models import Cache, Event
+from text import no_upcoming_events_message
 
 
 class TestRemoveJobIfExists:
@@ -367,20 +368,13 @@ class TestUpdateCache:
 
         assert context.chat_data["cache"] is existing_cache
         assert context.chat_data["cache"].events == []
-        assert (
-            context.chat_data["cache"].last_update.date()
-            == datetime.datetime.now().date()
-        )
+        assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
 
 
 class TestGetRaveMessage:
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
-    @patch("main.get_events")
-    async def test_get_rave_message_with_events(
-        self, mock_get_events, mock_update_cache
-    ):
-        """Test getting rave message with events"""
+    async def test_get_rave_message_with_events(self, mock_update_cache):
         events = [
             Event(
                 title="Event 1",
@@ -391,40 +385,145 @@ class TestGetRaveMessage:
                 description="Description 1",
             )
         ]
-
         context = MagicMock()
-        cache = Cache(datetime.datetime.now(), events)
+        cache = Cache(
+            datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+            events,
+        )
         context.chat_data = {"cache": cache}
 
-        message = await get_rave_message(context)
+        with patch(
+            "main.get_calendar_date",
+            side_effect=[
+                datetime.date(2026, 8, 9),
+                datetime.date(2026, 8, 9),
+            ],
+        ):
+            message = await get_rave_message(context)
 
         assert "Event 1" in message
         assert "Venue 1" in message
+        mock_update_cache.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
-    async def test_get_rave_message_no_events(self, mock_update_cache):
-        """Test getting rave message with no events"""
+    async def test_get_rave_message_keeps_fresh_empty_cache(self, mock_update_cache):
         context = MagicMock()
-        cache = Cache(datetime.datetime.now(), [])
+        cache = Cache(
+            datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+            [],
+        )
         context.chat_data = {"cache": cache}
+
+        with patch(
+            "main.get_calendar_date",
+            side_effect=[
+                datetime.date(2026, 8, 9),
+                datetime.date(2026, 8, 9),
+            ],
+        ):
+            message = await get_rave_message(context)
+
+        assert no_upcoming_events_message in message
+        mock_update_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_refreshes_missing_cache(self, mock_update_cache):
+        context = MagicMock()
+        context.chat_data = {}
 
         message = await get_rave_message(context)
 
         assert message is not None
+        mock_update_cache.assert_awaited_once_with(context)
 
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
-    async def test_get_rave_message_outdated_cache(self, mock_update_cache):
-        """Test getting rave message with outdated cache"""
-        old_date = datetime.datetime.now() - datetime.timedelta(days=2)
+    async def test_get_rave_message_refreshes_legacy_naive_cache(
+        self, mock_update_cache
+    ):
         context = MagicMock()
-        cache = Cache(old_date, [])
+        cache = Cache(datetime.datetime(2026, 8, 9, 12), [])
         context.chat_data = {"cache": cache}
 
-        message = await get_rave_message(context)
+        await get_rave_message(context)
 
-        mock_update_cache.assert_called_once_with(context)
+        mock_update_cache.assert_awaited_once_with(context)
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_refreshes_when_calendar_timezone_enters_new_day(
+        self, mock_update_cache
+    ):
+        class FrozenDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = cls(
+                    2026,
+                    8,
+                    9,
+                    23,
+                    30,
+                    tzinfo=datetime.timezone.utc,
+                )
+                return current if tz is None else current.astimezone(tz)
+
+        event = Event(
+            title="Sunday Event",
+            start_time="2026-08-09T20:00:00",
+            end_time="2026-08-09T23:00:00",
+            location="Venue",
+            url="https://example.com/sunday",
+            description="Description",
+        )
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(
+                2026,
+                8,
+                9,
+                22,
+                30,
+                tzinfo=datetime.timezone.utc,
+            ),
+            [event],
+        )
+        context.chat_data = {"cache": cache}
+
+        with (
+            patch("events_calendar.datetime.datetime", FrozenDateTime),
+            patch(
+                "events_calendar.CalendarConfiguration.timezone",
+                "Europe/London",
+            ),
+        ):
+            await get_rave_message(context)
+
+        mock_update_cache.assert_awaited_once_with(context)
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_refreshes_outdated_aware_cache(
+        self, mock_update_cache
+    ):
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(2026, 8, 8, 12, tzinfo=datetime.timezone.utc),
+            [],
+        )
+        context.chat_data = {"cache": cache}
+
+        with patch(
+            "main.get_calendar_date",
+            side_effect=[
+                datetime.date(2026, 8, 8),
+                datetime.date(2026, 8, 9),
+            ],
+        ):
+            await get_rave_message(context)
+
+        mock_update_cache.assert_awaited_once_with(context)
 
 
 class TestIsOldCommand:
