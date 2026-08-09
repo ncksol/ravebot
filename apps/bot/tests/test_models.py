@@ -67,7 +67,15 @@ class TestCache:
 
     def test_cache_update(self):
         """Test Cache update method"""
-        old_time = datetime.datetime(2024, 1, 1, 12, 0, 0)
+        old_time = datetime.datetime(
+            2024,
+            1,
+            1,
+            12,
+            0,
+            0,
+            tzinfo=datetime.timezone.utc,
+        )
         cache = Cache(old_time, [])
 
         new_events = [
@@ -85,3 +93,4 @@ class TestCache:
 
         assert cache.events == new_events
         assert cache.last_update > old_time
+        assert cache.last_update.tzinfo is datetime.timezone.utc

@@ -30,5 +30,5 @@ class Cache:
         self.events = events
 
     def update(self, events: list[Event]):
-        self.last_update = datetime.datetime.now()
+        self.last_update = datetime.datetime.now(datetime.timezone.utc)
         self.events = events
