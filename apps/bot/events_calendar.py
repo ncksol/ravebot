@@ -2,10 +2,26 @@ import datetime
 import requests
 import urllib.parse
 from dateutil import parser
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from utils import cut_string, logger
 from models import Event
 from settings import CalendarConfiguration
+
+
+def _get_current_week_range(
+    now: datetime.datetime | None = None,
+) -> tuple[datetime.date, datetime.date]:
+    timezone = ZoneInfo(CalendarConfiguration.timezone)
+    if now is None:
+        local_date = datetime.datetime.now(timezone).date()
+    else:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        local_date = now.astimezone(timezone).date()
+
+    sunday = local_date + datetime.timedelta(days=6 - local_date.weekday())
+    return local_date, sunday
 
 
 def _parse_event(data: dict) -> Event:
@@ -36,8 +52,20 @@ def get_events() -> "list[Event] | None":
     api_key = CalendarConfiguration.api_key
     headers = {"TeamUp-Token": api_key}
 
-    today = datetime.date.today()
-    api_url = f'{CalendarConfiguration.api_url}/events?startDate={today.strftime("%Y-%m-%d")}&endDate={(today + datetime.timedelta(6)).strftime("%Y-%m-%d")}'
+    try:
+        start_date, end_date = _get_current_week_range()
+    except ZoneInfoNotFoundError as e:
+        logger.error(
+            f"Invalid calendar timezone "
+            f"'{CalendarConfiguration.timezone}': {e}"
+        )
+        return None
+
+    api_url = (
+        f"{CalendarConfiguration.api_url}/events?"
+        f"startDate={start_date.strftime('%Y-%m-%d')}&"
+        f"endDate={end_date.strftime('%Y-%m-%d')}"
+    )
 
     try:
         r = requests.get(api_url, headers=headers, timeout=30)
