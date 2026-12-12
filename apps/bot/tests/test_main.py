@@ -370,6 +370,31 @@ class TestUpdateCache:
         assert context.chat_data["cache"].events == []
         assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{}, {"events": None}, {"events": []}])
+    @patch("events_calendar.requests.get")
+    async def test_invalid_envelope_preserves_cache(self, mock_get, body):
+        event = Event(
+            title="Existing Event",
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location="Existing Venue",
+            url="https://example.com/existing",
+            description="Existing description",
+        )
+        previous_timestamp = datetime.datetime(2024, 1, 1)
+        cache = Cache(previous_timestamp, [event])
+        mock_get.return_value.json.return_value = body
+        context = MagicMock()
+        context.chat_data = {"cache": cache}
+
+        await update_cache(context)
+
+        malformed = body != {"events": []}
+        assert context.chat_data["cache"] is cache
+        assert cache.events == ([event] if malformed else [])
+        assert (cache.last_update == previous_timestamp) is malformed
+
 
 class TestGetRaveMessage:
     @pytest.mark.asyncio

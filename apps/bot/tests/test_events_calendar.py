@@ -6,6 +6,7 @@ from unittest.mock import patch, MagicMock
 import datetime
 from events_calendar import (
     _get_current_week_range,
+    _parse_event,
     _redact_secrets,
     get_calendar_date,
     get_events,
@@ -14,6 +15,20 @@ from events_calendar import (
     get_calendar_link,
 )
 from models import Event
+
+ROW = {"id": "7", "start_dt": "2024-01-15T20:00:00", "end_dt": "2024-01-15T23:00:00"}
+MISSING = object()
+INVALID_ENVELOPES = [None, [], {}, {"events": None}, {"events": {}}]
+
+
+def _row(**changes):
+    row = dict(ROW)
+    for key, value in changes.items():
+        if value is MISSING:
+            row.pop(key, None)
+        else:
+            row[key] = value
+    return row
 
 
 @pytest.fixture
@@ -77,6 +92,60 @@ class TestRedactSecrets:
             result = _redact_secrets("unit-key-long unit-key public-reader")
 
         assert result == "[REDACTED] [REDACTED] public-reader"
+
+
+class TestParseEvent:
+    @pytest.mark.parametrize("text", [None, 7])
+    @pytest.mark.parametrize("custom", [None, ["x"], {"url": ["x"]}])
+    def test_parse_event_nullable_text(self, custom, text):
+        parsed = _parse_event(
+            _row(custom=custom, title=text, location=text, notes=text)
+        )
+
+        assert (parsed.title, parsed.location, parsed.description, parsed.url) == (
+            "",
+            "",
+            "",
+            "",
+        )
+
+    @pytest.mark.parametrize(
+        "bad_row",
+        [
+            None,
+            "row",
+            [ROW],
+            _row(start_dt=MISSING),
+            _row(end_dt=MISSING),
+            _row(start_dt=""),
+            _row(end_dt=""),
+            _row(start_dt=None),
+            _row(end_dt=None),
+            _row(start_dt=7),
+            _row(end_dt=7),
+        ],
+    )
+    def test_parse_event_invalid_dates(self, bad_row):
+        with pytest.raises(ValueError):
+            _parse_event(bad_row)
+
+    @pytest.mark.parametrize(
+        ("raw_id", "expected"),
+        [
+            (MISSING, ""),
+            (None, ""),
+            ("", ""),
+            (True, ""),
+            ([], ""),
+            (0, "0"),
+            (7, "7"),
+            ("007", "007"),
+        ],
+    )
+    def test_parse_event_id_types(self, raw_id, expected):
+        parsed = _parse_event(_row(id=raw_id))
+
+        assert parsed.event_id == expected
 
 
 class TestCurrentWeekRange:
@@ -292,6 +361,35 @@ class TestGetEvents:
         assert get_events() == []
         _assert_redacted(mock_error)
 
+    @pytest.mark.parametrize("body", INVALID_ENVELOPES)
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_invalid_events_envelope(self, mock_get, mock_error, body):
+        mock_get.return_value.json.return_value = body
+
+        assert get_events() is None
+        mock_error.assert_called()
+        assert search_event(_sample_event()) is None
+
+    @patch("events_calendar.logger.warning")
+    @patch("events_calendar.requests.get")
+    def test_skips_bad_items(self, mock_get, mock_warning):
+        mock_get.return_value.json.return_value = {
+            "events": [None, _row(start_dt=7), _row(end_dt="invalid"), ROW]
+        }
+
+        assert [e.event_id for e in get_events()] == ["7"]
+        mock_warning.assert_called()
+
+    @patch("events_calendar._parse_event")
+    @patch("events_calendar.requests.get")
+    def test_skips_date_overflow(self, mock_get, mock_parse_event):
+        event = _sample_event()
+        mock_parse_event.side_effect = [OverflowError("date overflow"), event]
+        mock_get.return_value.json.return_value = {"events": [ROW, ROW]}
+
+        assert get_events() == [event]
+
 
 class TestSearchEvent:
     @patch("events_calendar.requests.get")
@@ -366,6 +464,22 @@ class TestSearchEvent:
         mock_response.json.assert_not_called()
         _assert_redacted(mock_error)
 
+    @pytest.mark.parametrize("has_good_row", [False, True])
+    @patch("events_calendar.requests.get")
+    def test_search_skips_idless_matches(self, mock_get, has_good_row):
+        rows = [_row(id=MISSING)] + ([ROW] if has_good_row else [])
+        mock_get.return_value.json.return_value = {"events": rows}
+
+        with patch(
+            "events_calendar.CalendarConfiguration.reader_url",
+            "https://teamup.com/public",
+        ):
+            result = search_event(_sample_event())
+
+        assert result == (
+            "https://teamup.com/public/events/7" if has_good_row else None
+        )
+
 
 class TestCreateCalendarEvent:
     @patch("events_calendar.requests.post")
@@ -422,6 +536,23 @@ class TestCreateCalendarEvent:
 
         assert create_calendar_event(_sample_event()) is False
         _assert_redacted(mock_error)
+
+    @patch("events_calendar.requests.post")
+    def test_create_calendar_event_null_text(self, mock_post):
+        event = Event(
+            title=None,
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location=None,
+            url=None,
+            description=None,
+        )
+        mock_post.return_value.status_code = 201
+
+        assert create_calendar_event(event) is True
+        payload = mock_post.call_args.kwargs["json"]
+        assert [payload[k] for k in ("title", "location", "notes")] == ["", "", ""]
+        assert payload["custom"] == {"url": ""}
 
 
 class TestGetCalendarLink:

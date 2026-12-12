@@ -36,7 +36,9 @@ handler.setFormatter(formatter)
 logger.addHandler(handler)
 
 
-def cut_string(string: str, length: int):
+def cut_string(string: str | None, length: int) -> str:
+    if string is None:
+        return ""
     if len(string) > length:
         string = string[: length - 3] + "..."
     return string

@@ -24,6 +24,9 @@ class TestCutString:
         result = cut_string("", 10)
         assert result == ""
 
+    def test_cut_string_none(self):
+        assert cut_string(None, 10) == ""
+
 
 class TestGetName:
     def test_get_name_with_last_name(self):
