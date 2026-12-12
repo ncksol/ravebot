@@ -165,6 +165,7 @@ def command_update(
     *,
     mentions=(),
     text_mentions=(),
+    codes=(),
     reply=None,
     chat=None,
     from_user=ADMIN,
@@ -178,6 +179,7 @@ def command_update(
         entity(MessageEntity.TEXT_MENTION, text, label, user)
         for label, user in text_mentions
     ]
+    entities += [entity(MessageEntity.CODE, text, fragment) for fragment in codes]
     entities.sort(key=lambda item: item.offset)
     message = make_message(
         message_id=500,
@@ -552,28 +554,147 @@ class TestResolveTarget:
     def reply_from(self, user, message_id=200, **kwargs):
         return make_message(message_id=message_id, from_user=user, text="hi", **kwargs)
 
-    def test_text_mention_beats_handle_and_reply(self):
+    def test_text_mention_resolves_without_handle_lookup(self):
         target = make_user(30, "Zoë", "Mentioned")
-        text = "/kick 🙂 Zoë @guest"
-        update = command_update(
-            text,
-            mentions=["@guest"],
-            text_mentions=[("Zoë", target)],
-            reply=self.reply_from(MEMBER_A),
-        )
+        update = command_update("/kick 🙂 Zoë", text_mentions=[("Zoë", target)])
+
+        assert self.resolve(update) == Resolved(30, "Zoë Mentioned", None)
+
+    def test_mixed_case_handle_resolves(self):
+        update = command_update("/kick 🎉 @GuEsT", mentions=["@GuEsT"])
 
         result = self.resolve(
             update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
         )
 
-        assert result == Resolved(30, "Zoë Mentioned", None)
+        assert result == Resolved(7, "G", "guest")
 
-    def test_mixed_case_handle_beats_reply(self):
-        update = command_update(
-            "/kick 🎉 @GuEsT",
-            mentions=["@GuEsT"],
-            reply=self.reply_from(MEMBER_A),
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(text="/kick @guest", codes=["@guest"]),
+            dict(text="/kick spam"),
+            dict(text="/kick@ravebot Alice"),
+            dict(text="/kick 🙂"),
+        ],
+        ids=["code-handle", "plain-word", "addressed-name", "emoji"],
+    )
+    def test_argument_text_never_falls_back_to_reply(self, kwargs):
+        update = command_update(**kwargs, reply=self.reply_from(MEMBER_A))
+
+        result = self.resolve(
+            update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
         )
+
+        assert result is Failure.NOT_FOUND
+
+    @pytest.mark.parametrize("text", ["/kick", "/kick@ravebot", "/kick  \n "])
+    def test_bare_command_falls_back_to_reply(self, text):
+        update = command_update(text, reply=self.reply_from(MEMBER_A))
+
+        assert self.resolve(update) == Resolved(20, "Alice A", None)
+
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            (
+                dict(text="/kick @alice @guest", mentions=["@alice", "@guest"]),
+                Failure.AMBIGUOUS,
+            ),
+            (
+                dict(
+                    text="/kick @guest Zoë",
+                    mentions=["@guest"],
+                    text_mentions=[("Zoë", make_user(30, "Zoë", None))],
+                ),
+                Failure.AMBIGUOUS,
+            ),
+            (
+                dict(
+                    text="/kick Zoë Bob",
+                    text_mentions=[
+                        ("Zoë", make_user(30, "Zoë", None)),
+                        ("Bob", make_user(31, "Bob", None)),
+                    ],
+                ),
+                Failure.AMBIGUOUS,
+            ),
+            (
+                dict(text="/kick @guest @nobody", mentions=["@guest", "@nobody"]),
+                Failure.NOT_FOUND,
+            ),
+            (
+                dict(text="/kick @guest @GUEST", mentions=["@guest", "@GUEST"]),
+                Resolved(7, "G", "guest"),
+            ),
+            (
+                dict(
+                    text="/kick @guest First",
+                    mentions=["@guest"],
+                    text_mentions=[("First", GUEST)],
+                ),
+                Resolved(7, "G", "guest"),
+            ),
+        ],
+        ids=[
+            "two-handles",
+            "handle-and-text-mention",
+            "two-text-mentions",
+            "one-unknown-handle",
+            "same-user-twice",
+            "handle-and-text-mention-same-user",
+        ],
+    )
+    def test_several_mentions_must_name_one_user(self, kwargs, expected):
+        chat_data = {
+            KNOWN_MEMBERS_KEY: {
+                "guest": {"user_id": 7, "name": "G"},
+                "alice": {"user_id": 20, "name": "Alice A"},
+            }
+        }
+
+        assert self.resolve(command_update(**kwargs), chat_data) == expected
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(text="/kick thanks @alice", mentions=["@alice"]),
+            dict(text="/kick thanks Alice", text_mentions=[("Alice", MEMBER_A)]),
+        ],
+        ids=["handle", "text-mention"],
+    )
+    def test_mention_conflicting_with_reply_is_ambiguous(self, kwargs):
+        spammer = make_user(66, "Spam", "Mer", username="spammer")
+        update = command_update(**kwargs, reply=self.reply_from(spammer))
+
+        result = self.resolve(
+            update, {KNOWN_MEMBERS_KEY: {"alice": {"user_id": 20, "name": "Alice A"}}}
+        )
+
+        assert result is Failure.AMBIGUOUS
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            make_message(message_id=200, from_user=GUEST, text="hi"),
+            make_message(
+                message_id=200,
+                from_user=MEMBER_A,
+                forum_topic_created=ForumTopicCreated("Topic", 0x6FB9F0),
+                message_thread_id=200,
+                is_topic_message=True,
+            ),
+            make_message(
+                message_id=200,
+                from_user=User(id=777000, first_name="Telegram", is_bot=False),
+                sender_chat=make_chat(-100999, ChatType.CHANNEL),
+                text="hi",
+            ),
+        ],
+        ids=["same-user", "topic-root", "channel-post"],
+    )
+    def test_mention_with_agreeing_or_unresolvable_reply_resolves(self, reply):
+        update = command_update("/kick @guest", mentions=["@guest"], reply=reply)
 
         result = self.resolve(
             update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
@@ -722,6 +843,8 @@ class TestResolveTarget:
                 message_thread_id=200,
                 is_topic_message=True,
             ),
+            make_message(message_id=200, from_user=MEMBER_A, left_chat_member=GUEST),
+            make_message(message_id=200, from_user=GUEST, left_chat_member=GUEST),
         ],
         ids=[
             "no-reply",
@@ -730,6 +853,8 @@ class TestResolveTarget:
             "channel-sender",
             "anonymous-admin",
             "topic-root",
+            "removed-by-moderator",
+            "left-voluntarily",
         ],
     )
     def test_unresolvable_replies_are_not_found(self, reply):
@@ -744,6 +869,16 @@ class TestResolveTarget:
         )
 
         assert self.resolve(update) == Resolved(20, "Alice A", None)
+
+    def test_nameless_pending_entry_resolves_with_empty_name(self):
+        entry = make_entry(username="Guest", welcome=200)
+        del entry["name"]
+        chat_data = {PENDING_KEY: {7: entry}}
+        by_handle = command_update("/kick @guest", mentions=["@guest"])
+        by_reply = command_update("/kick", reply=self.reply_from(BOT_USER, 200))
+
+        assert self.resolve(by_handle, chat_data) == Resolved(7, "", "guest")
+        assert self.resolve(by_reply, chat_data) == Resolved(7, "", None)
 
 
 def record_bot_calls(context):
@@ -1952,10 +2087,8 @@ KICK_TARGETS = {
     "reply": dict(text="/kick", reply=GUEST_POST),
     "text_mention": dict(text="/kick Guest", text_mentions=[("Guest", GUEST)]),
     "mixed_case_handle": dict(text="/kick @GuEsT", mentions=["@GuEsT"]),
-    "handle_over_reply": dict(
-        text="/kick @GuEsT",
-        mentions=["@GuEsT"],
-        reply=make_message(151, from_user=MEMBER_A, text="hi"),
+    "handle_matching_reply": dict(
+        text="/kick @GuEsT", mentions=["@GuEsT"], reply=GUEST_POST
     ),
     "bot_welcome": dict(
         text="/kick", reply=make_message(11, from_user=BOT_USER, text="welcome")
@@ -2183,8 +2316,26 @@ class TestManualKick:
                 {},
                 kick_forbidden_target_message,
             ),
+            (
+                dict(text="/kick @guest", codes=["@guest"], reply=GUEST_POST),
+                {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}},
+                kick_target_not_found_message,
+            ),
+            (
+                dict(text="/kick thanks @alice", mentions=["@alice"], reply=GUEST_POST),
+                {KNOWN_MEMBERS_KEY: {"alice": dict(ALICE_RECORD)}},
+                kick_stale_username_message,
+            ),
         ],
-        ids=["no-target", "unknown-handle", "ambiguous", "own-bot", "invoker"],
+        ids=[
+            "no-target",
+            "unknown-handle",
+            "ambiguous",
+            "own-bot",
+            "invoker",
+            "code-handle-on-reply",
+            "mention-conflicts-with-reply",
+        ],
     )
     async def test_refused_before_live_check(
         self, admin, replies, kwargs, chat_data, expected

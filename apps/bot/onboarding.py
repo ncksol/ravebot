@@ -321,7 +321,9 @@ def _resolve_username(chat_data: dict, handle: str) -> Resolved | Failure:
         and entry["username"].lower() == req
     ]
     if pending_ids:
-        return _resolve_unique(pending_ids, lambda uid: pending[uid]["name"], req)
+        return _resolve_unique(
+            pending_ids, lambda uid: pending[uid].get("name", ""), req
+        )
 
     legacy_ids = [
         value
@@ -340,6 +342,9 @@ def _resolve_reply(
 ) -> Resolved | Failure:
     if reply is None or getattr(reply, "forum_topic_created", None) is not None:
         return Failure.NOT_FOUND
+    # The sender of a departure notice is whoever removed the member, or the member.
+    if getattr(reply, "left_chat_member", None) is not None:
+        return Failure.NOT_FOUND
     if reply.sender_chat is not None or reply.from_user is None:
         return Failure.NOT_FOUND
     if reply.new_chat_members:
@@ -354,28 +359,60 @@ def _resolve_reply(
                 entry.get("welcome_msg_id"),
                 entry.get("warn_msg_id"),
             ):
-                return Resolved(user_id, entry["name"], None)
+                return Resolved(user_id, entry.get("name", ""), None)
         return Resolved(sender.id, _user_name(sender), None)
     if sender.is_bot:
         return Failure.NOT_FOUND
     return Resolved(sender.id, _user_name(sender), None)
 
 
+def _command_arguments(message: Message) -> str:
+    text = message.text or ""
+    commands = message.parse_entities([MessageEntity.BOT_COMMAND])
+    for command_entity, command in commands.items():
+        if command_entity.offset == 0:
+            return text[len(command) :]
+    parts = text.split(maxsplit=1)
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _resolve_mentions(
+    message: Message, context: ContextTypes.DEFAULT_TYPE
+) -> list[Resolved | Failure]:
+    kinds = [MessageEntity.TEXT_MENTION, MessageEntity.MENTION]
+    results = []
+    for mention, value in message.parse_entities(kinds).items():
+        if mention.type == MessageEntity.MENTION:
+            results.append(_resolve_username(context.chat_data, value))
+        elif mention.user is not None:
+            user = mention.user
+            results.append(Resolved(user.id, _user_name(user), None))
+    return results
+
+
 def _resolve_target_user(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> Resolved | Failure:
     message = update.effective_message
-    text_mentions = message.parse_entities([MessageEntity.TEXT_MENTION])
-    for mention in text_mentions:
-        if mention.user is not None:
-            return Resolved(mention.user.id, _user_name(mention.user), None)
+    mentioned = _resolve_mentions(message, context)
+    if not mentioned:
+        # Any argument text means the admin named someone we can't identify.
+        if _command_arguments(message).strip():
+            return Failure.NOT_FOUND
+        return _resolve_reply(message.reply_to_message, context)
 
-    handles = list(message.parse_entities([MessageEntity.MENTION]).values())
-    if handles:
-        # An explicit handle never falls back to the replied-to author.
-        return _resolve_username(context.chat_data, handles[0])
-
-    return _resolve_reply(message.reply_to_message, context)
+    # Several mentions or a disagreeing reply never fall back to a guess.
+    if Failure.AMBIGUOUS in mentioned:
+        return Failure.AMBIGUOUS
+    if Failure.NOT_FOUND in mentioned:
+        return Failure.NOT_FOUND
+    if len({target.user_id for target in mentioned}) > 1:
+        return Failure.AMBIGUOUS
+    target = mentioned[0]
+    replied = _resolve_reply(message.reply_to_message, context)
+    if isinstance(replied, Resolved) and replied.user_id != target.user_id:
+        return Failure.AMBIGUOUS
+    return target
 
 
 async def _remove_member(
