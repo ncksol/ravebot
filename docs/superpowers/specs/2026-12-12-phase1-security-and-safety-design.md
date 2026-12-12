@@ -2,8 +2,9 @@
 
 Date: 2026-12-12 (revised after fact-check)
 Repository: `ncksol/ravebot` (base `main` at `9697bb9`)
-Status: draft for user review. Items marked **[our call]** are defaults we
-proposed; the user has not confirmed them.
+Status: approved by the user, including the defaults marked **[our call]**.
+Fixes from the PR #41 reviews supersede the matching details below; they are
+listed in the PR's review-fix commits and the plan's Task 1 amendment.
 
 ## 1. Intent and why
 

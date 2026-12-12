@@ -7,13 +7,11 @@ on:
     types: [completed]
     branches: [main]
 
-permissions:
-  contents: write
-
 jobs:
   resolve:
     name: Resolve deployment target
     runs-on: ubuntu-latest
+    permissions: {}
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&
@@ -48,9 +46,12 @@ jobs:
     name: Build and Deploy to Azure
     needs: resolve
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: azure-deploy-prod
       cancel-in-progress: false
+      queue: max
     env:
       RESOURCE_GROUP: ravebot-rg
       CONTAINER_APP_NAME: ravebot
@@ -84,17 +85,47 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Get latest release tag (e.g. v1.0.3), default to v0.0.0
+          # Latest release tag (e.g. v1.0.3), or v0.0.0 before the first release
           LATEST=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // "v0.0.0"')
           echo "Latest release: $LATEST"
+          SEMVER='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! "$LATEST" =~ $SEMVER ]]; then
+            echo "::error::Latest release tag '$LATEST' is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+
+          # Print the commit a remote tag points to, preferring the peeled
+          # commit of an annotated tag. Prints nothing when the tag is absent.
+          tag_commit() {
+            local refs="$1" tag="$2" peeled direct
+            peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1 }')
+            direct=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1 }')
+            printf '%s' "${peeled:-$direct}"
+          }
+
+          LATEST_REFS=$(git ls-remote --tags origin "refs/tags/${LATEST}" "refs/tags/${LATEST}^{}")
+          if [ "$(tag_commit "$LATEST_REFS" "$LATEST")" = "$TARGET_SHA" ]; then
+            echo "::notice::$LATEST already points to $TARGET_SHA; redeploying it without a new release"
+            echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+            echo "create_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Increment patch version
           MAJOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f1)
           MINOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f2)
           PATCH=$(echo "$LATEST" | sed 's/v//' | cut -d. -f3)
-          NEXT="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          NEXT="v${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
           echo "Next version: $NEXT"
+
+          NEXT_REFS=$(git ls-remote --tags origin "refs/tags/${NEXT}" "refs/tags/${NEXT}^{}")
+          NEXT_SHA=$(tag_commit "$NEXT_REFS" "$NEXT")
+          if [ -n "$NEXT_SHA" ] && [ "$NEXT_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::Tag $NEXT already exists on $NEXT_SHA, not $TARGET_SHA"
+            exit 1
+          fi
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "create_release=true" >> "$GITHUB_OUTPUT"
 
       - name: Validate deployment prerequisites
         if: steps.current.outputs.deploy == 'true'
@@ -157,43 +188,90 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push Docker image
+      - name: Build and push run image
+        id: image
         if: steps.current.outputs.deploy == 'true'
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker build \
             --build-arg APP_VERSION="${APP_VERSION}" \
-            -t "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}" \
-            -t "${ACR_REGISTRY}/${IMAGE_NAME}:latest" \
+            -t "${BUILD_IMAGE}" \
             ./apps/bot
-          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          docker push "${BUILD_IMAGE}"
+
+          # Deploy the pushed digest; fall back to the run-unique tag.
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BUILD_IMAGE}" || true)
+          case "$DIGEST" in
+            "${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"*) IMAGE_REF="$DIGEST" ;;
+            *) IMAGE_REF="$BUILD_IMAGE" ;;
+          esac
+          if [ -z "$IMAGE_REF" ]; then
+            echo "::error::Could not resolve the pushed image"
+            exit 1
+          fi
+          echo "build=${BUILD_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Re-check target is still current main
+        id: pre_deploy_current
+        if: steps.current.outputs.deploy == 'true'
+        run: |
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "$MAIN_SHA" ]; then
+            echo "::error::Could not read the main branch tip"
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$TARGET_SHA" ]; then
+            echo "::notice::main moved to $MAIN_SHA during the build; skipping deploy of $TARGET_SHA"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Deploy to Azure Container Apps
-        if: steps.current.outputs.deploy == 'true'
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
         env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
           ANNOUNCEMENT_CHAT_ID: ${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}
           ANNOUNCEMENT_INTERVAL_SECONDS: ${{ vars.ANNOUNCEMENT_INTERVAL_SECONDS || '3600' }}
           ANNOUNCEMENT_FIRST_RUN_SECONDS: ${{ vars.ANNOUNCEMENT_FIRST_RUN_SECONDS || '60' }}
         run: |
+          if [ -z "$IMAGE_REF" ]; then
+            echo "::error::No pushed image to deploy"
+            exit 1
+          fi
           az containerapp update \
             --only-show-errors \
             --resource-group "${RESOURCE_GROUP}" \
             --name "${CONTAINER_APP_NAME}" \
-            --image "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}" \
+            --image "${IMAGE_REF}" \
             --set-env-vars \
               ANNOUNCEMENT_CHAT_ID="${ANNOUNCEMENT_CHAT_ID}" \
               ANNOUNCEMENT_INTERVAL_SECONDS="${ANNOUNCEMENT_INTERVAL_SECONDS}" \
               ANNOUNCEMENT_FIRST_RUN_SECONDS="${ANNOUNCEMENT_FIRST_RUN_SECONDS}" \
             --output none
 
-      - name: Promote latest image
-        if: steps.current.outputs.deploy == 'true'
+      - name: Promote commit and latest image tags
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        env:
+          BUILD_IMAGE: ${{ steps.image.outputs.build }}
         run: |
+          docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
+          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
           docker push "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
 
       - name: Create GitHub Release
-        if: steps.current.outputs.deploy == 'true'
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true' &&
+          steps.version.outputs.create_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}

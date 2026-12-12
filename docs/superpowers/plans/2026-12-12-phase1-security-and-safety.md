@@ -67,7 +67,7 @@ Anchors below are **pre-change** lines of `main` at `9697bb945b67b86b1d4a1fdcf7d
 
 **Interfaces:**
 - Consumes: `workflow_run.{conclusion,event,head_branch,head_repository.full_name,head_sha}` or dispatch `GITHUB_REF`/`GITHUB_SHA`; `steps.version.outputs.version: str`.
-- Produces: `jobs.resolve.outputs.sha: str` (40 lowercase hex), `deploy.env.TARGET_SHA: str`, `steps.current.outputs.deploy: "true" | "false"`, SHA image tag and release tag **pointing to** that SHA.
+- Produces: `jobs.resolve.outputs.sha: str` (40 lowercase hex), `deploy.env.TARGET_SHA: str`, `steps.current.outputs.deploy: "true" | "false"`, `steps.pre_deploy_current.outputs.deploy: "true" | "false"`, `steps.version.outputs.{version: str, create_release: "true" | "false"}`, `steps.image.outputs.{build: str, ref: str}` (run-unique build tag; pushed digest or that tag), SHA image tag and release tag **pointing to** that SHA.
 
 - [ ] **Step 1: Define the failing workflow contract.** From repo root assign this here-string to `$deployChecks`. Use a host Python with an **already available** YAML parser (PyYAML is present on the authoring host) and Git Bash on PATH, independent of the bot venv. No dispatch, network call, or Azure login. This tests the actual shell fragments, not a second implementation of their decisions:
 
@@ -78,17 +78,25 @@ import os, re, subprocess, tempfile, yaml
 w = yaml.load(Path(".github/workflows/azure-deploy.yml").read_text(), Loader=yaml.BaseLoader)
 j = w["jobs"]
 r, d = j["resolve"], j["deploy"]
+steps = d["steps"]
+by_id = {s["id"]: s for s in steps if "id" in s}
+scripts = [s.get("run","") for s in steps]
+a, b, t = "a"*40, "b"*40, "c"*40
+CURRENT = "steps.current.outputs.deploy == 'true'"
+BOTH = CURRENT + " && steps.pre_deploy_current.outputs.deploy == 'true'"
+def gate(s): return " ".join(s.get("if","").split())
 def test_eligibility_and_lock():
-    gate = " ".join(r["if"].split())
-    assert gate == ("github.event_name == 'workflow_dispatch' || "
+    assert gate(r) == ("github.event_name == 'workflow_dispatch' || "
         "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && "
         "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && "
         "github.event.workflow_run.head_repository.full_name == github.repository)")
     assert "concurrency" not in w and "concurrency" not in r and "secrets." not in str(r)
-    assert d["needs"] == "resolve" and d["concurrency"] == {"group":"azure-deploy-prod","cancel-in-progress":"false"}
+    assert d["needs"] == "resolve" and d["concurrency"] == {
+        "group":"azure-deploy-prod","cancel-in-progress":"false","queue":"max"}
+    assert "permissions" not in w and r["permissions"] == {} and d["permissions"] == {"contents":"write"}
     assert r["outputs"]["sha"] == "${{ steps.target.outputs.sha }}"
     assert r["steps"][0]["env"]["RUN_HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
-    assert d["env"]["TARGET_SHA"] == d["steps"][0]["with"]["ref"] == "${{ needs.resolve.outputs.sha }}"
+    assert d["env"]["TARGET_SHA"] == steps[0]["with"]["ref"] == "${{ needs.resolve.outputs.sha }}"
 def shell(script, **env):
     with tempfile.TemporaryDirectory() as td:
         p = subprocess.run(["bash","-eu","-o","pipefail","-c",script], cwd=td,
@@ -96,7 +104,6 @@ def shell(script, **env):
         out = Path(td,"result")
         return p.returncode, out.read_text().strip() if out.exists() else ""
 def test_target_resolution():
-    a, b = "a"*40, "b"*40
     script = r["steps"][0]["run"]
     def run(kind, ref, head):
         return shell(script, GITHUB_EVENT_NAME=kind, GITHUB_REF=ref, GITHUB_SHA=b, RUN_HEAD_SHA=head)
@@ -105,24 +112,73 @@ def test_target_resolution():
     for ref in ("refs/heads/develop","refs/heads/Main","refs/tags/main"):
         assert run("workflow_dispatch",ref,a)[0] != 0
     assert run("workflow_run","refs/heads/main","not-a-sha")[0] != 0
-def test_stale_rerun_cannot_publish():
-    a, b = "a"*40, "b"*40
-    steps = d["steps"]
+def test_stale_target_cannot_ship():
     assert steps[0]["uses"] == "actions/checkout@v4" and steps[1]["id"] == "current"
-    script = steps[1]["run"]
-    assert "git ls-remote origin refs/heads/main" in script
     fake_git = 'git() { if [ -n "$TIP" ]; then printf "%s\\trefs/heads/main\\n" "$TIP"; fi; }\n'
-    assert shell(fake_git+script,TARGET_SHA=a,TIP=a) == (0,"deploy=true")
-    assert shell(fake_git+script,TARGET_SHA=a,TIP=b) == (0,"deploy=false")
-    assert shell(fake_git+script,TARGET_SHA=a,TIP="")[0] != 0
-    assert all(s["if"] == "steps.current.outputs.deploy == 'true'" for s in steps[2:])
+    for step in (by_id["current"], by_id["pre_deploy_current"]):
+        script = step["run"]
+        assert "git ls-remote origin refs/heads/main" in script
+        assert shell(fake_git+script,TARGET_SHA=a,TIP=a) == (0,"deploy=true")
+        assert shell(fake_git+script,TARGET_SHA=a,TIP=b) == (0,"deploy=false")
+        assert shell(fake_git+script,TARGET_SHA=a,TIP="")[0] != 0
     assert not re.search(r"github\.sha|GITHUB_SHA", str(d), re.I)
-    scripts = [s.get("run","") for s in steps]
+    build, = [i for i,s in enumerate(scripts) if "docker build" in s]
+    recheck = steps.index(by_id["pre_deploy_current"])
     ship, = [i for i,s in enumerate(scripts) if "az containerapp update" in s]
-    latest, = [i for i,s in enumerate(scripts) if re.search(r"docker push[^\n]*:latest",s)]
+    promote, = [i for i,s in enumerate(scripts) if re.search(r"docker push[^\n]*:latest",s)]
     release, = [i for i,s in enumerate(scripts) if "gh release create" in s]
-    assert ship < latest < release and '--target "$TARGET_SHA"' in scripts[release]
-test_eligibility_and_lock(); test_target_resolution(); test_stale_rerun_cannot_publish()
+    assert build < recheck == ship - 1 and ship < promote < release == len(steps) - 1
+    assert all(gate(s) == CURRENT for s in steps[2:ship])
+    assert gate(steps[ship]) == gate(steps[promote]) == BOTH
+    assert gate(steps[release]) == BOTH + " && steps.version.outputs.create_release == 'true'"
+    assert '--target "$TARGET_SHA"' in scripts[release]
+def test_immutable_image_ships_before_tags():
+    early = "\n".join(scripts[:ship_index()])
+    assert ":${TARGET_SHA}" not in early and ":latest" not in early
+    build = by_id["image"]
+    assert gate(build) == CURRENT and "docker inspect --format='{{index .RepoDigests 0}}'" in build["run"]
+    assert ':build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in build["run"]
+    tag = f"acr.test/bot:build-{a}-9-2"
+    fake_docker = ('docker() { if [ "$1" = inspect ]; then [ -n "$DIGEST" ] && printf "%s\\n" "$DIGEST"; '
+        'else return 0; fi; }\n')
+    def run(digest):
+        return shell(fake_docker+build["run"], DIGEST=digest, ACR_REGISTRY="acr.test", IMAGE_NAME="bot",
+            TARGET_SHA=a, GITHUB_RUN_ID="9", GITHUB_RUN_ATTEMPT="2", APP_VERSION="v1.0.4")
+    digest = "acr.test/bot@sha256:" + "d"*64
+    assert run(digest) == (0, f"build={tag}\nref={digest}")
+    for other in ("", "other.test/bot@sha256:" + "d"*64):
+        assert run(other) == (0, f"build={tag}\nref={tag}")
+    ship = steps[ship_index()]
+    assert ship["env"]["IMAGE_REF"] == "${{ steps.image.outputs.ref }}" and '--image "${IMAGE_REF}"' in ship["run"]
+    assert ship["env"]["ANNOUNCEMENT_CHAT_ID"] == "${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}"
+    promote = [s for s in steps if "docker push" in s.get("run","") and ":latest" in s["run"]][0]
+    assert promote["env"]["BUILD_IMAGE"] == "${{ steps.image.outputs.build }}"
+    for name in ("${TARGET_SHA}", "latest"):
+        assert f'docker push "${{ACR_REGISTRY}}/${{IMAGE_NAME}}:{name}"' in promote["run"]
+def ship_index():
+    return [i for i,s in enumerate(scripts) if "az containerapp update" in s][0]
+def test_version_reuse_and_tag_guard():
+    step = by_id["version"]
+    assert gate(step) == CURRENT and steps.index(step) < steps.index(by_id["image"])
+    fakes = ('gh() { printf "%s\\n" "$LATEST_TAG"; }\n'
+        'git() { [ -z "${GIT_FAIL:-}" ] || return 2; shift 3; local p; '
+        'for p in "$@"; do printf "%s" "$REFS" | awk -v r="$p" \'$2 == r\'; done; }\n')
+    def run(latest, refs="", **env):
+        return shell(fakes+step["run"], LATEST_TAG=latest, REFS=refs, TARGET_SHA=a, **env)
+    annotated = lambda tag, sha: f"{t}\trefs/tags/{tag}\n{sha}\trefs/tags/{tag}^{{}}\n"
+    light = lambda tag, sha: f"{sha}\trefs/tags/{tag}\n"
+    assert run("v1.0.3", annotated("v1.0.3", b)) == (0, "version=v1.0.4\ncreate_release=true")
+    assert run("v1.0.3", annotated("v1.0.3", a)) == (0, "version=v1.0.3\ncreate_release=false")
+    assert run("v1.0.3", light("v1.0.3", a)) == (0, "version=v1.0.3\ncreate_release=false")
+    assert run("v1.0.9", light("v1.0.9", b) + light("v1.0.10", a)) == (0, "version=v1.0.10\ncreate_release=true")
+    assert run("v1.0.3", light("v1.0.3", b) + annotated("v1.0.4", b))[0] != 0
+    assert run("v1.0.3", light("v1.0.3", b) + light("v1.0.4", b))[0] != 0
+    assert run("v0.0.0") == (0, "version=v0.0.1\ncreate_release=true")
+    assert run("v1.0.3", GIT_FAIL="1")[0] != 0
+    for bad in ("v1.0", "1.0.3", "v1.0.3-rc1", "v1.0.x", "v1.0.3\nv1.0.4"):
+        assert run(bad)[0] != 0
+test_eligibility_and_lock(); test_target_resolution(); test_stale_target_cannot_ship()
+test_immutable_image_ships_before_tags(); test_version_reuse_and_tag_guard()
 print("deploy contract OK")
 '@
 ```
@@ -131,6 +187,7 @@ print("deploy contract OK")
 - [ ] **Step 3: Implement spec §6A's two jobs.** Preserve triggers and `permissions: contents: write`. Use the exact `resolve.if` above, `id: target`, `RUN_HEAD_SHA` env and `sha` output. Case-sensitive shell `test "$GITHUB_REF" = "refs/heads/main"` (explicit error/exit otherwise); dispatch uses `$GITHUB_SHA`, automatic uses `$RUN_HEAD_SHA`; require `^[0-9a-f]{40}$`. No secret expressions, checkout, or lock in `resolve`. No `always()` on `deploy`.
 
   In `deploy`, keep all four existing service env values. Wire lock/SHA/checkout exactly as tested. Immediately after checkout run §6A's `id: current` shell step: if `main` lookup fails/is empty, fail; if different, `::notice::` and `deploy=false`; otherwise `deploy=true`. Gate **every** subsequent step with the tested `if:` (retains implicit prior-step success). In order: determine version; validate; Azure login; ACR login; build both local tags using the computed `APP_VERSION`, push **only** `"${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"`; `az containerapp update` using that SHA image and existing env block; push `:latest` on a separate step; create release last with `VERSION: ${{ steps.version.outputs.version }}`, `GH_TOKEN`, and `gh release create "$VERSION" --target "$TARGET_SHA" --title "$VERSION" --generate-notes`. Keep the three credentials in the emptiness loop, not chat ID. Keep **all three** integer validations and both copies of the three variable fallbacks.
+  **Review amendment (PR #41).** Supersedes the matching parts of Step 3 and spec §6A. No top-level `permissions`: `resolve` gets `permissions: {}`, `deploy` gets `permissions: { contents: write }`. `deploy.concurrency` is `group: azure-deploy-prod`, `cancel-in-progress: false`, `queue: max`, so an older rerun cannot evict a pending deploy of current `main`. `id: version` rejects a latest tag that is not `vMAJOR.MINOR.PATCH`; reads `refs/tags/<tag>` and `refs/tags/<tag>^{}` with `git ls-remote --tags origin`, preferring the peeled commit; reuses the latest tag with `create_release=false` when it already points to `TARGET_SHA`; otherwise fails when the next tag exists on another commit, and sets `create_release=true`. `id: image` builds and pushes only `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}`, deploys its pushed digest (or that tag when no digest for this repository is available), and outputs `build` and `ref`. `id: pre_deploy_current` repeats the `main` tip check immediately before `az containerapp update`. Deploy, tag promotion (`:${TARGET_SHA}` then `:latest`, both only after Azure accepts the image) and release are gated on both tip checks; release also needs `create_release == 'true'`. The contract above tests this; against the Step 3 workflow it fails four of its five tests.
 - [ ] **Step 4: Run green.** `$deployChecks | python -` → `deploy contract OK`. Inspect the version/build/push/`--image` arguments, fallback values and step order against §6A. The tip check is inside the lock, not an atomic lock on Git pushes. Dispatch from `main` remains a manual override; YAML does not secure repo-wide secrets against writers modifying other refs. Protected Environments and runtime health probes are **not** part of this PR.
 - [ ] **Step 5: Commit** `ci: deploy the resolved main revision before publishing latest and release`.
 
