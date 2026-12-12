@@ -10,6 +10,11 @@ from utils import cut_string, logger
 from models import Event
 from settings import CalendarConfiguration
 
+# Teamup field limits; longer text is clipped before it is sent or stored.
+MAX_TITLE_LENGTH = 255
+MAX_LOCATION_LENGTH = 255
+MAX_DESCRIPTION_LENGTH = 65535
+
 
 def _quoted_variants(value: str) -> "set[str]":
     try:
@@ -265,9 +270,9 @@ def create_calendar_event(event: Event) -> bool:
         "start_dt": f"{event.start_time}",
         "end_dt": f"{event.end_time}",
         "tz": CalendarConfiguration.timezone,
-        "notes": f"{cut_string(event.description or '', 65535)}",
-        "title": f"{cut_string(event.title or '', 255)}",
-        "location": f"{cut_string(event.location or '', 255)}",
+        "notes": f"{cut_string(event.description or '', MAX_DESCRIPTION_LENGTH)}",
+        "title": f"{cut_string(event.title or '', MAX_TITLE_LENGTH)}",
+        "location": f"{cut_string(event.location or '', MAX_LOCATION_LENGTH)}",
         "custom": {"url": f"{event.url or ''}"},
     }
 

@@ -47,6 +47,9 @@ from onboarding import (  # noqa: F401
     whois_reply_command,
 )
 from events_calendar import (
+    MAX_DESCRIPTION_LENGTH,
+    MAX_LOCATION_LENGTH,
+    MAX_TITLE_LENGTH,
     EventSearchResult,
     get_calendar_date,
     get_calendar_link,
@@ -55,6 +58,7 @@ from events_calendar import (
     search_event,
 )
 from utils import (
+    cut_string,
     logger,
     redact_url_for_log,
     validate_and_sanitize_url,
@@ -108,6 +112,11 @@ MAX_PENDING_DUPLICATES = 50
 EVENT_FIELDS = ("title", "start_time", "end_time", "location", "url", "description")
 DUP_CALLBACK_RE = re.compile(r"^dup:(create|skip):([A-Za-z0-9_-]{1,32})$")
 LEGACY_DUP_CALLBACKS = {"duplicate_event_create", "duplicate_event_skip"}
+PENDING_TEXT_LIMITS = {
+    "title": MAX_TITLE_LENGTH,
+    "location": MAX_LOCATION_LENGTH,
+    "description": MAX_DESCRIPTION_LENGTH,
+}
 
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
@@ -297,10 +306,20 @@ def _store_pending_duplicate(
         "owner_user_id": owner_user_id,
         "message_id": message_id,
         "created_at": now,
-        "event": {field: str(getattr(event, field) or "") for field in EVENT_FIELDS},
+        "event": _pending_event_fields(event),
     }
     _prune_pending_duplicates(pending, now, keep=token)
     return True
+
+
+def _pending_event_fields(event: Event) -> dict:
+    """Plain event fields, clipped the way the Teamup POST clips them."""
+    fields = {}
+    for field in EVENT_FIELDS:
+        value = str(getattr(event, field) or "")
+        limit = PENDING_TEXT_LIMITS.get(field)
+        fields[field] = value if limit is None else cut_string(value, limit)
+    return fields
 
 
 def _event_from_pending(ev: dict) -> Event:

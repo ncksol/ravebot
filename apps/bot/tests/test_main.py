@@ -2123,6 +2123,35 @@ class TestPendingDuplicates:
         assert _is_primitive(chat_data)
         assert pickle.loads(pickle.dumps(chat_data)) == chat_data
 
+    def test_stored_text_is_clipped_to_teamup_limits(self):
+        event = _scraped_event()
+        event.title, event.location = "t" * 1000, "l" * 1000
+        event.description = "d" * 1_000_000
+        chat_data = {}
+
+        token = _issue(chat_data, 7, event, 1000.0)
+
+        stored = chat_data[main.PENDING_DUPLICATES_KEY][token]["event"]
+        assert (
+            [len(stored[f]) for f in ("title", "location", "description")]
+            == [
+                main.MAX_TITLE_LENGTH,
+                main.MAX_LOCATION_LENGTH,
+                main.MAX_DESCRIPTION_LENGTH,
+            ]
+            == [255, 255, 65535]
+        )
+        assert stored["description"].endswith("d...")
+        assert {f: stored[f] for f in ("start_time", "end_time", "url")} == {
+            f: getattr(event, f) for f in ("start_time", "end_time", "url")
+        }
+        with patch("events_calendar.requests.post") as post:
+            post.return_value.status_code = 201
+            main.create_calendar_event(event)
+            main.create_calendar_event(main._event_from_pending(stored))
+        direct, restored = (c.kwargs["json"] for c in post.call_args_list)
+        assert restored == direct
+
     def test_event_is_rebuilt_from_named_fields_only(self):
         fields = _pending_fields()
 
