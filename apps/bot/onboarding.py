@@ -599,7 +599,8 @@ async def _kick_idle_after_live_check(
     if not removed:
         logger.error(f"Idle user {user_id} was not removed from chat {chat_id}")
         return
-    await _post_kick_notice(context, chat_id, user_id, entry.get("name"))
+    name = entry.get("name") or _user_name(member.user) or None
+    await _post_kick_notice(context, chat_id, user_id, name)
     await _delete_ids(context, chat_id, ids)
 
 
@@ -791,8 +792,8 @@ async def guest_list_command(
     entry = pending.pop(user_id, None)
     _cancel_onboarding_jobs(context, chat_id, user_id)
     ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=False)
-    name = entry.get("name") if isinstance(entry, dict) else target.name
-    mention = get_mention(user_id, name)
+    stored = entry.get("name") if isinstance(entry, dict) else None
+    mention = get_mention(user_id, stored or target.name or None)
 
     try:
         await message.reply_html(guest_list_success_message.format(name=mention))
@@ -834,6 +835,19 @@ def _evict_stale_handle(
         del chat_data[key]
 
 
+def _reconcile_live_identity(chat_data: dict, target: Resolved, member) -> bool:
+    # The live record is the truth: drop every handle it disproves and, for a
+    # member still in the chat, re-index them under their live username.
+    user = member.user
+    live_username = (user.username or "").lower()
+    stale = [handle for handle in target.via_usernames if handle != live_username]
+    for handle in stale:
+        _evict_stale_handle(chat_data, handle, target.user_id, user.username)
+    if not _is_absent(member) and not user.is_bot:
+        _remember_member(chat_data, user)
+    return bool(stale)
+
+
 async def _kick_after_live_check(
     update: Update, context: ContextTypes.DEFAULT_TYPE, target: Resolved
 ) -> None:
@@ -847,19 +861,14 @@ async def _kick_after_live_check(
         await _reply_text(message, kick_failed_message)
         return
 
+    stale = _reconcile_live_identity(context.chat_data, target, member)
     if _is_absent(member):
         await _reply_text(message, kick_not_member_message)
         return
     if _is_privileged(member):
         await _reply_text(message, kick_forbidden_target_message)
         return
-    live_username = (member.user.username or "").lower()
-    stale = [handle for handle in target.via_usernames if handle != live_username]
     if stale:
-        for handle in stale:
-            _evict_stale_handle(
-                context.chat_data, handle, user_id, member.user.username
-            )
         await _reply_text(message, kick_stale_username_message)
         return
 
@@ -874,7 +883,8 @@ async def _kick_after_live_check(
     ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=True)
     _forget_member(context.chat_data, user_id)
 
-    name = entry.get("name") if isinstance(entry, dict) else target.name
+    stored = entry.get("name") if isinstance(entry, dict) else None
+    name = stored or _user_name(member.user) or target.name or None
     await _post_kick_notice(context, chat.id, user_id, name)
     if was_pending:
         await _delete_ids(context, chat.id, ids)

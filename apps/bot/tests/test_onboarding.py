@@ -1311,6 +1311,17 @@ class TestIdleKick:
         assert calls[1][1] == {"chat_id": CHAT_ID, "user_id": 7}
         context.bot.unban_chat_member.assert_not_awaited()
 
+    async def test_nameless_entry_is_announced_by_live_name(self):
+        context = idle_context(make_entry(name="", welcome=11))
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert names(calls)[:3] == ["lookup", "ban", "send"]
+        assert calls[2][1]["text"] == kick_message.format(
+            name=get_mention(7, "First Last")
+        )
+
     async def test_ban_failure_consumes_entry_without_notice_or_retry(self):
         context = idle_context(make_entry(welcome=11, warn=12))
         calls = record_bot_calls(context)
@@ -2200,6 +2211,24 @@ class TestGuestlist:
         context.bot.get_chat_member = AsyncMock()
         return context
 
+    async def test_nameless_records_fall_back_to_user_id(self, admin, replies):
+        context = make_context(
+            {
+                PENDING_KEY: {7: make_entry(name="", welcome=11)},
+                KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7}},
+            }
+        )
+
+        await guest_list_command(
+            admin_command("/guestlist @guest", mentions=["@guest"]), context
+        )
+
+        mention = get_mention(7, None)
+        assert ">7</a>" in mention
+        replies.html.assert_awaited_once_with(
+            guest_list_success_message.format(name=mention)
+        )
+
     async def test_ordinary_group_caller_gets_admin_error(self, admin, replies):
         context = self.guestlist_context()
         before = pickle.dumps(context.chat_data)
@@ -2511,7 +2540,9 @@ class TestManualKick:
         context.job_queue.get_jobs_by_name.side_effect = lambda name: (
             [job] if name == f"onboarding:{CHAT_ID}:7" else ()
         )
+        # Only the index is refreshed from the live lookup before the ban.
         before = copy.deepcopy(context.chat_data)
+        before[KNOWN_MEMBERS_KEY]["guest"] = {"user_id": 7, "name": "First Last"}
         seen = {}
 
         async def ban(**kwargs):
@@ -2588,10 +2619,10 @@ class TestManualKick:
         assert names(calls) == ["lookup", "ban", "send", "schedule"]
         assert calls[2][1] == {
             "chat_id": CHAT_ID,
-            "text": kick_message.format(name=get_mention(7, "@guest")),
+            "text": kick_message.format(name=get_mention(7, "First Last")),
             "parse_mode": ParseMode.HTML,
         }
-        assert context.chat_data == {}
+        assert context.chat_data == {KNOWN_MEMBERS_KEY: {}}
 
     async def test_recordless_live_job_counts_as_pending(self, admin, replies):
         context, calls = kick_context(
@@ -2606,9 +2637,11 @@ class TestManualKick:
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
         legacy.schedule_removal.assert_called_once()
-        assert calls[2][1]["text"] == kick_message.format(name=get_mention(7, "@guest"))
+        assert calls[2][1]["text"] == kick_message.format(
+            name=get_mention(7, "First Last")
+        )
         assert deleted_ids(context) == [11, 12]
-        assert context.chat_data == {}
+        assert context.chat_data == {KNOWN_MEMBERS_KEY: {}}
 
     async def test_shared_join_is_deleted_with_last_pending_member(
         self, admin, replies
@@ -2633,7 +2666,7 @@ class TestManualKick:
             context,
         )
         assert deleted_ids(context) == [11, 21, 30]
-        assert context.chat_data == {PENDING_KEY: {}}
+        assert context.chat_data == {PENDING_KEY: {}, KNOWN_MEMBERS_KEY: {}}
 
     async def test_basic_group_restricted_member_is_removed_once(self, admin, replies):
         context, calls = kick_context(
@@ -2711,41 +2744,174 @@ class TestManualKick:
         assert onboarding._active_removals == set()
 
     @pytest.mark.parametrize(
-        "status, is_member, expected",
+        "status, is_member, expected, reconciled",
         [
-            (ChatMemberStatus.LEFT, False, kick_not_member_message),
-            (ChatMemberStatus.BANNED, False, kick_not_member_message),
-            (ChatMemberStatus.RESTRICTED, False, kick_not_member_message),
-            (ChatMemberStatus.OWNER, True, kick_forbidden_target_message),
-            (ChatMemberStatus.ADMINISTRATOR, True, kick_forbidden_target_message),
+            (ChatMemberStatus.LEFT, False, kick_not_member_message, False),
+            (ChatMemberStatus.BANNED, False, kick_not_member_message, False),
+            (ChatMemberStatus.RESTRICTED, False, kick_not_member_message, False),
+            (ChatMemberStatus.OWNER, True, kick_forbidden_target_message, True),
+            (ChatMemberStatus.ADMINISTRATOR, True, kick_forbidden_target_message, True),
         ],
     )
     async def test_live_status_refusals(
-        self, admin, replies, status, is_member, expected
+        self, admin, replies, status, is_member, expected, reconciled
     ):
         context, calls = kick_context(
             pending_kick_chat_data(), members=[live(GUEST, status, is_member)]
         )
-        before = pickle.dumps(context.chat_data)
+        after = pending_kick_chat_data()
+        if reconciled:
+            # A member still in the chat refreshes the index from live data.
+            after[KNOWN_MEMBERS_KEY]["guest"] = {"user_id": 7, "name": "First Last"}
 
         await kick_command(admin_command("/kick", reply=GUEST_POST), context)
 
         replies.text.assert_awaited_once_with(expected)
         assert names(calls) == ["lookup"]
-        assert pickle.dumps(context.chat_data) == before
+        assert context.chat_data == after
         assert onboarding._active_removals == set()
 
-    async def test_status_is_checked_before_handle(self, admin, replies):
+    @pytest.mark.parametrize(
+        "status, is_member, expected, known",
+        [
+            (
+                ChatMemberStatus.LEFT,
+                False,
+                kick_not_member_message,
+                {"alice": ALICE_RECORD},
+            ),
+            (
+                ChatMemberStatus.BANNED,
+                False,
+                kick_not_member_message,
+                {"alice": ALICE_RECORD},
+            ),
+            (
+                ChatMemberStatus.RESTRICTED,
+                False,
+                kick_not_member_message,
+                {"alice": ALICE_RECORD},
+            ),
+            (
+                ChatMemberStatus.OWNER,
+                True,
+                kick_forbidden_target_message,
+                {
+                    "alice": ALICE_RECORD,
+                    "renamed": {"user_id": 7, "name": "First Last"},
+                },
+            ),
+            (
+                ChatMemberStatus.ADMINISTRATOR,
+                True,
+                kick_forbidden_target_message,
+                {
+                    "alice": ALICE_RECORD,
+                    "renamed": {"user_id": 7, "name": "First Last"},
+                },
+            ),
+        ],
+        ids=["left", "banned", "restricted", "owner", "administrator"],
+    )
+    async def test_refused_member_still_loses_disproven_handle(
+        self, admin, replies, status, is_member, expected, known
+    ):
         context, calls = kick_context(
             pending_kick_chat_data(),
-            members=[live(make_user(7), ChatMemberStatus.LEFT, False)],
+            members=[live(make_user(7, username="Renamed"), status, is_member)],
         )
-        before = pickle.dumps(context.chat_data)
 
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
-        replies.text.assert_awaited_once_with(kick_not_member_message)
-        assert pickle.dumps(context.chat_data) == before
+        replies.text.assert_awaited_once_with(expected)
+        assert names(calls) == ["lookup"]
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == known
+        assert "@Guest" not in context.chat_data
+        assert context.chat_data[PENDING_KEY][7]["username"] == "Renamed"
+
+        await guest_list_command(
+            admin_command("/guestlist @guest", mentions=["@guest"]), context
+        )
+
+        assert replies.text.await_args_list[-1].args == (queue_user_not_found_message,)
+        assert 7 in context.chat_data[PENDING_KEY]
+
+    async def test_renamed_member_takes_over_new_handle(self, admin, replies):
+        context, calls = kick_context(
+            {
+                PENDING_KEY: {
+                    7: make_entry("g7", name="Seven", username="oldname", welcome=11),
+                    8: make_entry("g8", name="Eight", username="newname", welcome=21),
+                },
+                KNOWN_MEMBERS_KEY: {
+                    "oldname": {"user_id": 7, "name": "Seven"},
+                    "newname": {"user_id": 8, "name": "Eight"},
+                },
+            },
+            members=[live(make_user(7, "Seven", None, username="NewName"))],
+        )
+
+        await kick_command(
+            admin_command("/kick @oldname", mentions=["@oldname"]), context
+        )
+
+        replies.text.assert_awaited_once_with(kick_stale_username_message)
+        assert names(calls) == ["lookup"]
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == {
+            "newname": {"user_id": 7, "name": "Seven"}
+        }
+        assert context.chat_data[PENDING_KEY][7]["username"] == "NewName"
+        assert context.chat_data[PENDING_KEY][8]["username"] is None
+
+        await guest_list_command(
+            admin_command("/guestlist @newname", mentions=["@newname"]), context
+        )
+
+        replies.html.assert_awaited_once_with(
+            guest_list_success_message.format(name=get_mention(7, "Seven"))
+        )
+        assert list(context.chat_data[PENDING_KEY]) == [8]
+
+    async def test_refused_bot_target_is_not_indexed(self, admin, replies):
+        helper = User(id=99, first_name="Helper", is_bot=True, username="helperbot")
+        context, calls = kick_context(
+            {KNOWN_MEMBERS_KEY: {"alice": dict(ALICE_RECORD)}},
+            members=[live(helper, ChatMemberStatus.ADMINISTRATOR)],
+        )
+
+        await kick_command(
+            admin_command("/kick Helper", text_mentions=[("Helper", helper)]),
+            context,
+        )
+
+        replies.text.assert_awaited_once_with(kick_forbidden_target_message)
+        assert context.chat_data == {KNOWN_MEMBERS_KEY: {"alice": ALICE_RECORD}}
+
+    @pytest.mark.parametrize(
+        "chat_data, kwargs",
+        [
+            (
+                {PENDING_KEY: {7: make_entry(name="", welcome=11)}},
+                dict(text="/kick", reply=GUEST_POST),
+            ),
+            (
+                {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7}}},
+                dict(text="/kick @guest", mentions=["@guest"]),
+            ),
+        ],
+        ids=["nameless-entry", "nameless-record"],
+    )
+    async def test_nameless_target_is_announced_by_live_name(
+        self, admin, replies, chat_data, kwargs
+    ):
+        context, calls = kick_context(chat_data)
+
+        await kick_command(admin_command(**kwargs), context)
+
+        assert names(calls)[:3] == ["lookup", "ban", "send"]
+        assert calls[2][1]["text"] == kick_message.format(
+            name=get_mention(7, "First Last")
+        )
 
     @pytest.mark.parametrize("live_username", ["Renamed", None])
     async def test_changed_handle_evicts_every_stale_alias(
@@ -2757,12 +2923,15 @@ class TestManualKick:
             chat_data, members=[live(make_user(7, username=live_username))]
         )
         expected_entry = {**chat_data[PENDING_KEY][7], "username": live_username}
+        expected_known = {"alice": ALICE_RECORD}
+        if live_username:
+            expected_known["renamed"] = {"user_id": 7, "name": "First Last"}
 
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
         replies.text.assert_awaited_once_with(kick_stale_username_message)
         assert names(calls) == ["lookup"]
-        assert context.chat_data[KNOWN_MEMBERS_KEY] == {"alice": ALICE_RECORD}
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == expected_known
         assert context.chat_data[PENDING_KEY] == {7: expected_entry}
         assert "@Guest" not in context.chat_data
         assert context.chat_data["@other"] == 8
@@ -2844,12 +3013,15 @@ class TestManualKick:
             context.bot.get_chat_member.side_effect = error
         else:
             context.bot.ban_chat_member.side_effect = error
-        before = pickle.dumps(context.chat_data)
+        after = pending_kick_chat_data()
+        if failing == "ban":
+            # The successful lookup already refreshed the index from live data.
+            after[KNOWN_MEMBERS_KEY]["guest"] = {"user_id": 7, "name": "First Last"}
 
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
         replies.text.assert_awaited_once_with(kick_failed_message)
-        assert pickle.dumps(context.chat_data) == before
+        assert context.chat_data == after
         job.schedule_removal.assert_not_called()
         context.bot.send_message.assert_not_awaited()
         context.bot.delete_message.assert_not_awaited()
