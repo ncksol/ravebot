@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import html
 import itertools
+import math
 import os
 import re
 import secrets
@@ -233,9 +234,10 @@ def _pending_duplicates(chat_data: dict) -> dict:
 def _valid_pending_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
-    owner = entry.get("owner_user_id")
-    if not isinstance(owner, int) or isinstance(owner, bool):
-        return False
+    for key in ("owner_user_id", "message_id"):
+        value = entry.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return False
     if not isinstance(entry.get("created_at"), (int, float)):
         return False
     event = entry.get("event")
@@ -245,7 +247,11 @@ def _valid_pending_entry(entry: object) -> bool:
 
 
 def _pending_expired(entry: dict, now: float) -> bool:
-    return not (0 <= now - entry["created_at"] < PENDING_DUPLICATE_TTL)
+    try:
+        age = now - float(entry["created_at"])
+    except (OverflowError, TypeError, ValueError):
+        return True
+    return not (math.isfinite(age) and 0 <= age < PENDING_DUPLICATE_TTL)
 
 
 def _prune_pending_duplicates(
@@ -265,21 +271,36 @@ def _prune_pending_duplicates(
         del pending[oldest]
 
 
-def _store_pending_duplicate(
-    chat_data: dict, owner_user_id: int, event: Event, now: float
-) -> str:
-    pending = _pending_duplicates(chat_data)
-    _prune_pending_duplicates(pending, now)
+def _new_pending_token(chat_data: dict) -> str:
+    """Pick an unused token without touching chat_data."""
+    pending = chat_data.get(PENDING_DUPLICATES_KEY)
+    taken = pending if isinstance(pending, dict) else {}
     token = secrets.token_urlsafe(8)
-    while token in pending:
+    while token in taken:
         token = secrets.token_urlsafe(8)
+    return token
+
+
+def _store_pending_duplicate(
+    chat_data: dict,
+    token: str,
+    message_id: int,
+    owner_user_id: int,
+    event: Event,
+    now: float,
+) -> bool:
+    """Record a prompt Telegram has accepted; never replace another prompt's entry."""
+    pending = _pending_duplicates(chat_data)
+    if token in pending:
+        return False
     pending[token] = {
         "owner_user_id": owner_user_id,
+        "message_id": message_id,
         "created_at": now,
         "event": {field: str(getattr(event, field) or "") for field in EVENT_FIELDS},
     }
-    _prune_pending_duplicates(pending, now)
-    return token
+    _prune_pending_duplicates(pending, now, keep=token)
+    return True
 
 
 def _event_from_pending(ev: dict) -> Event:
@@ -365,26 +386,38 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.effective_message.reply_text(event_creation_error_message)
         return
     if search.status == "found":
-        token = _store_pending_duplicate(context.chat_data, user_id, event, time.time())
+        token = _new_pending_token(context.chat_data)
         message = duplicate_event_question_message + "\n\n" + search.url
-        await update.effective_message.reply_text(
-            message,
-            disable_web_page_preview=True,
-            reply_markup=InlineKeyboardMarkup(
-                [
+        try:
+            sent = await update.effective_message.reply_text(
+                message,
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(
                     [
-                        InlineKeyboardButton(
-                            duplicate_event_create_button_text,
-                            callback_data=f"dup:create:{token}",
-                        ),
-                        InlineKeyboardButton(
-                            duplicate_event_skip_button_text,
-                            callback_data=f"dup:skip:{token}",
-                        ),
+                        [
+                            InlineKeyboardButton(
+                                duplicate_event_create_button_text,
+                                callback_data=f"dup:create:{token}",
+                            ),
+                            InlineKeyboardButton(
+                                duplicate_event_skip_button_text,
+                                callback_data=f"dup:skip:{token}",
+                            ),
+                        ]
                     ]
-                ]
-            ),
-        )
+                ),
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send duplicate prompt: {e.message}")
+            return
+        message_id = getattr(sent, "message_id", None)
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            logger.error("Duplicate prompt sent without a message id; not stored")
+            return
+        if not _store_pending_duplicate(
+            context.chat_data, token, message_id, user_id, event, time.time()
+        ):
+            logger.error("Duplicate prompt token already in use; not stored")
         return
     if search.status != "not_found":
         return
@@ -451,15 +484,22 @@ async def button_click_handler(
     action, token = match.groups()
 
     pending = _pending_duplicates(context.chat_data)
-    entry = pending.get(token)
-    if entry is None:
+    if token not in pending:
         # Already consumed, evicted or never issued: the prompt may show a result.
         await _safe_answer(query, duplicate_event_expired_message)
         return
-    if not _valid_pending_entry(entry) or _pending_expired(entry, time.time()):
+    entry = pending[token]
+    valid = _valid_pending_entry(entry)
+    # Only the message a token was issued on may act on it or be edited.
+    bound = valid and entry["message_id"] == query.message.message_id
+    if not valid or _pending_expired(entry, time.time()):
         pending.pop(token, None)
         await _safe_answer(query, duplicate_event_expired_message)
-        await _safe_edit(query, duplicate_event_expired_message)
+        if bound:
+            await _safe_edit(query, duplicate_event_expired_message)
+        return
+    if not bound:
+        await _safe_answer(query, duplicate_event_expired_message)
         return
     if query.from_user.id not in {entry["owner_user_id"], BotConfiguration.admin_id}:
         await _safe_answer(query, duplicate_event_not_owner_message, show_alert=True)

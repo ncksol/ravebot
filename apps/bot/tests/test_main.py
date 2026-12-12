@@ -1897,12 +1897,24 @@ def _pending_fields(**overrides):
     return fields
 
 
-def _pending_entry(owner=7, created_at=1000.0, **overrides):
+DUP_MESSAGE_ID = 50
+
+
+def _pending_entry(owner=7, created_at=1000.0, message_id=DUP_MESSAGE_ID, **overrides):
     return {
         "owner_user_id": owner,
+        "message_id": message_id,
         "created_at": created_at,
         "event": _pending_fields(**overrides),
     }
+
+
+def _issue(chat_data, owner, event, now, message_id=DUP_MESSAGE_ID):
+    token = main._new_pending_token(chat_data)
+    assert main._store_pending_duplicate(
+        chat_data, token, message_id, owner, event, now
+    )
+    return token
 
 
 def _without(mapping, key):
@@ -1948,6 +1960,9 @@ class TestPendingDuplicates:
             _without(_pending_entry(), "owner_user_id"),
             {**_pending_entry(), "created_at": "1000"},
             _without(_pending_entry(), "created_at"),
+            {**_pending_entry(), "message_id": "50"},
+            {**_pending_entry(), "message_id": True},
+            _without(_pending_entry(), "message_id"),
             {**_pending_entry(), "event": "not-a-dict"},
             {**_pending_entry(), "event": _without(_pending_fields(), "url")},
             _pending_entry(description=None),
@@ -1960,6 +1975,9 @@ class TestPendingDuplicates:
             "owner-missing",
             "created-str",
             "created-missing",
+            "message-str",
+            "message-bool",
+            "message-missing",
             "event-not-dict",
             "field-missing",
             "field-none",
@@ -1989,6 +2007,20 @@ class TestPendingDuplicates:
 
         assert main._pending_expired(entry, 1000.0 + age) is expired
 
+    @pytest.mark.parametrize(
+        "created_at",
+        [10**400, -(10**400), float("nan"), float("inf"), float("-inf")],
+        ids=["overflow", "neg-overflow", "nan", "inf", "neg-inf"],
+    )
+    def test_corrupt_timestamps_expire_without_crashing(self, created_at):
+        entry = _pending_entry(created_at=created_at)
+        pending = {"corrupt": entry, "none": None, "live": _pending_entry()}
+
+        assert main._pending_expired(entry, 1000.0) is True
+        main._prune_pending_duplicates(pending, 1000.0)
+
+        assert list(pending) == ["live"]
+
     def test_prune_retains_the_addressed_entry(self):
         pending = {
             "expired": _pending_entry(created_at=0.0),
@@ -2003,12 +2035,9 @@ class TestPendingDuplicates:
 
     def test_store_caps_at_fifty_evicting_the_oldest(self):
         chat_data, other_chat = {}, {}
-        other = main._store_pending_duplicate(other_chat, 7, _scraped_event(), 1000.0)
+        other = _issue(other_chat, 7, _scraped_event(), 1000.0)
 
-        tokens = [
-            main._store_pending_duplicate(chat_data, 7, _scraped_event(), 1000.0 + i)
-            for i in range(51)
-        ]
+        tokens = [_issue(chat_data, 7, _scraped_event(), 1000.0 + i) for i in range(51)]
 
         pending = chat_data[main.PENDING_DUPLICATES_KEY]
         assert len(pending) == main.MAX_PENDING_DUPLICATES == 50
@@ -2021,22 +2050,42 @@ class TestPendingDuplicates:
             main.PENDING_DUPLICATES_KEY: {"old": _pending_entry(created_at=0.0)}
         }
 
-        token = main._store_pending_duplicate(chat_data, 7, _scraped_event(), 1000.0)
+        token = _issue(chat_data, 7, _scraped_event(), 1000.0)
 
         assert list(chat_data[main.PENDING_DUPLICATES_KEY]) == [token]
+
+    @pytest.mark.parametrize(
+        "stored", [None, "junk", ["junk"]], ids=["missing", "string", "list"]
+    )
+    def test_new_token_never_touches_chat_data(self, stored):
+        chat_data = {} if stored is None else {main.PENDING_DUPLICATES_KEY: stored}
+        before = copy.deepcopy(chat_data)
+
+        token = main._new_pending_token(chat_data)
+
+        assert re.fullmatch(r"[A-Za-z0-9_-]{11}", token)
+        assert chat_data == before
+
+    def test_store_never_replaces_an_issued_token(self):
+        chat_data = {}
+        token = _issue(chat_data, 7, _scraped_event(), 1000.0, message_id=50)
+        original = copy.deepcopy(chat_data)
+
+        stored = main._store_pending_duplicate(
+            chat_data, token, 51, 8, _scraped_event(), 1001.0
+        )
+
+        assert stored is False
+        assert chat_data == original
 
     def test_token_collision_is_regenerated(self):
         chat_data = {}
         with patch(
             "main.secrets.token_urlsafe", side_effect=["tok-A", "tok-A", "tok-B"]
         ) as token_urlsafe:
-            first = main._store_pending_duplicate(
-                chat_data, 7, _scraped_event(), 1000.0
-            )
+            first = _issue(chat_data, 7, _scraped_event(), 1000.0)
             original = copy.deepcopy(chat_data[main.PENDING_DUPLICATES_KEY]["tok-A"])
-            second = main._store_pending_duplicate(
-                chat_data, 8, _scraped_event(), 1001.0
-            )
+            second = _issue(chat_data, 8, _scraped_event(), 1001.0)
 
         pending = chat_data[main.PENDING_DUPLICATES_KEY]
         assert (first, second) == ("tok-A", "tok-B")
@@ -2056,10 +2105,11 @@ class TestPendingDuplicates:
         )
         chat_data = {"unrelated": 1}
 
-        token = main._store_pending_duplicate(chat_data, 7, event, 1234.5)
+        token = _issue(chat_data, 7, event, 1234.5, message_id=77)
 
         assert chat_data[main.PENDING_DUPLICATES_KEY][token] == {
             "owner_user_id": 7,
+            "message_id": 77,
             "created_at": 1234.5,
             "event": {
                 "title": "Night",
@@ -2415,10 +2465,14 @@ class TestHandlerRouting:
         bot.edit_message_text.side_effect = lambda *a, **k: trace.append("edit")
         context = _routing_context(bot)
         event = _scraped_event()
-        token = main._store_pending_duplicate(
-            context.chat_data, user_id, event, time.time()
-        )
         message = _routed_message(bot, chat_type, chat_id, DUP_PROMPT, user_id=user_id)
+        token = _issue(
+            context.chat_data,
+            user_id,
+            event,
+            time.time(),
+            message_id=message.message_id,
+        )
         update = _callback_update(bot, user_id, message, data=f"dup:create:{token}")
 
         callbacks = _routed_callbacks(_routing_app(), update)
@@ -2445,7 +2499,13 @@ def _scraped_event():
     )
 
 
-async def _run_create_event(search_result, created=True, reply_error=None):
+async def _run_create_event(
+    search_result,
+    created=True,
+    reply_error=None,
+    chat_data=None,
+    sent=types.SimpleNamespace(message_id=DUP_MESSAGE_ID),
+):
     from events_calendar import EventSearchResult
 
     trace = []
@@ -2454,6 +2514,7 @@ async def _run_create_event(search_result, created=True, reply_error=None):
         trace.append("reply")
         if reply_error is not None:
             raise reply_error
+        return sent
 
     def post(event):
         trace.append("post")
@@ -2468,7 +2529,7 @@ async def _run_create_event(search_result, created=True, reply_error=None):
     update.effective_message.parse_entities.return_value = {object(): RA_EVENT_URL}
     update.effective_message.reply_text = AsyncMock(side_effect=reply)
     context = _command_context()
-    context.chat_data = {}
+    context.chat_data = {} if chat_data is None else chat_data
     context.user_data = {"unrelated": "keep"}
     event = _scraped_event()
     with (
@@ -2536,9 +2597,44 @@ class TestCreateEventSearch:
         assert all(len(data.encode("utf-8")) <= 64 for data in (create_data, skip_data))
         entry = context.chat_data[main.PENDING_DUPLICATES_KEY][token]
         assert entry["owner_user_id"] == MEMBER_ID
+        assert entry["message_id"] == DUP_MESSAGE_ID
         assert before <= entry["created_at"] <= time.time()
         assert entry["event"] == _stored_fields(event)
         assert context.user_data == {"unrelated": "keep"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply_error, sent",
+        [
+            (TelegramError("reply-down"), None),
+            (None, None),
+            (None, types.SimpleNamespace(message_id="50")),
+            (None, types.SimpleNamespace(message_id=True)),
+        ],
+        ids=["reply-error", "no-message", "id-str", "id-bool"],
+    )
+    async def test_unsent_prompt_at_cap_keeps_every_entry(self, reply_error, sent):
+        now = time.time()
+        pending = {
+            f"live{i:02d}": _pending_entry(owner=MEMBER_ID, created_at=now - 50 + i)
+            for i in range(main.MAX_PENDING_DUPLICATES)
+        }
+        chat_data = {main.PENDING_DUPLICATES_KEY: pending}
+        before = copy.deepcopy(chat_data)
+
+        update, context, _, create, refresh, error, trace = await _run_create_event(
+            ("found", "https://teamup.com/public/events/7"),
+            reply_error=reply_error,
+            chat_data=chat_data,
+            sent=sent,
+        )
+
+        assert trace == ["reply"]
+        assert context.chat_data == before
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        if reply_error is not None:
+            assert "Failed to send duplicate prompt: reply-down" in _rendered(error)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2592,7 +2688,7 @@ def _edits(bot):
 
 def _dup_prompt(bot, text=DUP_PROMPT, chat_type=ChatType.SUPERGROUP, chat_id=GROUP_ID):
     message = Message(
-        message_id=50,
+        message_id=DUP_MESSAGE_ID,
         date=datetime.datetime.now(datetime.timezone.utc),
         chat=Chat(id=chat_id, type=chat_type),
         text=text,
@@ -2607,12 +2703,15 @@ def _dup_update(bot, data, user_id=MEMBER_ID, text=DUP_PROMPT, query_id="callbac
     )
 
 
-def _store_dup(context, owner=MEMBER_ID, event=None, created_at=None):
-    return main._store_pending_duplicate(
+def _store_dup(
+    context, owner=MEMBER_ID, event=None, created_at=None, message_id=DUP_MESSAGE_ID
+):
+    return _issue(
         context.chat_data,
         owner,
         _scraped_event() if event is None else event,
         time.time() if created_at is None else created_at,
+        message_id=message_id,
     )
 
 
@@ -2816,8 +2915,21 @@ class TestDuplicateCallback:
         assert list(_pending(context)) == [live]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("kind", ["expired", "future", "invalid"])
-    async def test_dead_entry_is_removed_and_its_prompt_expired(self, kind):
+    @pytest.mark.parametrize(
+        "kind, edits_prompt",
+        [
+            ("expired", True),
+            ("future", True),
+            ("corrupt-time", True),
+            ("expired-elsewhere", False),
+            ("invalid", False),
+            ("unbound", False),
+            ("none", False),
+        ],
+    )
+    async def test_dead_entry_is_removed_and_its_prompt_expired(
+        self, kind, edits_prompt
+    ):
         bot = _routing_bot()
         context = _routing_context(bot)
         live = _store_dup(context)
@@ -2825,7 +2937,13 @@ class TestDuplicateCallback:
         _pending(context)["deadToken"] = {
             "expired": _pending_entry(owner=MEMBER_ID, created_at=now - 900.0),
             "future": _pending_entry(owner=MEMBER_ID, created_at=now + 60.0),
+            "corrupt-time": _pending_entry(owner=MEMBER_ID, created_at=10**400),
+            "expired-elsewhere": _pending_entry(
+                owner=MEMBER_ID, created_at=now - 900.0, message_id=99
+            ),
             "invalid": {**_pending_entry(owner=MEMBER_ID), "owner_user_id": "7"},
+            "unbound": _without(_pending_entry(owner=MEMBER_ID), "message_id"),
+            "none": None,
         }[kind]
 
         with _dup_mocks() as mocks:
@@ -2834,10 +2952,31 @@ class TestDuplicateCallback:
             )
 
         assert _answers(bot) == [(duplicate_event_expired_message, None)]
-        assert _edits(bot) == [duplicate_event_expired_message]
+        expected = [duplicate_event_expired_message] if edits_prompt else []
+        assert _edits(bot) == expected
         mocks.create.assert_not_called()
         mocks.refresh.assert_not_awaited()
         assert list(_pending(context)) == [live]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    @pytest.mark.parametrize("user_id", [MEMBER_ID, ADMIN_ID], ids=["owner", "admin"])
+    async def test_token_on_another_message_changes_nothing(self, action, user_id):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context, owner=MEMBER_ID, message_id=DUP_MESSAGE_ID + 1)
+        before = copy.deepcopy(_pending(context))
+        update = _dup_update(bot, f"dup:{action}:{token}", user_id=user_id)
+        assert update.callback_query.message.message_id == DUP_MESSAGE_ID
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert _pending(context) == before
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
