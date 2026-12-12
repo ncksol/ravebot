@@ -835,15 +835,42 @@ def _evict_stale_handle(
         del chat_data[key]
 
 
+def _release_handle(chat_data: dict, handle: str, owner_id: int) -> None:
+    # Telegram usernames are unique, so any other user's claim on it is stale.
+    known = chat_data.get(KNOWN_MEMBERS_KEY)
+    if isinstance(known, dict):
+        record = known.get(handle)
+        if isinstance(record, dict) and record.get("user_id") != owner_id:
+            del known[handle]
+    for other_id, other in _pending_view(chat_data).items():
+        if other_id == owner_id or not isinstance(other, dict):
+            continue
+        other_username = other.get("username")
+        if isinstance(other_username, str) and other_username.lower() == handle:
+            other["username"] = None
+    aliases = [
+        key
+        for key, value in chat_data.items()
+        if isinstance(key, str) and key.lower() == f"@{handle}" and value != owner_id
+    ]
+    for key in aliases:
+        del chat_data[key]
+
+
 def _reconcile_live_identity(chat_data: dict, target: Resolved, member) -> bool:
-    # The live record is the truth: drop every handle it disproves and, for a
-    # member still in the chat, re-index them under their live username.
+    # The live record is the truth: drop every handle it disproves and every
+    # other user's claim on the live handle. Only a human still in the chat is
+    # re-indexed under it.
     user = member.user
     live_username = (user.username or "").lower()
+    absent = _is_absent(member)
+    indexed_username = None if absent else user.username
     stale = [handle for handle in target.via_usernames if handle != live_username]
     for handle in stale:
-        _evict_stale_handle(chat_data, handle, target.user_id, user.username)
-    if not _is_absent(member) and not user.is_bot:
+        _evict_stale_handle(chat_data, handle, target.user_id, indexed_username)
+    if live_username:
+        _release_handle(chat_data, live_username, target.user_id)
+    if not absent and not user.is_bot:
         _remember_member(chat_data, user)
     return bool(stale)
 

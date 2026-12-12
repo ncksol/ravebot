@@ -50,11 +50,13 @@ from the `python_telegram_bot-20.6` and `APScheduler-3.10.4` wheels.
 - **Stale handle.** `/kick` live-checks every handle named by any mention, in any
   order. After a successful lookup, each handle that differs from the live username
   loses every alias: the `known_members` key, the pending entry's `username` (set to
-  the live one) and matching legacy `@handle` keys. This happens on every outcome,
-  including the absent and privileged refusals. A non-bot target still in the chat is
-  then re-indexed under their live username, which also clears any other pending
-  user's claim on it. The replies are checked in order: absent, privileged, stale
-  handle. The enrollment itself stays.
+  the live one, or cleared if the target has left) and matching legacy `@handle`
+  keys. Every other user's claim on the live username (its `known_members` key, their
+  pending `username` and legacy `@handle` keys) is released too, because Telegram
+  usernames are unique. Both happen on every outcome, including the absent and
+  privileged refusals and bot targets. Only a non-bot target still in the chat is
+  then re-indexed under their live username. The replies are checked in order:
+  absent, privileged, stale handle. The enrollment itself stays.
 - **Notice names.** The kick notice uses the stored pending name, then the live name,
   then the resolved name, then the user id, so it never shows an empty mention.
   `/guestlist` falls back from the stored name to the resolved name, then the user id.

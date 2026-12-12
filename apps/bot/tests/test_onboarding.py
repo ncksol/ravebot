@@ -2827,7 +2827,9 @@ class TestManualKick:
         assert names(calls) == ["lookup"]
         assert context.chat_data[KNOWN_MEMBERS_KEY] == known
         assert "@Guest" not in context.chat_data
-        assert context.chat_data[PENDING_KEY][7]["username"] == "Renamed"
+        # A departed member is not indexed under their live handle.
+        live_handle = None if expected == kick_not_member_message else "Renamed"
+        assert context.chat_data[PENDING_KEY][7]["username"] == live_handle
 
         await guest_list_command(
             admin_command("/guestlist @guest", mentions=["@guest"]), context
@@ -2847,6 +2849,7 @@ class TestManualKick:
                     "oldname": {"user_id": 7, "name": "Seven"},
                     "newname": {"user_id": 8, "name": "Eight"},
                 },
+                "@NewName": 8,
             },
             members=[live(make_user(7, "Seven", None, username="NewName"))],
         )
@@ -2860,6 +2863,7 @@ class TestManualKick:
         assert context.chat_data[KNOWN_MEMBERS_KEY] == {
             "newname": {"user_id": 7, "name": "Seven"}
         }
+        assert "@NewName" not in context.chat_data
         assert context.chat_data[PENDING_KEY][7]["username"] == "NewName"
         assert context.chat_data[PENDING_KEY][8]["username"] is None
 
@@ -2872,10 +2876,57 @@ class TestManualKick:
         )
         assert list(context.chat_data[PENDING_KEY]) == [8]
 
+    async def test_departed_member_releases_live_handle(self, admin, replies):
+        context, calls = kick_context(
+            {
+                PENDING_KEY: {
+                    7: make_entry("g7", name="Seven", username="oldname", welcome=11),
+                    8: make_entry("g8", name="Eight", username="newname", welcome=21),
+                },
+                KNOWN_MEMBERS_KEY: {
+                    "oldname": {"user_id": 7, "name": "Seven"},
+                    "newname": {"user_id": 8, "name": "Eight"},
+                },
+                "@NewName": 8,
+            },
+            members=[
+                live(
+                    make_user(7, "Seven", None, username="newname"),
+                    ChatMemberStatus.LEFT,
+                    False,
+                )
+            ],
+        )
+
+        await kick_command(
+            admin_command("/kick @oldname", mentions=["@oldname"]), context
+        )
+
+        replies.text.assert_awaited_once_with(kick_not_member_message)
+        assert names(calls) == ["lookup"]
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == {}
+        assert "@NewName" not in context.chat_data
+        assert context.chat_data[PENDING_KEY][7]["username"] is None
+        assert context.chat_data[PENDING_KEY][8]["username"] is None
+
+        await guest_list_command(
+            admin_command("/guestlist @newname", mentions=["@newname"]), context
+        )
+
+        assert replies.text.await_args_list[-1].args == (queue_user_not_found_message,)
+        replies.html.assert_not_awaited()
+        assert sorted(context.chat_data[PENDING_KEY]) == [7, 8]
+
     async def test_refused_bot_target_is_not_indexed(self, admin, replies):
         helper = User(id=99, first_name="Helper", is_bot=True, username="helperbot")
         context, calls = kick_context(
-            {KNOWN_MEMBERS_KEY: {"alice": dict(ALICE_RECORD)}},
+            {
+                KNOWN_MEMBERS_KEY: {
+                    "alice": dict(ALICE_RECORD),
+                    "helperbot": {"user_id": 8, "name": "Eight"},
+                },
+                "@HelperBot": 8,
+            },
             members=[live(helper, ChatMemberStatus.ADMINISTRATOR)],
         )
 
