@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import html
 import os
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 import threading
@@ -18,12 +19,12 @@ from telegram.ext import (
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ChatType, ParseMode
+from telegram.constants import ChatType, MessageLimit, ParseMode
 from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
 from dice import process_dice_event
-from models import Cache
+from models import Cache, Event
 from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration
 from handler_utils import is_old_command, remove_job_if_exists, should_ignore_command
 from onboarding import (  # noqa: F401
@@ -62,6 +63,7 @@ from text import (
     admin_access_error_message,
     upcoming_events_header,
     no_upcoming_events_message,
+    events_truncated_message,
     duplicate_event_message,
     duplicate_event_question_message,
     duplicate_event_create_button_text,
@@ -77,6 +79,9 @@ bot_start_time = datetime.datetime.now(datetime.timezone.utc)
 
 # Announcement update tracking key
 LAST_ANNOUNCEMENT_UPDATE_KEY = "last_announcement_update"
+
+# Telegram also caps raw message text at 32768 UTF-8 bytes; PTB has no constant.
+MAX_MESSAGE_HTML_BYTES = 32768
 
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
@@ -648,14 +653,52 @@ async def get_rave_message(context: ContextTypes.DEFAULT_TYPE):
         await update_cache(context)
         cache = context.chat_data.get("cache", cache)
 
-    message = upcoming_events_header
-    if cache is None or not cache.events:
-        message += no_upcoming_events_message
-    else:
-        for event in cache.events:
-            message += str(event) + "\n"
+    if cache is None:
+        return upcoming_events_header + no_upcoming_events_message
+    return format_rave_message(cache.events)
 
-    return message
+
+def _visible_text(html_text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", html_text))
+
+
+def _message_size(html_text: str) -> tuple[int, int]:
+    return len(_visible_text(html_text)), len(html_text.encode("utf-8"))
+
+
+def _fits_telegram(html_text: str) -> bool:
+    visible, raw = _message_size(html_text)
+    return visible <= MessageLimit.MAX_TEXT_LENGTH and raw <= MAX_MESSAGE_HTML_BYTES
+
+
+def format_rave_message(events: list[Event]) -> str:
+    if not events:
+        return upcoming_events_header + no_upcoming_events_message
+    lines = [str(event) + "\n" for event in events]
+    full = upcoming_events_header + "".join(lines)
+    if _fits_telegram(full):
+        return full
+
+    link = html.escape(get_calendar_link(), quote=True)
+
+    def footer(remaining: int) -> str:
+        return events_truncated_message.format(count=remaining, url=link)
+
+    # Tags and entities never span lines, so sizes add up piece by piece.
+    visible, raw = _message_size(upcoming_events_header)
+    shown = 0
+    for line in lines:
+        line_visible, line_raw = _message_size(line)
+        tail_visible, tail_raw = _message_size(footer(len(lines) - shown - 1))
+        if (
+            visible + line_visible + tail_visible > MessageLimit.MAX_TEXT_LENGTH
+            or raw + line_raw + tail_raw > MAX_MESSAGE_HTML_BYTES
+        ):
+            break
+        visible += line_visible
+        raw += line_raw
+        shown += 1
+    return upcoming_events_header + "".join(lines[:shown]) + footer(len(lines) - shown)
 
 
 async def update_cache(context: ContextTypes.DEFAULT_TYPE):

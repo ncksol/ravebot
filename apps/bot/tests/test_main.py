@@ -1,6 +1,7 @@
 import io
 import logging
 import sys
+from html.parser import HTMLParser
 
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
@@ -18,7 +19,9 @@ from telegram.constants import ChatType
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, ContextTypes
 from main import (
+    MAX_MESSAGE_HTML_BYTES,
     create_event_command,
+    format_rave_message,
     get_configured_announcement_job_name,
     register_configured_announcement_job,
     remove_job_if_exists,
@@ -34,7 +37,9 @@ from text import (
     admin_access_error_message,
     duplicate_event_question_message,
     event_creation_error_message,
+    events_truncated_message,
     no_upcoming_events_message,
+    upcoming_events_header,
 )
 import utils
 
@@ -656,6 +661,163 @@ class TestGetRaveMessage:
             await get_rave_message(context)
 
         mock_update_cache.assert_awaited_once_with(context)
+
+
+class _VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def _visible_len(text):
+    parser = _VisibleText()
+    parser.feed(text)
+    parser.close()
+    return len("".join(parser.parts))
+
+
+def _raw_len(text):
+    return len(text.encode("utf-8"))
+
+
+def _fits(text):
+    return _visible_len(text) <= 4096 and _raw_len(text) <= MAX_MESSAGE_HTML_BYTES
+
+
+def _event(title, url="https://ra.co/events/1", day=15):
+    return Event(
+        title=title,
+        start_time=f"2026-12-{day:02d}T20:00:00",
+        end_time=f"2026-12-{day:02d}T23:00:00",
+        location="Venue",
+        url=url,
+        description="",
+    )
+
+
+CALENDAR_LINK = 'https://teamup.com/ks?a=1&b="2"'
+ESCAPED_LINK = "https://teamup.com/ks?a=1&amp;b=&quot;2&quot;"
+
+
+def _footer(count):
+    return events_truncated_message.format(count=count, url=ESCAPED_LINK)
+
+
+class TestFormatRaveMessage:
+    @pytest.fixture(autouse=True)
+    def calendar_link(self):
+        with patch("main.get_calendar_link", return_value=CALENDAR_LINK):
+            yield
+
+    def test_no_events(self):
+        assert (
+            format_rave_message([])
+            == upcoming_events_header + no_upcoming_events_message
+        )
+
+    @pytest.mark.parametrize("extra", [0, 1])
+    def test_exact_visible_limit(self, extra):
+        first = _event("First & <b>", day=15)
+        base = [first, _event("&<b>", day=16)]
+        lines = [str(event) + "\n" for event in base]
+        pad = 4096 - _visible_len(upcoming_events_header + "".join(lines)) + extra
+        second = _event("&<b>" + "\U0001f389" * pad, day=16)
+        lines = [str(first) + "\n", str(second) + "\n"]
+        full = upcoming_events_header + "".join(lines)
+        assert _visible_len(full) == 4096 + extra
+        assert _raw_len(full) < MAX_MESSAGE_HTML_BYTES
+
+        result = format_rave_message([first, second])
+
+        if extra:
+            assert result == upcoming_events_header + lines[0] + _footer(1)
+        else:
+            assert result == full
+
+    def test_many_events_keep_longest_fitting_prefix(self):
+        events = [
+            _event(f"Event {i:03d} " + "x" * 40, f"https://ra.co/events/{i}")
+            for i in range(300)
+        ]
+        lines = [str(event) + "\n" for event in events]
+        expected = next(
+            candidate
+            for shown in range(len(lines), -1, -1)
+            for candidate in [
+                upcoming_events_header
+                + "".join(lines[:shown])
+                + _footer(len(lines) - shown)
+            ]
+            if _fits(candidate)
+        )
+
+        result = format_rave_message(events)
+
+        assert result == expected
+        assert _fits(result)
+        shown = sum(1 for line in lines if line in result)
+        assert 0 < shown < 300
+        assert result.endswith(_footer(300 - shown))
+        assert f'href="{ESCAPED_LINK}"' in result
+
+    def test_oversized_first_line_counts_all_events(self):
+        events = [_event("x" * 5000), _event("small", day=16)]
+
+        result = format_rave_message(events)
+
+        assert result == upcoming_events_header + _footer(2)
+
+    def test_raw_limit_exact_and_plus_one(self):
+        first = _event("A", "https://ra.co/events/1", day=15)
+        base_url = "https://ra.co/events/2?q="
+        baseline = upcoming_events_header + "".join(
+            str(event) + "\n" for event in [first, _event("B", base_url, day=16)]
+        )
+        ampersands = (MAX_MESSAGE_HTML_BYTES - _raw_len(baseline)) // 10
+        url = base_url + "&" * ampersands
+        probe = upcoming_events_header + "".join(
+            str(event) + "\n" for event in [first, _event("B", url, day=16)]
+        )
+        title = "B" + "y" * (MAX_MESSAGE_HTML_BYTES - _raw_len(probe))
+        second = _event(title, url, day=16)
+        lines = [str(first) + "\n", str(second) + "\n"]
+        full = upcoming_events_header + "".join(lines)
+        assert _raw_len(full) == MAX_MESSAGE_HTML_BYTES
+        assert _visible_len(full) < 4096
+
+        assert format_rave_message([first, second]) == full
+
+        longer = _event(title + "x", url, day=16)
+        over = upcoming_events_header + lines[0] + str(longer) + "\n"
+        assert _raw_len(over) == MAX_MESSAGE_HTML_BYTES + 1
+        assert _visible_len(over) < 4096
+
+        assert format_rave_message([first, longer]) == (
+            upcoming_events_header + lines[0] + _footer(1)
+        )
+
+    @pytest.mark.asyncio
+    async def test_get_rave_message_uses_formatter(self):
+        context = MagicMock()
+        events = [_event("x" * 5000), _event("small", day=16)]
+        context.chat_data = {
+            "cache": Cache(
+                datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+                events,
+            )
+        }
+
+        with (
+            patch("main._cache_needs_refresh", return_value=False),
+            patch("main.update_cache", new_callable=AsyncMock) as refresh,
+        ):
+            message = await get_rave_message(context)
+
+        assert message == upcoming_events_header + _footer(2)
+        refresh.assert_not_awaited()
 
 
 class TestIsOldCommand:
