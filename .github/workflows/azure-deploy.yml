@@ -7,43 +7,130 @@ on:
     types: [completed]
     branches: [main]
 
-permissions:
-  contents: write
-
 jobs:
-  build-and-deploy:
-    name: Build and Deploy to Azure
+  resolve:
+    name: Resolve deployment target
     runs-on: ubuntu-latest
+    permissions: {}
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - name: Resolve deployment target
+        id: target
+        env:
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! test "$GITHUB_REF" = "refs/heads/main"; then
+              echo "::error::Manual deploys are only allowed from main (got $GITHUB_REF)"
+              exit 1
+            fi
+            TARGET_SHA="$GITHUB_SHA"
+          else
+            TARGET_SHA="$RUN_HEAD_SHA"
+          fi
+          if ! echo "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Could not resolve a deployment commit"
+            exit 1
+          fi
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Build and Deploy to Azure
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: azure-deploy-prod
+      cancel-in-progress: false
+      queue: max
     env:
       RESOURCE_GROUP: ravebot-rg
       CONTAINER_APP_NAME: ravebot
       ACR_REGISTRY: ravebotacr.azurecr.io
       IMAGE_NAME: ravebot
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Check target is current main
+        id: current
+        run: |
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "$MAIN_SHA" ]; then
+            echo "::error::Could not read the main branch tip"
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$TARGET_SHA" ]; then
+            echo "::notice::$TARGET_SHA is no longer main HEAD ($MAIN_SHA); skipping deploy"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Determine next version
         id: version
+        if: steps.current.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Get latest release tag (e.g. v1.0.3), default to v0.0.0
-          LATEST=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // "v0.0.0"')
-          echo "Latest release: $LATEST"
+          # Print the commit a remote tag points to, preferring the peeled
+          # commit of an annotated tag. Prints nothing when the tag is absent.
+          tag_commit() {
+            local refs="$1" tag="$2" peeled direct
+            peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1 }')
+            direct=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1 }')
+            printf '%s' "${peeled:-$direct}"
+          }
 
-          # Increment patch version
-          MAJOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f1)
-          MINOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f2)
-          PATCH=$(echo "$LATEST" | sed 's/v//' | cut -d. -f3)
-          NEXT="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          # Latest published release tag (e.g. v1.0.3); drafts never count
+          LATEST=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [ -z "$LATEST" ]; then
+            echo "No published release yet"
+            NEXT="v0.0.1"
+          else
+            echo "Latest release: $LATEST"
+            SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            if [[ ! "$LATEST" =~ $SEMVER ]]; then
+              echo "::error::Latest release tag '$LATEST' is not a canonical vMAJOR.MINOR.PATCH"
+              exit 1
+            fi
+
+            LATEST_REFS=$(git ls-remote --tags origin "refs/tags/${LATEST}" "refs/tags/${LATEST}^{}")
+            if [ "$(tag_commit "$LATEST_REFS" "$LATEST")" = "$TARGET_SHA" ]; then
+              echo "::notice::$LATEST already points to $TARGET_SHA; redeploying it without a new release"
+              echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+              echo "create_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Increment the patch in Python: its integers cannot overflow
+            NEXT=$(python3 -c 'import sys; v = sys.argv[1][1:].split("."); print(f"v{v[0]}.{v[1]}.{int(v[2]) + 1}")' "$LATEST")
+          fi
           echo "Next version: $NEXT"
+
+          NEXT_REFS=$(git ls-remote --tags origin "refs/tags/${NEXT}" "refs/tags/${NEXT}^{}")
+          NEXT_SHA=$(tag_commit "$NEXT_REFS" "$NEXT")
+          if [ -n "$NEXT_SHA" ] && [ "$NEXT_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::Tag $NEXT already exists on $NEXT_SHA, not $TARGET_SHA"
+            exit 1
+          fi
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "create_release=true" >> "$GITHUB_OUTPUT"
 
       - name: Validate deployment prerequisites
+        if: steps.current.outputs.deploy == 'true'
         env:
           AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -56,8 +143,7 @@ jobs:
           for name in \
             AZURE_CREDENTIALS \
             ACR_USERNAME \
-            ACR_PASSWORD \
-            ANNOUNCEMENT_CHAT_ID
+            ACR_PASSWORD
           do
             if [ -z "${!name}" ]; then
               echo "::error::$name secret is required for production deployment"
@@ -90,50 +176,276 @@ jobs:
 
           echo "Deployment prerequisites are configured"
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create ${{ steps.version.outputs.version }} \
-            --target ${{ github.sha }} \
-            --title "${{ steps.version.outputs.version }}" \
-            --generate-notes
-
       - name: Login to Azure
+        if: steps.current.outputs.deploy == 'true'
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Login to Azure Container Registry
+        if: steps.current.outputs.deploy == 'true'
         uses: azure/docker-login@v2
         with:
           login-server: ${{ env.ACR_REGISTRY }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push Docker image
+      - name: Build and push run image
+        id: image
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          docker build \
-            --build-arg APP_VERSION=${{ steps.version.outputs.version }} \
-            -t ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
-            -t ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:latest \
-            ./apps/bot
-          docker push ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-          docker push ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          SHA_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          REPO_DIGEST="${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"
+
+          # The commit tag is only pushed after a deploy, so an existing one is the
+          # image that shipped: reuse its digest when it carries this version, and
+          # rebuild only when the registry API, asked with the registry credentials,
+          # reports the manifest or repository as unknown. docker manifest inspect
+          # reports auth and other failures as a missing manifest, so ask the
+          # registry for this tag directly: the probe exits 0 when the tag exists,
+          # 44 when it is confirmed absent and any other code when the answer
+          # proves neither.
+          PROBE_RC=0
+          python3 - <<'PY' || PROBE_RC=$?
+          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+
+          REGISTRY = os.environ["ACR_REGISTRY"]
+          URL = "https://{}/v2/{}/manifests/{}".format(
+              REGISTRY, os.environ["IMAGE_NAME"], os.environ["TARGET_SHA"]
+          )
+          ACCEPT = ", ".join(
+              (
+                  "application/vnd.docker.distribution.manifest.v2+json",
+                  "application/vnd.docker.distribution.manifest.list.v2+json",
+                  "application/vnd.oci.image.manifest.v1+json",
+                  "application/vnd.oci.image.index.v1+json",
+              )
+          )
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+
+          OPENER = urllib.request.build_opener(NoRedirect)
+
+
+          def get(url, headers):
+              try:
+                  request = urllib.request.Request(url, headers=headers)
+                  with OPENER.open(request, timeout=30) as response:
+                      return response.status, response.headers, response.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.headers, e.read()
+
+
+          def fail(reason):
+              # Never print credentials, tokens or response bodies.
+              print(f"Registry probe failed: {reason}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def port(parts):
+              return 443 if parts.port is None else parts.port
+
+
+          def probe():
+              user = os.environ.get("ACR_USERNAME", "")
+              password = os.environ.get("ACR_PASSWORD", "")
+              if not user or not password:
+                  fail("missing registry credentials")
+              basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+              # Authenticate from the first request, so no 404 answers an anonymous one.
+              status, headers, body = get(URL, {"Accept": ACCEPT, "Authorization": basic})
+              if status == 401:
+                  scheme, _, params = headers.get("WWW-Authenticate", "").partition(" ")
+                  params = dict(re.findall(r'(\w+)="([^"]*)"', params))
+                  realm = urllib.parse.urlsplit(params.get("realm", ""))
+                  home = urllib.parse.urlsplit("https://" + REGISTRY)
+                  # Send the credentials only to an https realm on the registry itself.
+                  if (
+                      scheme.lower() != "bearer"
+                      or realm.scheme != "https"
+                      or realm.username is not None
+                      or realm.password is not None
+                      or realm.hostname != home.hostname
+                      or port(realm) != port(home)
+                  ):
+                      fail("untrusted token challenge")
+                  scope = {k: params[k] for k in ("service", "scope") if k in params}
+                  query = "&".join(filter(None, (realm.query, urllib.parse.urlencode(scope))))
+                  token_url = urllib.parse.urlunsplit(realm._replace(query=query, fragment=""))
+                  status, _, body = get(token_url, {"Authorization": basic})
+                  if status != 200:
+                      fail(f"token request HTTP {status}")
+                  data = json.loads(body)
+                  token = None
+                  if isinstance(data, dict):
+                      token = data.get("token") or data.get("access_token")
+                  if not token or not isinstance(token, str):
+                      fail("no token in the token response")
+                  bearer = {"Accept": ACCEPT, "Authorization": "Bearer " + token}
+                  status, _, body = get(URL, bearer)
+              if status == 200:
+                  sys.exit(0)
+              if status == 404:
+                  try:
+                      errors = json.loads(body).get("errors")
+                  except (ValueError, AttributeError):
+                      errors = None
+                  if (
+                      isinstance(errors, list)
+                      and errors
+                      and all(
+                          isinstance(e, dict)
+                          and e.get("code") in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")
+                          for e in errors
+                      )
+                  ):
+                      sys.exit(44)
+              fail(f"HTTP {status}")
+
+
+          try:
+              probe()
+          except Exception as e:
+              fail(type(e).__name__)
+          PY
+          if [ "$PROBE_RC" -eq 0 ]; then
+            if ! docker pull "${SHA_IMAGE}"; then
+              echo "::error::Could not pull the existing ${SHA_IMAGE}"
+              exit 1
+            fi
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${SHA_IMAGE}" || true)
+            case "$DIGEST" in
+              "${REPO_DIGEST}"*) ;;
+              *)
+                echo "::error::${SHA_IMAGE} exists but has no ${REPO_DIGEST} digest"
+                exit 1
+                ;;
+            esac
+            IMAGE_ENV=$(docker inspect --format='{{range .Config.Env}}{{println .}}{{end}}' "${SHA_IMAGE}")
+            if ! grep -Fxq "APP_VERSION=${APP_VERSION}" <<< "$IMAGE_ENV"; then
+              echo "::error::${SHA_IMAGE} exists but was not built as ${APP_VERSION}"
+              exit 1
+            fi
+            BUILD_IMAGE="$SHA_IMAGE"
+            IMAGE_REF="$DIGEST"
+            REUSED=true
+          elif [ "$PROBE_RC" -eq 44 ]; then
+            BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker build \
+              --build-arg APP_VERSION="${APP_VERSION}" \
+              -t "${BUILD_IMAGE}" \
+              ./apps/bot
+            docker push "${BUILD_IMAGE}"
+
+            # Deploy the pushed digest; fall back to the run-unique tag.
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BUILD_IMAGE}" || true)
+            case "$DIGEST" in
+              "${REPO_DIGEST}"*) IMAGE_REF="$DIGEST" ;;
+              *) IMAGE_REF="$BUILD_IMAGE" ;;
+            esac
+            REUSED=false
+          else
+            echo "::error::Could not confirm whether ${SHA_IMAGE} exists"
+            exit 1
+          fi
+          if [ -z "$IMAGE_REF" ]; then
+            echo "::error::Could not resolve the pushed image"
+            exit 1
+          fi
+          echo "build=${BUILD_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "reused=${REUSED}" >> "$GITHUB_OUTPUT"
+
+      - name: Re-check target is still current main
+        id: pre_deploy_current
+        if: steps.current.outputs.deploy == 'true'
+        run: |
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "$MAIN_SHA" ]; then
+            echo "::error::Could not read the main branch tip"
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$TARGET_SHA" ]; then
+            echo "::notice::main moved to $MAIN_SHA during the build; skipping deploy of $TARGET_SHA"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Deploy to Azure Container Apps
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
         env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
           ANNOUNCEMENT_CHAT_ID: ${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}
           ANNOUNCEMENT_INTERVAL_SECONDS: ${{ vars.ANNOUNCEMENT_INTERVAL_SECONDS || '3600' }}
           ANNOUNCEMENT_FIRST_RUN_SECONDS: ${{ vars.ANNOUNCEMENT_FIRST_RUN_SECONDS || '60' }}
         run: |
+          if [ -z "$IMAGE_REF" ]; then
+            echo "::error::No pushed image to deploy"
+            exit 1
+          fi
           az containerapp update \
             --only-show-errors \
             --resource-group "${RESOURCE_GROUP}" \
             --name "${CONTAINER_APP_NAME}" \
-            --image "${ACR_REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}" \
+            --image "${IMAGE_REF}" \
             --set-env-vars \
               ANNOUNCEMENT_CHAT_ID="${ANNOUNCEMENT_CHAT_ID}" \
               ANNOUNCEMENT_INTERVAL_SECONDS="${ANNOUNCEMENT_INTERVAL_SECONDS}" \
               ANNOUNCEMENT_FIRST_RUN_SECONDS="${ANNOUNCEMENT_FIRST_RUN_SECONDS}" \
             --output none
+
+      - name: Promote commit and latest image tags
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        env:
+          BUILD_IMAGE: ${{ steps.image.outputs.build }}
+          REUSED: ${{ steps.image.outputs.reused }}
+        run: |
+          # A reused image already is the commit tag; only move latest to it.
+          if [ "$REUSED" != "true" ]; then
+            docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+            docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          fi
+          docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
+          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
+
+      - name: Create GitHub Release
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true' &&
+          steps.version.outputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Publish the tag first. A non-force push never moves an existing tag,
+          # so a concurrent writer's tag must already point to this commit.
+          git tag "$VERSION" "$TARGET_SHA"
+          if ! git push origin "refs/tags/${VERSION}"; then
+            REFS=$(git ls-remote --tags origin "refs/tags/${VERSION}" "refs/tags/${VERSION}^{}")
+            PEELED=$(printf '%s\n' "$REFS" | awk -v ref="refs/tags/${VERSION}^{}" '$2 == ref { print $1 }')
+            DIRECT=$(printf '%s\n' "$REFS" | awk -v ref="refs/tags/${VERSION}" '$2 == ref { print $1 }')
+            REMOTE_SHA="${PEELED:-$DIRECT}"
+            if [ "$REMOTE_SHA" != "$TARGET_SHA" ]; then
+              echo "::error::Tag $VERSION points to ${REMOTE_SHA:-no readable commit}, not $TARGET_SHA"
+              exit 1
+            fi
+            echo "::notice::Tag $VERSION already points to $TARGET_SHA"
+          fi
+
+          gh release create "$VERSION" \
+            --verify-tag \
+            --title "$VERSION" \
+            --generate-notes

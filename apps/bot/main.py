@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import html
 import os
 from collections import defaultdict
 from collections.abc import Mapping
@@ -18,7 +19,7 @@ from telegram.ext import (
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatType, ParseMode
 from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
@@ -32,7 +33,13 @@ from events_calendar import (
     create_calendar_event,
     search_event,
 )
-from utils import get_name, get_mention, logger, validate_and_sanitize_url
+from utils import (
+    get_name,
+    get_mention,
+    logger,
+    redact_url_for_log,
+    validate_and_sanitize_url,
+)
 from text import (
     welcome_message,
     success_message,
@@ -73,10 +80,9 @@ rate_limit_lock = threading.Lock()  # Thread-safe lock for rate limiting
 
 
 async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info(f"Received /rave command from user {update.effective_user.id}")
-    if is_old_command(update, context):
-        logger.info("Command is old, ignoring")
+    if should_ignore_command(update, context):
         return
+    logger.info(f"Received /rave command from user {update.effective_user.id}")
     message = await get_rave_message(context)
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
@@ -88,16 +94,16 @@ async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     await update_cache(context)
     await update_announcement(context, update.effective_chat.id)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info(f"Received /help command from user {update.effective_user.id}")
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
+    logger.info(f"Received /help command from user {update.effective_user.id}")
     await context.bot.send_message(chat_id=update.effective_chat.id, text=help_message)
     logger.info("Help command completed")
 
@@ -172,7 +178,7 @@ async def whois_reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def set_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -206,7 +212,7 @@ async def set_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def unset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -251,7 +257,7 @@ def is_rate_limited(user_id: int) -> bool:
 
 
 async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
 
     # Check rate limiting
@@ -297,7 +303,8 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     logger.info(
-        f"Valid URL from user {username} (ID: {user_id}): {sanitized_url}, domain: {domain}"
+        f"Valid URL from user {username} (ID: {user_id}): "
+        f"{redact_url_for_log(sanitized_url)}, domain: {domain}"
     )
 
     event = None
@@ -307,7 +314,9 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         event = await process_dice_event(sanitized_url)
 
     if event is None:
-        logger.error(f"Event processing failed for URL: {sanitized_url}")
+        logger.error(
+            f"Event processing failed for URL: {redact_url_for_log(sanitized_url)}"
+        )
         await update.effective_message.reply_text(event_creation_error_message)
         return
 
@@ -353,6 +362,13 @@ async def button_click_handler(
 ) -> None:
     query = update.callback_query
     await query.answer()
+    if query.message is None:
+        return
+    if (
+        query.message.chat.type == ChatType.PRIVATE
+        and query.from_user.id != BotConfiguration.admin_id
+    ):
+        return
     if query.data == "duplicate_event_skip":
         message = query.message.text.replace(
             duplicate_event_question_message, duplicate_event_message
@@ -373,7 +389,7 @@ async def button_click_handler(
 
 
 async def guest_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -410,7 +426,7 @@ async def guest_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -432,7 +448,9 @@ async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     success = remove_job_if_exists(str(user_id), context)
     if success:
         await context.bot.send_message(
-            chat_id=update.effective_chat.id, text=kick_message.format(name=mention)
+            chat_id=update.effective_chat.id,
+            text=kick_message.format(name=mention),
+            parse_mode=ParseMode.HTML,
         )
         await clean_up_welcome_message(context, update.effective_chat.id, user_id)
         await clean_up_warn_message(context, update.effective_chat.id, user_id)
@@ -445,7 +463,7 @@ async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     message = get_calendar_link()
     await context.bot.send_message(
@@ -458,7 +476,7 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin command to check bot health and status."""
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -468,7 +486,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_message = "🤖 <b>Bot Status</b>\n\n"
 
     # Version
-    app_version = os.environ.get("APP_VERSION", "dev")
+    app_version = html.escape(os.environ.get("APP_VERSION", "dev"), quote=True)
     status_message += f"📦 Version: {app_version}\n"
 
     # Check bot basic info
@@ -478,10 +496,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     minutes, seconds = divmod(remainder, 60)
     status_message += f"⏱️ Uptime: {hours}h {minutes}m {seconds}s\n"
 
-    # Determine where to read announcement data from
-    # Use configured announcement chat data if available, otherwise current chat data
+    # Read announcement data only from the configured chat when one is set
     status_chat_data = context.chat_data
     if AnnouncementConfiguration.chat_id is not None:
+        status_chat_data = {}
         application = getattr(context, "application", None)
         app_chat_data = getattr(application, "chat_data", None)
         if isinstance(app_chat_data, Mapping):
@@ -517,13 +535,18 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         status_message += f"📌 Announcement message: {announcement_id}\n"
 
-    last_announcement_update = context.bot_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
+    last_announcement_update = status_chat_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
     if last_announcement_update:
-        outcome = last_announcement_update.get("outcome", "unknown")
-        timestamp = last_announcement_update.get("timestamp", "unknown")
+        outcome = html.escape(
+            str(last_announcement_update.get("outcome", "unknown")), quote=True
+        )
+        timestamp = html.escape(
+            str(last_announcement_update.get("timestamp", "unknown")), quote=True
+        )
         status_message += "🧾 Last announcement update: " f"{outcome} at {timestamp}"
         if last_announcement_update.get("reason"):
-            status_message += f" ({last_announcement_update['reason']})"
+            reason = html.escape(str(last_announcement_update["reason"]), quote=True)
+            status_message += f" ({reason})"
         status_message += "\n"
     else:
         status_message += "🧾 Last announcement update: Not recorded\n"
@@ -624,13 +647,14 @@ def is_recoverable_announcement_edit_error(error_message: str) -> bool:
 def record_announcement_update_status(
     context: ContextTypes.DEFAULT_TYPE, outcome: str, reason: str
 ):
-    context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
+    context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S"
         ),
         "outcome": outcome,
         "reason": reason,
     }
+    context.bot_data.pop(LAST_ANNOUNCEMENT_UPDATE_KEY, None)
 
 
 async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
@@ -890,11 +914,101 @@ async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE):
         logger.warning(f"Failed to delete kick message: {e.message}")
 
 
+def should_ignore_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if update.message is None:
+        user = update.effective_user
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: non-message update from user {user_id}")
+        return True
+    user = update.effective_user
+    if update.effective_chat.type == ChatType.PRIVATE and (
+        user is None or user.id != BotConfiguration.admin_id
+    ):
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: private chat from user {user_id}")
+        return True
+    if is_old_command(update, context):
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: stale message from user {user_id}")
+        return True
+    return False
+
+
 def is_old_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return True
     difference = abs(
         update.message.date - datetime.datetime.now(update.message.date.tzinfo)
     )
     return difference.total_seconds() > 60
+
+
+def register_handlers(application: Application) -> None:
+    rave_handler = CommandHandler(
+        "rave", rave_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(rave_handler)
+
+    update_hander = CommandHandler(
+        "update", update_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(update_hander)
+
+    help_handler = CommandHandler(
+        "help", help_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(help_handler)
+
+    set_handler = CommandHandler("set", set_command, filters=filters.UpdateType.MESSAGE)
+    application.add_handler(set_handler)
+
+    unset_handler = CommandHandler(
+        "unset", unset_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(unset_handler)
+
+    application.add_handler(
+        MessageHandler(
+            filters.StatusUpdate.NEW_CHAT_MEMBERS, new_member_welcome_command
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, member_left_command)
+    )
+
+    whois_handler = MessageHandler(
+        filters.Regex(r"(?i)(^|\s+)#whois($|\s+)") & filters.ChatType.GROUPS,
+        whois_reply_command,
+    )
+    application.add_handler(whois_handler)
+
+    create_event_handler = CommandHandler(
+        "createevent", create_event_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(create_event_handler)
+
+    guest_list_handler = CommandHandler(
+        "guestlist", guest_list_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(guest_list_handler)
+
+    kick_handler = CommandHandler(
+        "kick", kick_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(kick_handler)
+
+    calendar_handler = CommandHandler(
+        "calendar", calendar_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(calendar_handler)
+
+    status_handler = CommandHandler(
+        "status", status_command, filters=filters.UpdateType.MESSAGE
+    )
+    application.add_handler(status_handler)
+
+    application.add_handler(CallbackQueryHandler(button_click_handler))
 
 
 if __name__ == "__main__":
@@ -910,52 +1024,7 @@ if __name__ == "__main__":
     )
 
     # Register all handlers
-    rave_handler = CommandHandler("rave", rave_command)
-    application.add_handler(rave_handler)
-
-    update_hander = CommandHandler("update", update_command)
-    application.add_handler(update_hander)
-
-    help_handler = CommandHandler("help", help_command)
-    application.add_handler(help_handler)
-
-    set_handler = CommandHandler("set", set_command)
-    application.add_handler(set_handler)
-
-    unset_handler = CommandHandler("unset", unset_command)
-    application.add_handler(unset_handler)
-
-    application.add_handler(
-        MessageHandler(
-            filters.StatusUpdate.NEW_CHAT_MEMBERS, new_member_welcome_command
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, member_left_command)
-    )
-
-    whois_handler = MessageHandler(
-        filters.Regex(r"(?i)(^|\s+)#whois($|\s+)"), whois_reply_command
-    )
-    application.add_handler(whois_handler)
-
-    create_event_handler = CommandHandler("createevent", create_event_command)
-    application.add_handler(create_event_handler)
-
-    guest_list_handler = CommandHandler("guestlist", guest_list_command)
-    application.add_handler(guest_list_handler)
-
-    kick_handler = CommandHandler("kick", kick_command)
-    application.add_handler(kick_handler)
-
-    calendar_handler = CommandHandler("calendar", calendar_command)
-    application.add_handler(calendar_handler)
-
-    status_handler = CommandHandler("status", status_command)
-    application.add_handler(status_handler)
-
-    application.add_handler(CallbackQueryHandler(button_click_handler))
+    register_handlers(application)
 
     # Add error handler to log all errors
     async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

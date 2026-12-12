@@ -1,20 +1,34 @@
+import io
+import logging
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 import datetime
-from telegram import Update, User, Chat, Message
+from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User
+from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
-from telegram.ext import ContextTypes
+from telegram.ext import Application, ContextTypes
 from main import (
+    create_event_command,
     get_configured_announcement_job_name,
     register_configured_announcement_job,
     remove_job_if_exists,
     get_rave_message,
     update_cache,
     is_old_command,
+    should_ignore_command,
     update_announcement_timer,
 )
 from models import Cache, Event
-from text import no_upcoming_events_message
+from text import (
+    admin_access_error_message,
+    duplicate_event_question_message,
+    event_creation_error_message,
+    kick_message,
+    no_upcoming_events_message,
+)
+import utils
+from utils import get_mention
 
 
 class TestRemoveJobIfExists:
@@ -125,7 +139,7 @@ class TestUpdateAnnouncement:
         context.bot.send_message.assert_not_called()
         edited_message.pin.assert_called_once_with(disable_notification=True)
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -153,9 +167,9 @@ class TestUpdateAnnouncement:
             disable_notification=True,
         )
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
         assert (
-            "not modified" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+            "not modified" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         )
 
     @pytest.mark.asyncio
@@ -179,8 +193,8 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_not_called()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
-        assert "pin failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -215,7 +229,7 @@ class TestUpdateAnnouncement:
         context.bot.delete_message.assert_called_once_with(
             chat_id=-1001234567890, message_id=111
         )
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -237,7 +251,7 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_not_called()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -259,9 +273,9 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_called_once()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
         assert (
-            "create failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+            "create failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         )
 
     @pytest.mark.asyncio
@@ -289,10 +303,38 @@ class TestUpdateAnnouncement:
         await update_announcement(context, -1001234567890)
 
         assert context.chat_data["announcement_id"] == 222
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
-        assert "pin failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         context.bot.unpin_chat_message.assert_not_called()
         context.bot.delete_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("main.get_rave_message", new_callable=AsyncMock)
+    async def test_update_removes_only_legacy_status(self, mock_get_rave_message):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        edited_message = MagicMock()
+        edited_message.message_id = 111
+        edited_message.pin = AsyncMock()
+
+        context = MagicMock()
+        context.chat_data = {"announcement_id": 111}
+        context.bot_data = {
+            K: {
+                "timestamp": "legacy-time",
+                "outcome": "failure",
+                "reason": "legacy",
+            },
+            "update_timers": {-2: True},
+        }
+        context.bot.edit_message_text = AsyncMock(return_value=edited_message)
+
+        await update_announcement(context, -1001234567890)
+
+        assert context.bot_data == {"update_timers": {-2: True}}
+        assert context.chat_data[K]["outcome"] == "success"
+        assert set(context.chat_data[K]) == {"timestamp", "outcome", "reason"}
 
 
 class TestUpdateCache:
@@ -370,6 +412,40 @@ class TestUpdateCache:
         assert context.chat_data["cache"].events == []
         assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            {"events": None},
+            {"events": []},
+            {"events": [None]},
+            {"events": [{"start_dt": "bad"}]},
+        ],
+    )
+    @patch("events_calendar.requests.get")
+    async def test_invalid_envelope_preserves_cache(self, mock_get, body):
+        event = Event(
+            title="Existing Event",
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location="Existing Venue",
+            url="https://example.com/existing",
+            description="Existing description",
+        )
+        previous_timestamp = datetime.datetime(2024, 1, 1)
+        cache = Cache(previous_timestamp, [event])
+        mock_get.return_value.json.return_value = body
+        context = MagicMock()
+        context.chat_data = {"cache": cache}
+
+        await update_cache(context)
+
+        malformed = body != {"events": []}
+        assert context.chat_data["cache"] is cache
+        assert cache.events == ([event] if malformed else [])
+        assert (cache.last_update == previous_timestamp) is malformed
+
 
 class TestGetRaveMessage:
     @pytest.mark.asyncio
@@ -403,6 +479,44 @@ class TestGetRaveMessage:
 
         assert "Event 1" in message
         assert "Venue 1" in message
+        mock_update_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_renders_legacy_non_string_fields(
+        self, mock_update_cache
+    ):
+        legacy = Event(
+            title=2026,
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location=123,
+            url=["https://ra.co/events/7"],
+            description="",
+        )
+        current = Event(
+            title="Event 2",
+            start_time="2024-01-16T20:00:00",
+            end_time="2024-01-16T23:00:00",
+            location="Venue 2",
+            url="https://ra.co/events/8",
+            description="",
+        )
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+            [legacy, current],
+        )
+        context.chat_data = {"cache": cache}
+
+        with patch(
+            "main.get_calendar_date",
+            side_effect=[datetime.date(2026, 8, 9), datetime.date(2026, 8, 9)],
+        ):
+            message = await get_rave_message(context)
+
+        assert '<b>15.01</b> -  @  - <a href=""></a>\n' in message
+        assert "Event 2 @ Venue 2" in message
         mock_update_cache.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -527,6 +641,12 @@ class TestGetRaveMessage:
 
 
 class TestIsOldCommand:
+    def test_is_old_command_no_message(self):
+        update = MagicMock()
+        update.message = None
+
+        assert is_old_command(update, MagicMock()) is True
+
     def test_is_old_command_fresh(self):
         """Test is_old_command with fresh command"""
         update = MagicMock()
@@ -551,7 +671,141 @@ class TestIsOldCommand:
         assert result is True
 
 
+ADMIN_ID = 123456
+MEMBER_ID = 7
+GROUP_ID = -1001234567890
+SENTINEL_TEXT = "private text sentinel"
+GUARDED_COMMANDS = [
+    "rave_command",
+    "update_command",
+    "help_command",
+    "set_command",
+    "unset_command",
+    "create_event_command",
+    "guest_list_command",
+    "kick_command",
+    "calendar_command",
+    "status_command",
+]
+
+
+def _rendered(mock_log):
+    return "\n".join(
+        logging.LogRecord(
+            "test", 20, "", 0, call.args[0], call.args[1:], None
+        ).getMessage()
+        for call in mock_log.call_args_list
+    )
+
+
+def _command_update(chat_type, user_id, age_seconds=0, has_message=True):
+    update = MagicMock()
+    if has_message:
+        update.message.date = datetime.datetime.now(
+            datetime.timezone.utc
+        ) - datetime.timedelta(seconds=age_seconds)
+        update.message.text = SENTINEL_TEXT
+        update.effective_message.text = SENTINEL_TEXT
+    else:
+        update.message = None
+    update.effective_chat.type = chat_type
+    update.effective_chat.id = 42
+    update.effective_user = None if user_id is None else MagicMock(id=user_id)
+    update.effective_message.reply_text = AsyncMock()
+    update.effective_message.reply_html = AsyncMock()
+    return update
+
+
+def _command_context():
+    context = MagicMock()
+    context.bot.send_message = AsyncMock()
+    return context
+
+
+class TestShouldIgnoreCommand:
+    @pytest.mark.parametrize(
+        ("chat_type", "user_id", "age", "has_message", "expected", "reason"),
+        [
+            (ChatType.PRIVATE, None, 0, False, True, "non-message"),
+            (ChatType.GROUP, MEMBER_ID, 0, False, True, "non-message"),
+            (ChatType.PRIVATE, None, 0, True, True, "private"),
+            (ChatType.PRIVATE, MEMBER_ID, 0, True, True, "private"),
+            (ChatType.PRIVATE, ADMIN_ID, 0, True, False, None),
+            (ChatType.GROUP, MEMBER_ID, 0, True, False, None),
+            (ChatType.SUPERGROUP, MEMBER_ID, 0, True, False, None),
+            (ChatType.GROUP, MEMBER_ID, 120, True, True, "stale"),
+            (ChatType.GROUP, MEMBER_ID, -120, True, True, "stale"),
+        ],
+    )
+    def test_ignore_matrix(
+        self, chat_type, user_id, age, has_message, expected, reason
+    ):
+        update = _command_update(chat_type, user_id, age, has_message)
+        context = _command_context()
+
+        with (
+            patch("main.BotConfiguration.admin_id", ADMIN_ID),
+            patch("main.logger.info") as info,
+        ):
+            assert should_ignore_command(update, context) is expected
+
+        assert info.call_count == int(expected)
+        if expected:
+            logged = _rendered(info)
+            assert reason in logged and SENTINEL_TEXT not in logged
+            if user_id is not None:
+                assert str(user_id) in logged
+
+
 class TestCommandHandlers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", GUARDED_COMMANDS)
+    async def test_guard_first(self, name):
+        import main
+
+        handler = getattr(main, name)
+        update = _command_update(ChatType.PRIVATE, None, has_message=False)
+        context = _command_context()
+
+        with patch(
+            "main.should_ignore_command", wraps=main.should_ignore_command
+        ) as guard:
+            await handler(update, context)
+
+        guard.assert_called_once_with(update, context)
+        context.bot.send_message.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+        update.effective_message.reply_html.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["help_command", "status_command"])
+    async def test_private_member_commands_silent(self, name):
+        import main
+
+        update = _command_update(ChatType.PRIVATE, MEMBER_ID)
+        context = _command_context()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await getattr(main, name)(update, context)
+
+        context.bot.send_message.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+        update.effective_message.reply_html.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_group_admin_check_unchanged(self):
+        from main import status_command
+
+        update = _command_update(ChatType.GROUP, MEMBER_ID)
+        context = _command_context()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await status_command(update, context)
+
+        update.effective_message.reply_text.assert_awaited_once_with(
+            admin_access_error_message
+        )
+
     @pytest.mark.asyncio
     @patch("main.get_events")
     async def test_rave_command_basic(self, mock_get_events):
@@ -687,15 +941,14 @@ class TestCommandHandlers:
             -1001234567890: {
                 "announcement_id": 222,
                 "cache": Cache(datetime.datetime.now(), []),
+                LAST_ANNOUNCEMENT_UPDATE_KEY: {
+                    "timestamp": "2026-06-05 10:00:00",
+                    "outcome": "success",
+                    "reason": "announcement updated",
+                },
             }
         }
-        context.bot_data = {
-            LAST_ANNOUNCEMENT_UPDATE_KEY: {
-                "timestamp": "2026-06-05 10:00:00",
-                "outcome": "success",
-                "reason": "announcement updated",
-            }
-        }
+        context.bot_data = {}
         context.job_queue.jobs.return_value = [MagicMock()]
         context.job_queue.get_jobs_by_name.return_value = [MagicMock()]
 
@@ -753,13 +1006,12 @@ class TestCommandHandlers:
         update.effective_message.reply_html = AsyncMock()
 
         context = MagicMock()
-        context.chat_data = {"cache": Cache(datetime.datetime.now(), [])}
         # Malformed: missing "timestamp" key
-        context.bot_data = {
-            LAST_ANNOUNCEMENT_UPDATE_KEY: {
-                "outcome": "failure",
-            }
+        context.chat_data = {
+            "cache": Cache(datetime.datetime.now(), []),
+            LAST_ANNOUNCEMENT_UPDATE_KEY: {"outcome": "failure"},
         }
+        context.bot_data = {}
         context.job_queue.jobs.return_value = [MagicMock()]
 
         await status_command(update, context)
@@ -767,3 +1019,486 @@ class TestCommandHandlers:
         status_text = update.effective_message.reply_html.call_args.args[0]
         # Should still show the outcome and use "unknown" for missing timestamp
         assert "🧾 Last announcement update: failure at unknown" in status_text
+
+    @pytest.mark.asyncio
+    async def test_status_uses_configured_chat(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = _status_chat("failure", "B-time", 1, 333)
+        context.application.chat_data = {
+            GROUP_ID: _status_chat("success", "A-time", 2, 222)
+        }
+        context.bot_data = {K: {"timestamp": "legacy-time", "outcome": "failure"}}
+
+        text = await _status_text(update, context)
+
+        assert all(
+            s in text
+            for s in (
+                "Cache: 2 events loaded",
+                "Announcement message: 222",
+                "success at A-time",
+            )
+        )
+        assert all(
+            s not in text
+            for s in ("Cache: 1 events loaded", "Announcement message: 333", "B-time")
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("configured", [None, []])
+    async def test_status_configured_chat_unavailable(self, configured):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = _status_chat("failure", "B-time", 1, 333)
+        context.application.chat_data = (
+            {} if configured is None else {GROUP_ID: configured}
+        )
+        context.bot_data = {K: {"timestamp": "legacy-time", "outcome": "failure"}}
+
+        text = await _status_text(update, context)
+
+        assert all(
+            s in text
+            for s in (
+                "Cache: Not initialized",
+                "Announcement message: Not initialized",
+                "Last announcement update: Not recorded",
+            )
+        )
+        assert all(s not in text for s in ("333", "B-time", "legacy-time"))
+
+    @pytest.mark.asyncio
+    async def test_status_ignores_legacy_only(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {}
+        context.bot_data = {
+            K: {"timestamp": "legacy-time", "outcome": "success", "reason": "x"}
+        }
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Last announcement update: Not recorded" in text
+        assert "legacy-time" not in text
+
+    @pytest.mark.asyncio
+    async def test_status_escapes_dynamic_fields(self, monkeypatch):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setenv("APP_VERSION", '<v&"')
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {
+            K: {"outcome": "<ok>", "timestamp": "t&", "reason": "<b>&'"}
+        }
+        context.bot_data = {}
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Version: &lt;v&amp;&quot;" in text
+        assert (
+            "Last announcement update: &lt;ok&gt; at t&amp; (&lt;b&gt;&amp;&#x27;)"
+            in text
+        )
+
+    @pytest.mark.asyncio
+    async def test_kick_sends_html_mention(self):
+        from main import kick_command
+
+        update = _command_update(ChatType.GROUP, ADMIN_ID)
+        update.effective_chat.id = GROUP_ID
+        update.effective_message.parse_entities.return_value = {MagicMock(): "@guest"}
+        context = _command_context()
+        context.chat_data = {"@guest": 7}
+        context.job_queue.get_jobs_by_name.return_value = [MagicMock()]
+        context.bot.ban_chat_member = AsyncMock()
+        context.bot.delete_message = AsyncMock()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await kick_command(update, context)
+
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=GROUP_ID,
+            text=kick_message.format(name=get_mention(7, "@guest")),
+            parse_mode=ParseMode.HTML,
+        )
+
+
+def _status_chat(outcome, timestamp, event_count, announcement_id):
+    from main import LAST_ANNOUNCEMENT_UPDATE_KEY
+
+    events = [MagicMock() for _ in range(event_count)]
+    return {
+        "cache": Cache(datetime.datetime.now(), events),
+        "announcement_id": announcement_id,
+        LAST_ANNOUNCEMENT_UPDATE_KEY: {
+            "timestamp": timestamp,
+            "outcome": outcome,
+            "reason": "unit",
+        },
+    }
+
+
+async def _status_text(update, context, configured_chat_id=GROUP_ID):
+    from main import status_command
+
+    context.job_queue.jobs.return_value = []
+    context.job_queue.get_jobs_by_name.return_value = []
+    with (
+        patch("main.BotConfiguration.admin_id", ADMIN_ID),
+        patch("main.AnnouncementConfiguration.chat_id", configured_chat_id),
+    ):
+        await status_command(update, context)
+    return update.effective_message.reply_html.await_args.args[0]
+
+
+RA_EVENT_URL = "https://ra.co/events/7"
+
+
+def _routing_bot():
+    bot = MagicMock()
+    bot.username = "unit_bot"
+    bot.defaults = None
+    bot.answer_callback_query = AsyncMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock()
+    return bot
+
+
+def _routing_app():
+    import main
+
+    application = Application.builder().token("123:offline").build()
+    main.register_handlers(application)
+    return application
+
+
+def _routed_callbacks(application, update):
+    return [
+        handler.callback
+        for handlers in application.handlers.values()
+        for handler in handlers
+        if handler.check_update(update)
+    ]
+
+
+def _routed_message(bot, chat_type, chat_id, text, user_id=MEMBER_ID, edited=False):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    entities = []
+    if text.startswith("/"):
+        command = text.split()[0]
+        entities.append(MessageEntity(MessageEntity.BOT_COMMAND, 0, len(command)))
+    if RA_EVENT_URL in text:
+        entities.append(
+            MessageEntity(
+                MessageEntity.URL, text.index(RA_EVENT_URL), len(RA_EVENT_URL)
+            )
+        )
+    message = Message(
+        message_id=1,
+        date=now,
+        chat=Chat(id=chat_id, type=chat_type),
+        from_user=(
+            None
+            if user_id is None
+            else User(id=user_id, first_name="Unit", is_bot=False)
+        ),
+        text=text,
+        entities=entities,
+        edit_date=now if edited else None,
+    )
+    message.set_bot(bot)
+    return message
+
+
+def _routing_context(bot, pending=None):
+    context = MagicMock()
+    context.bot = bot
+    context.user_data = {} if pending is None else {"event": pending}
+    return context
+
+
+def _callback_update(bot, user_id, message=None):
+    query = CallbackQuery(
+        id="callback-1",
+        from_user=User(id=user_id, first_name="Unit", is_bot=False),
+        chat_instance="instance-1",
+        message=message,
+        inline_message_id="inline-1" if message is None else None,
+        data="duplicate_event_create",
+    )
+    query.set_bot(bot)
+    return Update(update_id=1, callback_query=query)
+
+
+class TestHandlerRouting:
+    @pytest.mark.parametrize(
+        ("chat_type", "chat_id", "text", "edited", "expected"),
+        [
+            (ChatType.SUPERGROUP, GROUP_ID, "/update", False, "update_command"),
+            (
+                ChatType.SUPERGROUP,
+                GROUP_ID,
+                f"/createevent {RA_EVENT_URL}",
+                False,
+                "create_event_command",
+            ),
+            (ChatType.PRIVATE, MEMBER_ID, "/help", False, "help_command"),
+            (ChatType.SUPERGROUP, GROUP_ID, "/rave", True, None),
+        ],
+    )
+    def test_command_routing(self, chat_type, chat_id, text, edited, expected):
+        import main
+
+        message = _routed_message(
+            _routing_bot(), chat_type, chat_id, text, edited=edited
+        )
+        update = (
+            Update(update_id=1, edited_message=message)
+            if edited
+            else Update(update_id=1, message=message)
+        )
+
+        callbacks = _routed_callbacks(_routing_app(), update)
+
+        assert callbacks == ([] if expected is None else [getattr(main, expected)])
+
+    @pytest.mark.asyncio
+    async def test_public_group_commands_run(self):
+        application = _routing_app()
+
+        bot = _routing_bot()
+        update = Update(
+            update_id=1,
+            message=_routed_message(bot, ChatType.SUPERGROUP, GROUP_ID, "/update"),
+        )
+        context = _routing_context(bot)
+        [callback] = _routed_callbacks(application, update)
+        with (
+            patch("main.update_cache", new_callable=AsyncMock) as update_cache,
+            patch(
+                "main.update_announcement", new_callable=AsyncMock
+            ) as update_announcement,
+        ):
+            await callback(update, context)
+        update_cache.assert_awaited_once_with(context)
+        update_announcement.assert_awaited_once_with(context, GROUP_ID)
+
+        bot = _routing_bot()
+        update = Update(
+            update_id=2,
+            message=_routed_message(
+                bot, ChatType.SUPERGROUP, GROUP_ID, f"/createevent {RA_EVENT_URL}"
+            ),
+        )
+        context = _routing_context(bot)
+        [callback] = _routed_callbacks(application, update)
+        with (
+            patch("main.is_rate_limited", return_value=False),
+            patch(
+                "main.process_ra_event", new_callable=AsyncMock, return_value=None
+            ) as process_ra_event,
+        ):
+            await callback(update, context)
+        process_ra_event.assert_awaited_once_with(RA_EVENT_URL)
+        assert bot.send_message.await_args.kwargs["text"] == (
+            event_creation_error_message
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_admin", [False, True])
+    async def test_routed_private_help(self, is_admin):
+        user_id = ADMIN_ID if is_admin else MEMBER_ID
+        bot = _routing_bot()
+        update = Update(
+            update_id=1,
+            message=_routed_message(
+                bot, ChatType.PRIVATE, user_id, "/help", user_id=user_id
+            ),
+        )
+        context = _routing_context(bot)
+        [callback] = _routed_callbacks(_routing_app(), update)
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await callback(update, context)
+
+        assert bot.send_message.await_count == int(is_admin)
+
+    @pytest.mark.parametrize(
+        ("chat_type", "chat_id", "update_field", "user_id", "is_group"),
+        [
+            (ChatType.PRIVATE, MEMBER_ID, "message", MEMBER_ID, False),
+            (ChatType.CHANNEL, GROUP_ID, "channel_post", None, False),
+            (ChatType.GROUP, GROUP_ID, "message", MEMBER_ID, True),
+            (ChatType.SUPERGROUP, GROUP_ID, "edited_message", MEMBER_ID, True),
+        ],
+    )
+    def test_whois_routing(self, chat_type, chat_id, update_field, user_id, is_group):
+        import main
+
+        message = _routed_message(
+            _routing_bot(),
+            chat_type,
+            chat_id,
+            "hi #whois",
+            user_id=user_id,
+            edited=update_field == "edited_message",
+        )
+        update = Update(update_id=1, **{update_field: message})
+
+        callbacks = _routed_callbacks(_routing_app(), update)
+
+        assert callbacks == ([main.whois_reply_command] if is_group else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_message", [False, True])
+    async def test_old_callback_ack_only(self, has_message):
+        import main
+
+        bot = _routing_bot()
+        message = (
+            _routed_message(
+                bot, ChatType.PRIVATE, MEMBER_ID, duplicate_event_question_message
+            )
+            if has_message
+            else None
+        )
+        update = _callback_update(bot, MEMBER_ID, message)
+        pending = object()
+        context = _routing_context(bot, pending)
+
+        callbacks = _routed_callbacks(_routing_app(), update)
+        assert callbacks == [main.button_click_handler]
+        with (
+            patch("main.BotConfiguration.admin_id", ADMIN_ID),
+            patch("main.create_calendar_event") as create_calendar_event,
+            patch("main.update_cache", new_callable=AsyncMock) as update_cache,
+        ):
+            await callbacks[0](update, context)
+
+        bot.answer_callback_query.assert_awaited_once()
+        bot.edit_message_text.assert_not_awaited()
+        bot.send_message.assert_not_awaited()
+        create_calendar_event.assert_not_called()
+        update_cache.assert_not_awaited()
+        assert context.user_data["event"] is pending
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chat_type", "chat_id", "user_id"),
+        [
+            (ChatType.PRIVATE, ADMIN_ID, ADMIN_ID),
+            (ChatType.GROUP, GROUP_ID, MEMBER_ID),
+        ],
+    )
+    async def test_allowed_callback(self, chat_type, chat_id, user_id):
+        import main
+
+        bot = _routing_bot()
+        message = _routed_message(
+            bot, chat_type, chat_id, duplicate_event_question_message, user_id=user_id
+        )
+        update = _callback_update(bot, user_id, message)
+        pending = object()
+        context = _routing_context(bot, pending)
+
+        callbacks = _routed_callbacks(_routing_app(), update)
+        assert callbacks == [main.button_click_handler]
+        with (
+            patch("main.BotConfiguration.admin_id", ADMIN_ID),
+            patch(
+                "main.create_calendar_event", return_value=True
+            ) as create_calendar_event,
+            patch("main.update_cache", new_callable=AsyncMock) as update_cache,
+        ):
+            await callbacks[0](update, context)
+
+        create_calendar_event.assert_called_once_with(pending)
+        bot.answer_callback_query.assert_awaited_once()
+        bot.edit_message_text.assert_awaited_once()
+        update_cache.assert_awaited_once_with(context)
+
+
+class TestCreateEventLogs:
+    @pytest.mark.asyncio
+    async def test_logs_omit_query_and_fragment(self):
+        url = f"{RA_EVENT_URL}?code=secret#frag"
+        update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+        update.effective_user.username = "unit"
+        update.effective_message.parse_entities.return_value = {object(): url}
+        context = _command_context()
+
+        with (
+            patch("main.is_rate_limited", return_value=False),
+            patch(
+                "main.process_ra_event", new_callable=AsyncMock, return_value=None
+            ) as process_ra_event,
+            patch("main.logger.info") as info,
+            patch("main.logger.error") as error,
+        ):
+            await create_event_command(update, context)
+
+        process_ra_event.assert_awaited_once_with(url)
+        logged = _rendered(info) + "\n" + _rendered(error)
+        assert f"unit (ID: {MEMBER_ID}): {RA_EVENT_URL}, domain: ra.co" in logged
+        assert f"Event processing failed for URL: {RA_EVENT_URL}" in logged
+        assert "code=secret" not in logged and "frag" not in logged
+
+    @pytest.mark.parametrize(
+        ("url", "logged_url", "hidden"),
+        [
+            (
+                "https://dice.fm/event/test?code=secret#frag",
+                "https://dice.fm/event/test",
+                ("code=secret", "frag"),
+            ),
+            (
+                "https://dice.fm/event/new-year's-eve?campaign=sample#preview",
+                "https://dice.fm/event/new-year's-eve",
+                ("campaign", "sample", "preview"),
+            ),
+            (
+                "https://dice.fm/event/x?token='secret123'",
+                "https://dice.fm/event/x",
+                ("token", "secret123"),
+            ),
+        ],
+        ids=["query", "apostrophe-path", "apostrophe-query"],
+    )
+    @pytest.mark.parametrize(
+        "formatter",
+        [utils.LineSafeFormatter("%(levelname)s - %(message)s"), utils.JsonFormatter()],
+        ids=["plain", "json"],
+    )
+    @pytest.mark.asyncio
+    async def test_dice_url_reaches_scraper_but_not_logs(
+        self, formatter, url, logged_url, hidden
+    ):
+        update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+        update.effective_user.username = "unit"
+        update.effective_message.parse_entities.return_value = {object(): url}
+        context = _command_context()
+        response = MagicMock(status=200)
+        response.read.return_value = b"<html></html>"
+        handler = utils.logger.handlers[0]
+        stream = io.StringIO()
+
+        with (
+            patch("main.is_rate_limited", return_value=False),
+            patch("dice.urllib.request.urlopen", return_value=response) as urlopen,
+            patch.object(handler, "stream", stream),
+            patch.object(handler, "formatter", formatter),
+        ):
+            await create_event_command(update, context)
+
+        assert urlopen.call_args.args[0].full_url == url
+        logged = stream.getvalue()
+        assert f"Retrieving the URL: {logged_url}" in logged
+        assert not [part for part in hidden if part in logged]

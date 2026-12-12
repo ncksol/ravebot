@@ -1,10 +1,42 @@
 import pytest
 from unittest.mock import patch, mock_open, MagicMock
 import json
+from models import Event
 from ra import get_ra_event, process_ra_event
+
+RA_URL = "https://ra.co/events/12345"
+VALID_RA_EVENT = {
+    "title": "Test Event",
+    "content": "Test description",
+    "startTime": "2024-01-15T20:00:00.000",
+    "endTime": "2024-01-15T23:00:00.000",
+    "venue": {"name": "Test Venue"},
+}
 
 
 class TestGetRaEvent:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            None,
+            [],
+            {"data": None},
+            {"data": []},
+            {"data": {"event": []}},
+            {"data": {"event": None}},
+        ],
+    )
+    @patch(
+        "ra.open",
+        new_callable=mock_open,
+        read_data='{"query": "test", "variables": {}}',
+    )
+    @patch("ra.requests.post")
+    def test_invalid_graphql_envelope(self, mock_post, mock_file, body):
+        mock_post.return_value.json.return_value = body
+
+        assert get_ra_event("12345") is None
+
     @patch(
         "ra.open",
         new_callable=mock_open,
@@ -118,3 +150,24 @@ class TestProcessRaEvent:
             event = await process_ra_event(url)
 
             assert event is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", [None, 7, ["x"]])
+    @pytest.mark.parametrize("venue", [None, "x", {"name": 7}])
+    async def test_nullable_ra_fields(self, venue, text):
+        data = dict(VALID_RA_EVENT, venue=venue, title=text, content=text)
+
+        with patch("ra.get_ra_event", return_value=data):
+            event = await process_ra_event(RA_URL)
+
+        assert isinstance(event, Event)
+        assert (event.location, event.title, event.description) == ("", "", "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, "", 7, "not-a-date"])
+    @pytest.mark.parametrize("field", ["startTime", "endTime"])
+    async def test_invalid_ra_times(self, field, value):
+        data = dict(VALID_RA_EVENT, **{field: value})
+
+        with patch("ra.get_ra_event", return_value=data):
+            assert await process_ra_event(RA_URL) is None

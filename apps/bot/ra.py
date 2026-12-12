@@ -12,7 +12,7 @@ HEADERS = {
 }
 
 
-def get_ra_event(id: str):
+def get_ra_event(id: str) -> "dict | None":
     try:
         with open(RAConfiguration.query_template_path, "r") as file:
             payload = json.load(file)
@@ -33,14 +33,22 @@ def get_ra_event(id: str):
         logger.error(f"Error parsing response JSON: {e}")
         return None
 
-    if "data" not in data:
-        logger.error(f"Error: Missing 'data' in response: {data}")
+    if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
+        logger.error("Error: Missing 'data' in RA response")
         return None
 
-    return data["data"].get("event")
+    event = data["data"].get("event")
+    if not isinstance(event, dict):
+        logger.error("Error: Missing event in RA response")
+        return None
+    return event
 
 
-async def process_ra_event(url: str) -> Event:
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+async def process_ra_event(url: str) -> "Event | None":
     pattern = r"https://ra.co/events/(\d+)"
     match = re.match(pattern, url)
     if match is None:
@@ -52,22 +60,23 @@ async def process_ra_event(url: str) -> Event:
         return
 
     try:
-        venue = event_data.get("venue", {})
-        location = venue.get("name", "")
-        start_time = event_data.get("startTime", "")
-        end_time = event_data.get("endTime", "")
+        venue = event_data.get("venue")
+        if not isinstance(venue, dict):
+            venue = {}
+        start_time = event_data.get("startTime")
+        end_time = event_data.get("endTime")
 
-        if not start_time or not end_time:
+        if not all(isinstance(t, str) and t for t in (start_time, end_time)):
             logger.error("Missing start_time or end_time in RA event data")
             return None
 
         event = Event(
-            title=event_data.get("title", ""),
+            title=_text(event_data.get("title")),
             url=url,
-            description=event_data.get("content", ""),
+            description=_text(event_data.get("content")),
             start_time=start_time,
             end_time=end_time,
-            location=location,
+            location=_text(venue.get("name")),
         )
         event.start_time = datetime.datetime.strptime(
             event.start_time, "%Y-%m-%dT%H:%M:%S.%f"
@@ -75,7 +84,7 @@ async def process_ra_event(url: str) -> Event:
         event.end_time = datetime.datetime.strptime(
             event.end_time, "%Y-%m-%dT%H:%M:%S.%f"
         ).strftime("%Y-%m-%dT%H:%M:%S")
-    except (ValueError, KeyError) as e:
+    except (ValueError, KeyError, TypeError) as e:
         logger.error(f"Error processing RA event data: {e}")
         return None
 
