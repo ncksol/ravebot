@@ -1,5 +1,6 @@
 import base64
 import datetime
+import pickle
 import pytest
 from telegram.ext import ExtBot, PicklePersistence
 from models import Event, Cache
@@ -95,6 +96,30 @@ class TestEvent:
 
         assert str(cache.events[0]) == '<b>15.01</b> -  @  - <a href=""></a>'
         assert set(vars(cache)) == {"last_update", "events"}
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("title", 2026), ("location", 123), ("url", ["https://ra.co/events/7"])],
+    )
+    def test_legacy_non_string_field_renders_blank(self, field, value):
+        event = Event(
+            title="Night",
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location="Club",
+            url="https://ra.co/events/7",
+            description="",
+        )
+        setattr(event, field, value)
+
+        rendered = str(pickle.loads(pickle.dumps(event)))
+
+        shown = {"title": "Night", "location": "Club", "url": "https://ra.co/events/7"}
+        shown[field] = ""
+        assert rendered == (
+            f"<b>15.01</b> - {shown['title']} @ {shown['location']} - "
+            f'<a href="{shown["url"]}">{shown["url"]}</a>'
+        )
 
 
 class TestCache:

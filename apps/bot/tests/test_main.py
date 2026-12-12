@@ -480,6 +480,44 @@ class TestGetRaveMessage:
 
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_renders_legacy_non_string_fields(
+        self, mock_update_cache
+    ):
+        legacy = Event(
+            title=2026,
+            start_time="2024-01-15T20:00:00",
+            end_time="2024-01-15T23:00:00",
+            location=123,
+            url=["https://ra.co/events/7"],
+            description="",
+        )
+        current = Event(
+            title="Event 2",
+            start_time="2024-01-16T20:00:00",
+            end_time="2024-01-16T23:00:00",
+            location="Venue 2",
+            url="https://ra.co/events/8",
+            description="",
+        )
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+            [legacy, current],
+        )
+        context.chat_data = {"cache": cache}
+
+        with patch(
+            "main.get_calendar_date",
+            side_effect=[datetime.date(2026, 8, 9), datetime.date(2026, 8, 9)],
+        ):
+            message = await get_rave_message(context)
+
+        assert '<b>15.01</b> -  @  - <a href=""></a>\n' in message
+        assert "Event 2 @ Venue 2" in message
+        mock_update_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
     async def test_get_rave_message_keeps_fresh_empty_cache(self, mock_update_cache):
         context = MagicMock()
         cache = Cache(

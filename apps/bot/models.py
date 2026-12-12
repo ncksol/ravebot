@@ -2,6 +2,11 @@ import datetime
 import html
 
 
+def _text(value: object) -> str:
+    """Treat non-string fields from older pickled events as blank."""
+    return value if isinstance(value, str) else ""
+
+
 class Event:
     def __init__(
         self,
@@ -23,9 +28,9 @@ class Event:
 
     def __str__(self):
         date = datetime.datetime.strptime(self.start_time, "%Y-%m-%dT%H:%M:%S")
-        title = html.escape(self.title or "", quote=True)
-        location = html.escape(self.location or "", quote=True)
-        url = html.escape(self.url or "", quote=True)
+        title = html.escape(_text(self.title), quote=True)
+        location = html.escape(_text(self.location), quote=True)
+        url = html.escape(_text(self.url), quote=True)
         return (
             f'<b>{date.strftime("%d.%m")}</b> - {title} @ {location} - '
             f'<a href="{url}">{url}</a>'
