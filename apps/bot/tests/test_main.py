@@ -134,7 +134,7 @@ class TestUpdateAnnouncement:
         context.bot.send_message.assert_not_called()
         edited_message.pin.assert_called_once_with(disable_notification=True)
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -162,9 +162,9 @@ class TestUpdateAnnouncement:
             disable_notification=True,
         )
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
         assert (
-            "not modified" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+            "not modified" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         )
 
     @pytest.mark.asyncio
@@ -188,8 +188,8 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_not_called()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
-        assert "pin failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -224,7 +224,7 @@ class TestUpdateAnnouncement:
         context.bot.delete_message.assert_called_once_with(
             chat_id=-1001234567890, message_id=111
         )
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -246,7 +246,7 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_not_called()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
 
     @pytest.mark.asyncio
     @patch("main.get_rave_message", new_callable=AsyncMock)
@@ -268,9 +268,9 @@ class TestUpdateAnnouncement:
 
         context.bot.send_message.assert_called_once()
         assert context.chat_data["announcement_id"] == 111
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
         assert (
-            "create failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+            "create failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         )
 
     @pytest.mark.asyncio
@@ -298,10 +298,38 @@ class TestUpdateAnnouncement:
         await update_announcement(context, -1001234567890)
 
         assert context.chat_data["announcement_id"] == 222
-        assert context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
-        assert "pin failed" in context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
+        assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
         context.bot.unpin_chat_message.assert_not_called()
         context.bot.delete_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("main.get_rave_message", new_callable=AsyncMock)
+    async def test_update_removes_only_legacy_status(self, mock_get_rave_message):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        edited_message = MagicMock()
+        edited_message.message_id = 111
+        edited_message.pin = AsyncMock()
+
+        context = MagicMock()
+        context.chat_data = {"announcement_id": 111}
+        context.bot_data = {
+            K: {
+                "timestamp": "legacy-time",
+                "outcome": "failure",
+                "reason": "legacy",
+            },
+            "update_timers": {-2: True},
+        }
+        context.bot.edit_message_text = AsyncMock(return_value=edited_message)
+
+        await update_announcement(context, -1001234567890)
+
+        assert context.bot_data == {"update_timers": {-2: True}}
+        assert context.chat_data[K]["outcome"] == "success"
+        assert set(context.chat_data[K]) == {"timestamp", "outcome", "reason"}
 
 
 class TestUpdateCache:
@@ -593,6 +621,7 @@ class TestIsOldCommand:
 
 ADMIN_ID = 123456
 MEMBER_ID = 7
+GROUP_ID = -1001234567890
 SENTINEL_TEXT = "private text sentinel"
 GUARDED_COMMANDS = [
     "rave_command",
@@ -859,15 +888,14 @@ class TestCommandHandlers:
             -1001234567890: {
                 "announcement_id": 222,
                 "cache": Cache(datetime.datetime.now(), []),
+                LAST_ANNOUNCEMENT_UPDATE_KEY: {
+                    "timestamp": "2026-06-05 10:00:00",
+                    "outcome": "success",
+                    "reason": "announcement updated",
+                },
             }
         }
-        context.bot_data = {
-            LAST_ANNOUNCEMENT_UPDATE_KEY: {
-                "timestamp": "2026-06-05 10:00:00",
-                "outcome": "success",
-                "reason": "announcement updated",
-            }
-        }
+        context.bot_data = {}
         context.job_queue.jobs.return_value = [MagicMock()]
         context.job_queue.get_jobs_by_name.return_value = [MagicMock()]
 
@@ -925,13 +953,12 @@ class TestCommandHandlers:
         update.effective_message.reply_html = AsyncMock()
 
         context = MagicMock()
-        context.chat_data = {"cache": Cache(datetime.datetime.now(), [])}
         # Malformed: missing "timestamp" key
-        context.bot_data = {
-            LAST_ANNOUNCEMENT_UPDATE_KEY: {
-                "outcome": "failure",
-            }
+        context.chat_data = {
+            "cache": Cache(datetime.datetime.now(), []),
+            LAST_ANNOUNCEMENT_UPDATE_KEY: {"outcome": "failure"},
         }
+        context.bot_data = {}
         context.job_queue.jobs.return_value = [MagicMock()]
 
         await status_command(update, context)
@@ -940,8 +967,103 @@ class TestCommandHandlers:
         # Should still show the outcome and use "unknown" for missing timestamp
         assert "🧾 Last announcement update: failure at unknown" in status_text
 
+    @pytest.mark.asyncio
+    async def test_status_uses_configured_chat(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
 
-GROUP_ID = -1001234567890
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = _status_chat("failure", "B-time", 1, 333)
+        context.application.chat_data = {
+            GROUP_ID: _status_chat("success", "A-time", 2, 222)
+        }
+        context.bot_data = {K: {"timestamp": "legacy-time", "outcome": "failure"}}
+
+        text = await _status_text(update, context)
+
+        assert all(
+            s in text
+            for s in (
+                "Cache: 2 events loaded",
+                "Announcement message: 222",
+                "success at A-time",
+            )
+        )
+        assert all(
+            s not in text
+            for s in ("Cache: 1 events loaded", "Announcement message: 333", "B-time")
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("configured", [None, []])
+    async def test_status_configured_chat_unavailable(self, configured):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = _status_chat("failure", "B-time", 1, 333)
+        context.application.chat_data = (
+            {} if configured is None else {GROUP_ID: configured}
+        )
+        context.bot_data = {K: {"timestamp": "legacy-time", "outcome": "failure"}}
+
+        text = await _status_text(update, context)
+
+        assert all(
+            s in text
+            for s in (
+                "Cache: Not initialized",
+                "Announcement message: Not initialized",
+                "Last announcement update: Not recorded",
+            )
+        )
+        assert all(s not in text for s in ("333", "B-time", "legacy-time"))
+
+    @pytest.mark.asyncio
+    async def test_status_ignores_legacy_only(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {}
+        context.bot_data = {
+            K: {"timestamp": "legacy-time", "outcome": "success", "reason": "x"}
+        }
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Last announcement update: Not recorded" in text
+        assert "legacy-time" not in text
+
+
+def _status_chat(outcome, timestamp, event_count, announcement_id):
+    from main import LAST_ANNOUNCEMENT_UPDATE_KEY
+
+    events = [MagicMock() for _ in range(event_count)]
+    return {
+        "cache": Cache(datetime.datetime.now(), events),
+        "announcement_id": announcement_id,
+        LAST_ANNOUNCEMENT_UPDATE_KEY: {
+            "timestamp": timestamp,
+            "outcome": outcome,
+            "reason": "unit",
+        },
+    }
+
+
+async def _status_text(update, context, configured_chat_id=GROUP_ID):
+    from main import status_command
+
+    context.job_queue.jobs.return_value = []
+    context.job_queue.get_jobs_by_name.return_value = []
+    with (
+        patch("main.BotConfiguration.admin_id", ADMIN_ID),
+        patch("main.AnnouncementConfiguration.chat_id", configured_chat_id),
+    ):
+        await status_command(update, context)
+    return update.effective_message.reply_html.await_args.args[0]
+
+
 RA_EVENT_URL = "https://ra.co/events/7"
 
 

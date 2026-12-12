@@ -484,10 +484,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     minutes, seconds = divmod(remainder, 60)
     status_message += f"⏱️ Uptime: {hours}h {minutes}m {seconds}s\n"
 
-    # Determine where to read announcement data from
-    # Use configured announcement chat data if available, otherwise current chat data
+    # Read announcement data only from the configured chat when one is set
     status_chat_data = context.chat_data
     if AnnouncementConfiguration.chat_id is not None:
+        status_chat_data = {}
         application = getattr(context, "application", None)
         app_chat_data = getattr(application, "chat_data", None)
         if isinstance(app_chat_data, Mapping):
@@ -523,7 +523,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         status_message += f"📌 Announcement message: {announcement_id}\n"
 
-    last_announcement_update = context.bot_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
+    last_announcement_update = status_chat_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
     if last_announcement_update:
         outcome = last_announcement_update.get("outcome", "unknown")
         timestamp = last_announcement_update.get("timestamp", "unknown")
@@ -630,13 +630,14 @@ def is_recoverable_announcement_edit_error(error_message: str) -> bool:
 def record_announcement_update_status(
     context: ContextTypes.DEFAULT_TYPE, outcome: str, reason: str
 ):
-    context.bot_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
+    context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S"
         ),
         "outcome": outcome,
         "reason": reason,
     }
+    context.bot_data.pop(LAST_ANNOUNCEMENT_UPDATE_KEY, None)
 
 
 async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
