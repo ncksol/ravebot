@@ -61,6 +61,12 @@ duplicate_event_create_button_text = "Создать ивент"
 
 duplicate_event_skip_button_text = "Не создавать ивент"
 
+duplicate_event_expired_message = (
+    "Эта кнопка уже не работает. Отправь /createevent ещё раз."
+)
+
+duplicate_event_not_owner_message = "Эти кнопки только для того, кто добавлял ивент."
+
 configured_announcement_set_message = (
     "Автообновление закрепленного анонса управляется настройками деплоя и уже включено."
 )

@@ -10,7 +10,7 @@ from collections.abc import Mapping
 import threading
 from zoneinfo import ZoneInfoNotFoundError
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CallbackQuery, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
@@ -71,6 +71,8 @@ from text import (
     duplicate_event_question_message,
     duplicate_event_create_button_text,
     duplicate_event_skip_button_text,
+    duplicate_event_expired_message,
+    duplicate_event_not_owner_message,
     invalid_url_scheme_message,
     malformed_url_message,
     configured_announcement_set_message,
@@ -94,6 +96,8 @@ PENDING_DUPLICATES_KEY = "pending_duplicate_events"
 PENDING_DUPLICATE_TTL = 900.0
 MAX_PENDING_DUPLICATES = 50
 EVENT_FIELDS = ("title", "start_time", "end_time", "location", "url", "description")
+DUP_CALLBACK_RE = re.compile(r"^dup:(create|skip):([A-Za-z0-9_-]{1,32})$")
+LEGACY_DUP_CALLBACKS = {"duplicate_event_create", "duplicate_event_skip"}
 
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
@@ -352,6 +356,7 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.effective_message.reply_text(event_creation_error_message)
         return
     if search.status == "found":
+        token = _store_pending_duplicate(context.chat_data, user_id, event, time.time())
         message = duplicate_event_question_message + "\n\n" + search.url
         await update.effective_message.reply_text(
             message,
@@ -361,18 +366,16 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     [
                         InlineKeyboardButton(
                             duplicate_event_create_button_text,
-                            callback_data="duplicate_event_create",
+                            callback_data=f"dup:create:{token}",
                         ),
                         InlineKeyboardButton(
                             duplicate_event_skip_button_text,
-                            callback_data="duplicate_event_skip",
+                            callback_data=f"dup:skip:{token}",
                         ),
                     ]
                 ]
             ),
         )
-
-        context.user_data["event"] = event
         return
     if search.status != "not_found":
         return
@@ -392,35 +395,91 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.effective_message.reply_text(event_creation_error_message)
 
 
+async def _safe_answer(
+    query: CallbackQuery, text: str | None = None, show_alert: bool | None = None
+) -> None:
+    try:
+        await query.answer(text=text, show_alert=show_alert)
+    except TelegramError as e:
+        logger.warning(f"Failed to answer callback query: {e.message}")
+
+
+async def _safe_edit(query: CallbackQuery, text: str) -> None:
+    try:
+        await query.edit_message_text(text=text, disable_web_page_preview=True)
+    except TelegramError as e:
+        logger.warning(f"Failed to edit duplicate prompt: {e.message}")
+
+
 async def button_click_handler(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     query = update.callback_query
-    await query.answer()
     if query.message is None:
+        await _safe_answer(query)
+        return
+    if query.from_user is None:
+        await _safe_answer(query)
         return
     if (
         query.message.chat.type == ChatType.PRIVATE
         and query.from_user.id != BotConfiguration.admin_id
     ):
+        await _safe_answer(query)
         return
-    if query.data == "duplicate_event_skip":
-        message = query.message.text.replace(
-            duplicate_event_question_message, duplicate_event_message
-        )
-        await query.edit_message_text(text=message, disable_web_page_preview=True)
-    elif query.data == "duplicate_event_create":
-        event = context.user_data.pop("event", None)
-        if event is None:
-            await query.edit_message_text(text=event_creation_error_message)
-            return
+    if not isinstance(query.data, str):
+        await _safe_answer(query)
+        return
+    if query.data in LEGACY_DUP_CALLBACKS:
+        # The prompt may belong to someone else, so never edit it here.
+        context.user_data.pop("event", None)
+        await _safe_answer(query, duplicate_event_expired_message)
+        return
+    match = DUP_CALLBACK_RE.fullmatch(query.data)
+    if match is None:
+        await _safe_answer(query)
+        return
+    action, token = match.groups()
 
-        created = await asyncio.to_thread(create_calendar_event, event)
-        if created:
-            await query.edit_message_text(text=event_created_message)
-            await update_cache(context)
+    pending = _pending_duplicates(context.chat_data)
+    entry = pending.get(token)
+    if entry is None:
+        # Already consumed, evicted or never issued: the prompt may show a result.
+        await _safe_answer(query, duplicate_event_expired_message)
+        return
+    if not _valid_pending_entry(entry) or _pending_expired(entry, time.time()):
+        pending.pop(token, None)
+        await _safe_answer(query, duplicate_event_expired_message)
+        await _safe_edit(query, duplicate_event_expired_message)
+        return
+    if query.from_user.id not in {entry["owner_user_id"], BotConfiguration.admin_id}:
+        await _safe_answer(query, duplicate_event_not_owner_message, show_alert=True)
+        return
+
+    # Consume before the first await so a replayed click can't act twice.
+    pending.pop(token)
+    _prune_pending_duplicates(pending, time.time())
+    await _safe_answer(query)
+
+    if action == "skip":
+        text = query.message.text
+        if isinstance(text, str) and duplicate_event_question_message in text:
+            message = text.replace(
+                duplicate_event_question_message, duplicate_event_message
+            )
         else:
-            await query.edit_message_text(text=event_creation_error_message)
+            message = duplicate_event_message
+        await _safe_edit(query, message)
+        return
+
+    created = await asyncio.to_thread(
+        create_calendar_event, _event_from_pending(entry["event"])
+    )
+    if created:
+        await _safe_edit(query, event_created_message)
+        await refresh_after_event_created(context, query.message.chat_id)
+    else:
+        await _safe_edit(query, event_creation_error_message)
 
 
 async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

@@ -4,7 +4,10 @@ import copy
 import io
 import logging
 import pickle
+import re
 import sys
+import time
+import types
 from collections import defaultdict
 from html.parser import HTMLParser
 from types import MappingProxyType
@@ -43,7 +46,11 @@ import main
 from text import (
     admin_access_error_message,
     calendar_unavailable_message,
+    duplicate_event_expired_message,
+    duplicate_event_message,
+    duplicate_event_not_owner_message,
     duplicate_event_question_message,
+    event_created_message,
     event_creation_error_message,
     events_truncated_message,
     no_upcoming_events_message,
@@ -1737,6 +1744,9 @@ async def _status_text(update, context, configured_chat_id=GROUP_ID):
 
 
 RA_EVENT_URL = "https://ra.co/events/7"
+DUP_URL = "https://teamup.com/public/events/7"
+DUP_PROMPT = duplicate_event_question_message + "\n\n" + DUP_URL
+OTHER_MEMBER_ID = 8
 
 
 def _routing_bot():
@@ -1812,18 +1822,21 @@ def _routed_message(
 def _routing_context(bot, pending=None):
     context = MagicMock()
     context.bot = bot
+    context.chat_data = {}
     context.user_data = {} if pending is None else {"event": pending}
     return context
 
 
-def _callback_update(bot, user_id, message=None):
+def _callback_update(
+    bot, user_id, message=None, data="duplicate_event_create", query_id="callback-1"
+):
     query = CallbackQuery(
-        id="callback-1",
+        id=query_id,
         from_user=User(id=user_id, first_name="Unit", is_bot=False),
         chat_instance="instance-1",
         message=message,
         inline_message_id="inline-1" if message is None else None,
-        data="duplicate_event_create",
+        data=data,
     )
     query.set_bot(bot)
     return Update(update_id=1, callback_query=query)
@@ -2321,15 +2334,20 @@ class TestHandlerRouting:
             patch("main.BotConfiguration.admin_id", ADMIN_ID),
             patch("main.create_calendar_event") as create_calendar_event,
             patch("main.update_cache", new_callable=AsyncMock) as update_cache,
+            patch(
+                "main.refresh_after_event_created", new_callable=AsyncMock
+            ) as refresh_after,
         ):
             await callbacks[0](update, context)
 
         bot.answer_callback_query.assert_awaited_once()
+        assert _answers(bot) == [(None, None)]
         bot.edit_message_text.assert_not_awaited()
         bot.send_message.assert_not_awaited()
         create_calendar_event.assert_not_called()
         update_cache.assert_not_awaited()
-        assert context.user_data["event"] is pending
+        refresh_after.assert_not_awaited()
+        assert context.user_data == {"event": pending}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2342,29 +2360,29 @@ class TestHandlerRouting:
     async def test_allowed_callback(self, chat_type, chat_id, user_id):
         import main
 
+        trace = []
         bot = _routing_bot()
-        message = _routed_message(
-            bot, chat_type, chat_id, duplicate_event_question_message, user_id=user_id
+        bot.answer_callback_query.side_effect = lambda *a, **k: trace.append("answer")
+        bot.edit_message_text.side_effect = lambda *a, **k: trace.append("edit")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = main._store_pending_duplicate(
+            context.chat_data, user_id, event, time.time()
         )
-        update = _callback_update(bot, user_id, message)
-        pending = object()
-        context = _routing_context(bot, pending)
+        message = _routed_message(bot, chat_type, chat_id, DUP_PROMPT, user_id=user_id)
+        update = _callback_update(bot, user_id, message, data=f"dup:create:{token}")
 
         callbacks = _routed_callbacks(_routing_app(), update)
         assert callbacks == [main.button_click_handler]
-        with (
-            patch("main.BotConfiguration.admin_id", ADMIN_ID),
-            patch(
-                "main.create_calendar_event", return_value=True
-            ) as create_calendar_event,
-            patch("main.update_cache", new_callable=AsyncMock) as update_cache,
-        ):
+        with _dup_mocks(trace=trace) as mocks:
             await callbacks[0](update, context)
 
-        create_calendar_event.assert_called_once_with(pending)
-        bot.answer_callback_query.assert_awaited_once()
-        bot.edit_message_text.assert_awaited_once()
-        update_cache.assert_awaited_once_with(context)
+        assert trace == ["answer", "post", "edit", "refresh"]
+        assert mocks.posted == [_stored_fields(event)]
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, chat_id)
+        assert token not in context.chat_data[main.PENDING_DUPLICATES_KEY]
 
 
 def _scraped_event():
@@ -2402,7 +2420,7 @@ async def _run_create_event(search_result, created=True, reply_error=None):
     update.effective_message.reply_text = AsyncMock(side_effect=reply)
     context = _command_context()
     context.chat_data = {}
-    context.user_data = {}
+    context.user_data = {"unrelated": "keep"}
     event = _scraped_event()
     with (
         patch("main.is_rate_limited", return_value=False),
@@ -2446,14 +2464,32 @@ class TestCreateEventSearch:
     async def test_found_prompts_with_known_url(self):
         known = "https://teamup.com/public/events/7"
 
-        update, _, _, create, refresh, _, _ = await _run_create_event(("found", known))
+        before = time.time()
+
+        update, context, event, create, refresh, _, _ = await _run_create_event(
+            ("found", known)
+        )
 
         create.assert_not_called()
         refresh.assert_not_awaited()
         reply = update.effective_message.reply_text.await_args
         assert reply.args[0].startswith(duplicate_event_question_message)
         assert reply.args[0].endswith("\n\n" + known)
-        assert reply.kwargs["reply_markup"] is not None
+        [buttons] = reply.kwargs["reply_markup"].inline_keyboard
+        create_data, skip_data = (button.callback_data for button in buttons)
+        wire = r"dup:(create|skip):([A-Za-z0-9_-]{11})"
+        create_match = re.fullmatch(wire, create_data)
+        skip_match = re.fullmatch(wire, skip_data)
+        assert create_match.group(1) == "create"
+        assert skip_match.group(1) == "skip"
+        token = create_match.group(2)
+        assert skip_match.group(2) == token
+        assert all(len(data.encode("utf-8")) <= 64 for data in (create_data, skip_data))
+        entry = context.chat_data[main.PENDING_DUPLICATES_KEY][token]
+        assert entry["owner_user_id"] == MEMBER_ID
+        assert before <= entry["created_at"] <= time.time()
+        assert entry["event"] == _stored_fields(event)
+        assert context.user_data == {"unrelated": "keep"}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2487,6 +2523,414 @@ class TestCreateEventSearch:
         )
         refresh.assert_not_awaited()
         assert trace == ["post", "reply"]
+
+
+def _stored_fields(event):
+    return {field: str(getattr(event, field) or "") for field in main.EVENT_FIELDS}
+
+
+def _answers(bot, query_id=None):
+    return [
+        (call_.kwargs.get("text"), call_.kwargs.get("show_alert"))
+        for call_ in bot.answer_callback_query.await_args_list
+        if query_id is None or call_.kwargs.get("callback_query_id") == query_id
+    ]
+
+
+def _edits(bot):
+    return [call_.kwargs["text"] for call_ in bot.edit_message_text.await_args_list]
+
+
+def _dup_prompt(bot, text=DUP_PROMPT, chat_type=ChatType.SUPERGROUP, chat_id=GROUP_ID):
+    message = Message(
+        message_id=50,
+        date=datetime.datetime.now(datetime.timezone.utc),
+        chat=Chat(id=chat_id, type=chat_type),
+        text=text,
+    )
+    message.set_bot(bot)
+    return message
+
+
+def _dup_update(bot, data, user_id=MEMBER_ID, text=DUP_PROMPT, query_id="callback-1"):
+    return _callback_update(
+        bot, user_id, _dup_prompt(bot, text), data=data, query_id=query_id
+    )
+
+
+def _store_dup(context, owner=MEMBER_ID, event=None, created_at=None):
+    return main._store_pending_duplicate(
+        context.chat_data,
+        owner,
+        _scraped_event() if event is None else event,
+        time.time() if created_at is None else created_at,
+    )
+
+
+@contextlib.contextmanager
+def _dup_mocks(created=True, trace=None):
+    trace = [] if trace is None else trace
+    posted = []
+
+    def post(event):
+        trace.append("post")
+        posted.append({field: getattr(event, field) for field in main.EVENT_FIELDS})
+        return created
+
+    async def refresh_after(context, chat_id):
+        trace.append("refresh")
+
+    with (
+        patch("main.BotConfiguration.admin_id", ADMIN_ID),
+        patch("main.create_calendar_event", side_effect=post) as create,
+        patch(
+            "main.refresh_after_event_created",
+            new_callable=AsyncMock,
+            side_effect=refresh_after,
+        ) as refresh,
+        patch("main.search_event") as search,
+        patch("main.update_cache", new_callable=AsyncMock) as cache,
+    ):
+        yield types.SimpleNamespace(
+            create=create, refresh=refresh, posted=posted, trace=trace
+        )
+    search.assert_not_called()
+    cache.assert_not_awaited()
+
+
+def _pending(context):
+    return context.chat_data[main.PENDING_DUPLICATES_KEY]
+
+
+class TestDuplicateCallback:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "data",
+        [
+            None,
+            "dup:create:",
+            "dup:delete:tok",
+            "dup:create:bad token",
+            "dup:create:" + "a" * 33,
+            "dup:create:tok:extra",
+            "dup:create:tok\n",
+            "something-else",
+        ],
+        ids=[
+            "none",
+            "empty-token",
+            "bad-action",
+            "bad-char",
+            "too-long",
+            "extra-part",
+            "trailing-newline",
+            "unrelated",
+        ],
+    )
+    async def test_unusable_data_answers_plainly(self, data):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(_dup_update(bot, data), context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_inline_click_without_message_answers_plainly(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        update = _callback_update(bot, MEMBER_ID, None, data=f"dup:create:{token}")
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chat_type", [ChatType.SUPERGROUP, ChatType.PRIVATE])
+    async def test_click_without_user_answers_before_reading_id(self, chat_type):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        query = MagicMock()
+        query.from_user = None
+        query.data = f"dup:create:{token}"
+        query.message = _dup_prompt(bot, chat_type=chat_type)
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        assert query.answer.await_args.kwargs.get("text") is None
+        query.edit_message_text.assert_not_awaited()
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_private_non_admin_click_is_ignored(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        message = _dup_prompt(bot, chat_type=ChatType.PRIVATE, chat_id=MEMBER_ID)
+        update = _callback_update(bot, MEMBER_ID, message, data=f"dup:create:{token}")
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("data", ["duplicate_event_create", "duplicate_event_skip"])
+    async def test_legacy_click_in_group_expires_without_edit(self, data):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        context.user_data = {"event": object(), "unrelated": 1}
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(_dup_update(bot, data), context)
+
+        assert context.user_data == {"unrelated": 1}
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    async def test_non_owner_is_refused_and_entry_kept(self, action):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context, owner=MEMBER_ID)
+        before = copy.deepcopy(_pending(context))
+        update = _dup_update(bot, f"dup:{action}:{token}", user_id=OTHER_MEMBER_ID)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(duplicate_event_not_owner_message, True)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert _pending(context) == before
+
+    @pytest.mark.asyncio
+    async def test_admin_may_confirm_another_owners_entry(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, owner=MEMBER_ID, event=event)
+        update = _dup_update(bot, f"dup:create:{token}", user_id=ADMIN_ID)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert mocks.posted == [_stored_fields(event)]
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    async def test_unknown_token_toasts_without_edit(self, action):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        live = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:{action}:neverIssued"), context
+            )
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert list(_pending(context)) == [live]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["expired", "future", "invalid"])
+    async def test_dead_entry_is_removed_and_its_prompt_expired(self, kind):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        live = _store_dup(context)
+        now = time.time()
+        _pending(context)["deadToken"] = {
+            "expired": _pending_entry(owner=MEMBER_ID, created_at=now - 900.0),
+            "future": _pending_entry(owner=MEMBER_ID, created_at=now + 60.0),
+            "invalid": {**_pending_entry(owner=MEMBER_ID), "owner_user_id": "7"},
+        }[kind]
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, "dup:create:deadToken"), context
+            )
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == [duplicate_event_expired_message]
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert list(_pending(context)) == [live]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            (DUP_PROMPT, duplicate_event_message + "\n\n" + DUP_URL),
+            ("unrelated text", duplicate_event_message),
+            (None, duplicate_event_message),
+        ],
+        ids=["question", "unrelated", "none"],
+    )
+    async def test_skip_replaces_only_the_question(self, text, expected):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:skip:{token}", text=text), context
+            )
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [expected]
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("created", [True, False])
+    async def test_create_answers_before_post_and_edits_once(self, created):
+        trace = []
+        bot = _routing_bot()
+        bot.answer_callback_query.side_effect = lambda *a, **k: trace.append("answer")
+        bot.edit_message_text.side_effect = lambda *a, **k: trace.append("edit")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks(created=created, trace=trace) as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
+        assert mocks.posted == [_stored_fields(event)]
+        assert token not in _pending(context)
+        if created:
+            assert trace == ["answer", "post", "edit", "refresh"]
+            assert _edits(bot) == [event_created_message]
+            mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        else:
+            assert trace == ["answer", "post", "edit"]
+            assert _edits(bot) == [event_creation_error_message]
+            mocks.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stale_answer_still_consumes_and_creates(self):
+        bot = _routing_bot()
+        bot.answer_callback_query.side_effect = BadRequest(
+            "Query is too old and response timeout expired or query id is invalid"
+        )
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
+        bot.answer_callback_query.assert_awaited_once()
+        assert mocks.posted == [_stored_fields(event)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_edit_failure_after_success_still_refreshes(self):
+        bot = _routing_bot()
+        bot.edit_message_text.side_effect = TelegramError("edit-down")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
+        assert mocks.posted == [_stored_fields(event)]
+        bot.edit_message_text.assert_awaited_once()
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_inflight_replay_preserves_other_prompt(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        older, newer = _scraped_event(), _scraped_event()
+        newer.title = "Newer"
+        now = time.time()
+        token_a = _store_dup(context, event=older, created_at=now - 10)
+        token_b = _store_dup(context, event=newer, created_at=now - 5)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def answer(*args, **kwargs):
+            if kwargs.get("callback_query_id") == "first":
+                entered.set()
+                await release.wait()
+
+        bot.answer_callback_query.side_effect = answer
+        data = f"dup:create:{token_a}"
+
+        with _dup_mocks() as mocks:
+            first = asyncio.create_task(
+                main.button_click_handler(
+                    _dup_update(bot, data, query_id="first"), context
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert token_a not in _pending(context)
+            assert token_b in _pending(context)
+
+            await main.button_click_handler(
+                _dup_update(bot, data, query_id="replay"), context
+            )
+            assert _answers(bot, "replay") == [(duplicate_event_expired_message, None)]
+            assert _edits(bot) == []
+
+            release.set()
+            await asyncio.wait_for(first, timeout=5)
+            assert mocks.posted == [_stored_fields(older)]
+            assert _edits(bot) == [event_created_message]
+            mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+
+            await main.button_click_handler(
+                _dup_update(bot, data, query_id="late"), context
+            )
+
+        assert _answers(bot, "late") == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == [event_created_message]
+        assert mocks.posted == [_stored_fields(older)]
+        assert list(_pending(context)) == [token_b]
 
 
 CFG_ID = -1009876543210
