@@ -9,7 +9,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
 from handler_utils import remove_job_if_exists
-from text import kick_message, warn_message, welcome_message
+from text import kick_message, success_message, warn_message, welcome_message
 from utils import get_mention, get_name, logger
 
 PENDING_KEY = "pending_onboarding"
@@ -546,3 +546,47 @@ async def new_member_welcome_command(
         entry = _pending_view(context.chat_data).get(member.id)
         if isinstance(entry, dict) and entry.get("generation") == generation:
             entry["welcome_msg_id"] = welcome.message_id
+
+
+async def whois_reply_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None or user.is_bot:
+        return
+    pending = _pending_view(context.chat_data)
+    if user.id not in pending:
+        return
+
+    chat_id = update.effective_chat.id
+    pending.pop(user.id)
+    _cancel_onboarding_jobs(context, chat_id, user.id)
+    _pop_legacy_keys(context.chat_data, user.id)
+    context.user_data.pop("new_member", None)
+
+    mention = get_mention(user.id, get_name(user.first_name, user.last_name))
+    try:
+        await message.reply_html(success_message.format(name=mention))
+    except TelegramError as e:
+        logger.warning(f"Failed to thank user {user.id} in chat {chat_id}: {e}")
+
+
+async def member_left_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    member = None if message is None else message.left_chat_member
+    if member is None or member.is_bot or member.id is None:
+        return
+
+    chat_id = update.effective_chat.id
+    _forget_member(context.chat_data, member.id)
+    pending = _pending_view(context.chat_data)
+    if member.id not in pending and not _has_live_job(context, chat_id, member.id):
+        return
+
+    entry = pending.pop(member.id, None)
+    _cancel_onboarding_jobs(context, chat_id, member.id)
+    ids = _take_message_ids(context.chat_data, member.id, entry, include_joined=False)
+    await _delete_ids(context, chat_id, ids)

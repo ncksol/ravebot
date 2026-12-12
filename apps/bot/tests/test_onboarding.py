@@ -2,6 +2,7 @@ import copy
 import datetime
 import pickle
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -39,12 +40,14 @@ from onboarding import (
     delete_kick_message,
     kick_idle,
     kick_notice_job_name,
+    member_left_command,
     new_member_welcome_command,
     onboarding_job_name,
     track_group_member,
     warn_idle,
+    whois_reply_command,
 )
-from text import kick_message, warn_message, welcome_message
+from text import kick_message, success_message, warn_message, welcome_message
 from utils import get_mention
 
 CHAT_ID = -100123
@@ -1352,3 +1355,280 @@ class TestEnrollment:
         assert restored == context.chat_data
         assert_plain(restored[PENDING_KEY])
         assert_plain(restored[KNOWN_MEMBERS_KEY])
+
+
+@pytest.fixture
+def replies(mocker):
+    return SimpleNamespace(
+        html=mocker.patch.object(Message, "reply_html", new_callable=AsyncMock),
+        text=mocker.patch.object(Message, "reply_text", new_callable=AsyncMock),
+    )
+
+
+def whois_update(user=GUEST, chat=None, text="#whois Hi, I'm new"):
+    message = make_message(400, chat=chat, from_user=user, text=text)
+    return Update(update_id=2, message=message)
+
+
+def pending_context(entry=None, user_data=None, **chat_data):
+    pending = {7: make_entry(username="Guest", welcome=11) if entry is None else entry}
+    return make_context({PENDING_KEY: pending, **chat_data}, user_data)
+
+
+class TestCompletion:
+    async def test_invitee_introduction_completes_without_deleting(self, replies):
+        context = pending_context(
+            make_entry(username="Guest", welcome=11, warn=12, joined=13),
+            {"new_member": True, "event": "keep"},
+            **{
+                "welcome_7": 11,
+                "7": "First Last",
+                "@Guest": 7,
+                "@other": 8,
+                KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}},
+            },
+        )
+        job = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [job] if name == f"onboarding:{CHAT_ID}:7" else ()
+        )
+        seen = {}
+
+        async def reply(text):
+            seen["chat_data"] = copy.deepcopy(context.chat_data)
+            seen["user_data"] = dict(context.user_data)
+            seen["cancelled"] = job.schedule_removal.called
+
+        replies.html.side_effect = reply
+
+        await whois_reply_command(whois_update(), context)
+
+        expected_chat_data = {
+            PENDING_KEY: {},
+            "@other": 8,
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}},
+        }
+        assert seen == {
+            "chat_data": expected_chat_data,
+            "user_data": {"event": "keep"},
+            "cancelled": True,
+        }
+        replies.html.assert_awaited_once_with(
+            success_message.format(name=get_mention(7, "First Last"))
+        )
+        context.bot.delete_message.assert_not_awaited()
+        assert context.chat_data == expected_chat_data
+
+    async def test_introduction_completes_with_no_scheduled_jobs(self, replies):
+        context = pending_context()
+
+        await whois_reply_command(whois_update(), context)
+
+        assert context.chat_data[PENDING_KEY] == {}
+        replies.html.assert_awaited_once()
+
+    async def test_reply_uses_escaped_current_name(self, replies):
+        context = pending_context()
+        renamed = make_user(7, "<New>", None, "Guest")
+
+        await whois_reply_command(whois_update(renamed), context)
+
+        replies.html.assert_awaited_once_with(
+            success_message.format(name=get_mention(7, "<New>"))
+        )
+        assert "&lt;New&gt;" in replies.html.await_args.args[0]
+
+    async def test_inviter_introduction_does_nothing(self, replies):
+        context = pending_context(user_data={"new_member": True})
+        before = pickle.dumps(context.chat_data)
+
+        await whois_reply_command(whois_update(INVITER), context)
+
+        replies.html.assert_not_awaited()
+        assert pickle.dumps(context.chat_data) == before
+        assert context.user_data == {"new_member": True}
+
+    async def test_introduction_in_other_chat_does_nothing(self, replies):
+        context_a = pending_context()
+        context_b = make_context(user_data={"new_member": True})
+
+        await whois_reply_command(
+            whois_update(chat=make_chat(OTHER_CHAT_ID)), context_b
+        )
+
+        replies.html.assert_not_awaited()
+        assert context_b.chat_data == {}
+        assert context_b.user_data == {"new_member": True}
+        assert 7 in context_a.chat_data[PENDING_KEY]
+
+    async def test_legacy_only_member_is_not_pending(self, replies):
+        context = make_context(
+            {"welcome_7": 11, "joined_7": 13, "7": "First Last", "@Guest": 7},
+            {"new_member": True},
+        )
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [MagicMock(chat_id=CHAT_ID)] if name == "7" else ()
+        )
+        before = pickle.dumps(context.chat_data)
+
+        await whois_reply_command(whois_update(), context)
+
+        replies.html.assert_not_awaited()
+        assert pickle.dumps(context.chat_data) == before
+        assert PENDING_KEY not in context.chat_data
+        assert context.user_data == {"new_member": True}
+
+    @pytest.mark.parametrize("missing", ["user", "message", "bot"])
+    async def test_missing_or_bot_sender_does_nothing(self, missing, replies):
+        context = pending_context()
+        context.chat_data[PENDING_KEY][BOT_ID] = make_entry("gb")
+        update = MagicMock()
+        if missing == "user":
+            update.effective_user = None
+        elif missing == "message":
+            update.effective_message = None
+            update.effective_user = GUEST
+        else:
+            update.effective_user = BOT_USER
+        before = pickle.dumps(context.chat_data)
+
+        await whois_reply_command(update, context)
+
+        assert pickle.dumps(context.chat_data) == before
+        if update.effective_message is not None:
+            update.effective_message.reply_html.assert_not_called()
+
+    async def test_reply_failure_keeps_completion(self, replies):
+        context = pending_context()
+        replies.html.side_effect = NetworkError("down")
+
+        await whois_reply_command(whois_update(), context)
+
+        assert context.chat_data[PENDING_KEY] == {}
+
+    async def test_completion_racing_a_warning_send(self, replies):
+        context = idle_context(make_entry(username="Guest", welcome=11))
+        whois_context = make_context(context.chat_data)
+
+        async def send(**kwargs):
+            await whois_reply_command(whois_update(), whois_context)
+            return MagicMock(message_id=71)
+
+        context.bot.send_message.side_effect = send
+
+        await warn_idle(context)
+
+        replies.html.assert_awaited_once()
+        assert deleted_ids(context) == [71]
+        whois_context.bot.delete_message.assert_not_awaited()
+        context.job_queue.run_once.assert_not_called()
+        assert context.chat_data[PENDING_KEY] == {}
+
+
+def left_update(member, chat=None):
+    message = make_message(410, chat=chat, from_user=member, left_chat_member=member)
+    return Update(update_id=3, message=message)
+
+
+class TestDeparture:
+    @pytest.mark.parametrize(
+        "member",
+        [None, BOT_USER, SimpleNamespace(is_bot=False, id=None)],
+    )
+    async def test_missing_bot_or_idless_member_does_nothing(self, member):
+        context = pending_context()
+        before = pickle.dumps(context.chat_data)
+        update = MagicMock()
+        update.effective_message.left_chat_member = member
+        update.effective_chat.id = CHAT_ID
+
+        await member_left_command(update, context)
+
+        assert pickle.dumps(context.chat_data) == before
+        context.job_queue.get_jobs_by_name.assert_not_called()
+        context.bot.delete_message.assert_not_awaited()
+
+    async def test_pending_leaver_is_cleaned_up_without_join_message(self):
+        context = pending_context(
+            make_entry(username="Guest", welcome=11, warn=12, joined=13),
+            {"new_member": True, "event": "keep"},
+            **{
+                "joined_7": 14,
+                "@Guest": 7,
+                KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}},
+            },
+        )
+        job = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [job] if name == f"onboarding:{CHAT_ID}:7" else ()
+        )
+        seen = []
+
+        async def delete(**kwargs):
+            seen.append((dict(context.chat_data), job.schedule_removal.called))
+
+        context.bot.delete_message.side_effect = delete
+
+        await member_left_command(left_update(GUEST), context)
+
+        assert deleted_ids(context) == [11, 12]
+        expected = {PENDING_KEY: {}, KNOWN_MEMBERS_KEY: {}}
+        assert seen == [(expected, True)] * 2
+        assert context.chat_data == expected
+        assert context.user_data == {"new_member": True, "event": "keep"}
+
+    async def test_live_job_without_entry_counts_as_pending(self):
+        context = make_context(
+            {"welcome_7": 11, "warn_7": 12, "joined_7": 13, "7": "First Last"}
+        )
+        legacy = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [legacy] if name == "7" else ()
+        )
+
+        await member_left_command(left_update(GUEST), context)
+
+        legacy.schedule_removal.assert_called_once()
+        assert deleted_ids(context) == [11, 12]
+        assert context.chat_data == {}
+
+    async def test_live_job_in_other_chat_does_not_count(self):
+        context = make_context({"welcome_7": 11, "@Guest": 7})
+        legacy = MagicMock(chat_id=OTHER_CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [legacy] if name == "7" else ()
+        )
+
+        await member_left_command(left_update(GUEST), context)
+
+        legacy.schedule_removal.assert_not_called()
+        context.bot.delete_message.assert_not_awaited()
+        assert context.chat_data == {"welcome_7": 11, "@Guest": 7}
+
+    async def test_nonpending_leaver_only_loses_index_aliases(self):
+        context = make_context(
+            {
+                PENDING_KEY: {8: make_entry("g8", joined=13)},
+                "welcome_7": 11,
+                "@Guest": 7,
+                KNOWN_MEMBERS_KEY: {
+                    "guest": {"user_id": 7, "name": "First Last"},
+                    "second": {"user_id": 8, "name": "Second"},
+                },
+            },
+            {"new_member": True},
+        )
+
+        await member_left_command(left_update(GUEST), context)
+
+        context.bot.delete_message.assert_not_awaited()
+        assert context.chat_data == {
+            PENDING_KEY: {8: make_entry("g8", joined=13)},
+            "welcome_7": 11,
+            "@Guest": 7,
+            KNOWN_MEMBERS_KEY: {"second": {"user_id": 8, "name": "Second"}},
+        }
+        assert context.user_data == {"new_member": True}
+        assert _resolve_target_user(
+            command_update("/kick @guest", mentions=["@guest"]), context
+        ) == Resolved(7, "@guest", "guest")
