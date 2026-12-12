@@ -303,8 +303,11 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         logger.info(
             f"Event created successfully by user {username} (ID: {user_id}): {event.title}"
         )
-        await update.effective_message.reply_text(event_created_message)
-        await update_cache(context)
+        try:
+            await update.effective_message.reply_text(event_created_message)
+        except TelegramError as e:
+            logger.error(f"Failed to send event-created reply: {e.message}")
+        await refresh_after_event_created(context, update.effective_chat.id)
     else:
         logger.error(f"Event creation failed for user {username} (ID: {user_id})")
         await update.effective_message.reply_text(event_creation_error_message)
@@ -551,6 +554,39 @@ async def update_announcement(
     data = context.chat_data if chat_data is None else chat_data
     async with _announcement_lock(chat_id):
         await _refresh_and_publish_announcement(context, chat_id, force_refresh, data)
+
+
+async def refresh_after_event_created(
+    context: ContextTypes.DEFAULT_TYPE, invoking_chat_id: int
+) -> None:
+    targets = []
+    if AnnouncementConfiguration.chat_id is not None:
+        targets.append(AnnouncementConfiguration.chat_id)
+    invoking = context.application.chat_data.get(invoking_chat_id) or {}
+    if invoking.get("announcement_id") is not None and invoking_chat_id not in targets:
+        targets.append(invoking_chat_id)
+    for target in targets:
+        try:
+            # Index rather than .get(): PTB's chat_data mapping returns the live
+            # per-chat dict, creating it for a chat seen for the first time.
+            data = (
+                context.chat_data
+                if target == invoking_chat_id
+                else context.application.chat_data[target]
+            )
+            await update_announcement(
+                context, target, force_refresh=True, chat_data=data
+            )
+        except Exception as e:  # never undo the user's successful creation
+            logger.error(f"Post-create announcement refresh failed: {type(e).__name__}")
+        finally:
+            # PTB only auto-marks the invoking chat for persistence.
+            context.application.mark_data_for_update_persistence(chat_ids={target})
+    if invoking_chat_id not in targets:
+        try:
+            await update_cache(context)
+        except Exception as e:
+            logger.error(f"Post-create cache refresh failed: {type(e).__name__}")
 
 
 async def _refresh_and_publish_announcement(

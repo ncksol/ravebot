@@ -1,8 +1,11 @@
 import asyncio
+import contextlib
 import io
 import logging
 import sys
+from collections import defaultdict
 from html.parser import HTMLParser
+from types import MappingProxyType
 
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
@@ -2180,13 +2183,28 @@ def _scraped_event():
     )
 
 
-async def _run_create_event(search_result, created=True):
+async def _run_create_event(search_result, created=True, reply_error=None):
     from events_calendar import EventSearchResult
+
+    trace = []
+
+    async def reply(*args, **kwargs):
+        trace.append("reply")
+        if reply_error is not None:
+            raise reply_error
+
+    def post(event):
+        trace.append("post")
+        return created
+
+    async def refresh_after(context, chat_id):
+        trace.append("refresh")
 
     update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
     update.effective_chat.id = GROUP_ID
     update.effective_user.username = "unit"
     update.effective_message.parse_entities.return_value = {object(): RA_EVENT_URL}
+    update.effective_message.reply_text = AsyncMock(side_effect=reply)
     context = _command_context()
     context.chat_data = {}
     context.user_data = {}
@@ -2197,13 +2215,19 @@ async def _run_create_event(search_result, created=True):
         patch(
             "main.search_event", return_value=EventSearchResult(*search_result)
         ) as search,
-        patch("main.create_calendar_event", return_value=created) as create,
-        patch("main.update_cache", new_callable=AsyncMock) as refresh,
+        patch("main.create_calendar_event", side_effect=post) as create,
+        patch(
+            "main.refresh_after_event_created",
+            new_callable=AsyncMock,
+            side_effect=refresh_after,
+        ) as refresh,
+        patch("main.update_cache", new_callable=AsyncMock) as cache,
         patch("main.logger.error") as error,
     ):
         await create_event_command(update, context)
     search.assert_called_once_with(event)
-    return update, context, event, create, refresh, error
+    cache.assert_not_awaited()
+    return update, context, event, create, refresh, error, trace
 
 
 class TestCreateEventSearch:
@@ -2212,7 +2236,7 @@ class TestCreateEventSearch:
         "search_result", [("error",), ("found", None), ("found", "")]
     )
     async def test_lookup_failure_never_creates(self, search_result):
-        update, context, _, create, refresh, error = await _run_create_event(
+        update, context, _, create, refresh, error, _ = await _run_create_event(
             search_result
         )
 
@@ -2227,7 +2251,7 @@ class TestCreateEventSearch:
     async def test_found_prompts_with_known_url(self):
         known = "https://teamup.com/public/events/7"
 
-        update, _, _, create, refresh, _ = await _run_create_event(("found", known))
+        update, _, _, create, refresh, _, _ = await _run_create_event(("found", known))
 
         create.assert_not_called()
         refresh.assert_not_awaited()
@@ -2237,18 +2261,313 @@ class TestCreateEventSearch:
         assert reply.kwargs["reply_markup"] is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("created", [True, False])
-    async def test_not_found_creates_once(self, created):
+    @pytest.mark.parametrize(
+        "reply_error", [None, TelegramError("reply-down")], ids=["sent", "unsent"]
+    )
+    async def test_created_event_refreshes_after_reply(self, reply_error):
         from text import event_created_message
 
-        update, _, event, create, _, _ = await _run_create_event(
-            ("not_found",), created=created
+        update, context, event, create, refresh, error, trace = await _run_create_event(
+            ("not_found",), reply_error=reply_error
         )
 
         create.assert_called_once_with(event)
         update.effective_message.reply_text.assert_awaited_once_with(
-            event_created_message if created else event_creation_error_message
+            event_created_message
         )
+        refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert trace == ["post", "reply", "refresh"]
+        if reply_error is not None:
+            assert "Failed to send event-created reply: reply-down" in _rendered(error)
+
+    @pytest.mark.asyncio
+    async def test_failed_post_never_refreshes(self):
+        update, _, event, create, refresh, _, trace = await _run_create_event(
+            ("not_found",), created=False
+        )
+
+        create.assert_called_once_with(event)
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_creation_error_message
+        )
+        refresh.assert_not_awaited()
+        assert trace == ["post", "reply"]
+
+
+CFG_ID = -1009876543210
+DM_ID = ADMIN_ID
+
+
+def _post_create_context(invoking_chat_id, chats=None):
+    store = defaultdict(dict)
+    for chat_id, data in (chats or {}).items():
+        store[chat_id] = data
+    context = _announcement_context(store[invoking_chat_id])
+    context.application.chat_data = MappingProxyType(store)
+    trace = []
+    context.application.mark_data_for_update_persistence = MagicMock(
+        side_effect=lambda chat_ids=None, user_ids=None: trace.append(
+            ("mark", *sorted(chat_ids))
+        )
+    )
+    return context, store, trace
+
+
+@contextlib.contextmanager
+def _post_create_mocks(trace, on_refresh=None):
+    async def record_refresh(context, chat_id, force_refresh=False, chat_data=None):
+        trace.append(("refresh", chat_id))
+        if on_refresh is not None:
+            on_refresh(chat_id, chat_data)
+
+    async def record_cache(context, chat_data=None):
+        trace.append(("cache",))
+        return True
+
+    with (
+        patch(
+            "main.update_announcement",
+            new_callable=AsyncMock,
+            side_effect=record_refresh,
+        ) as announce,
+        patch(
+            "main.update_cache", new_callable=AsyncMock, side_effect=record_cache
+        ) as cache,
+        patch("main.logger.error") as error,
+    ):
+        yield announce, cache, error
+
+
+class TestPostCreateRefresh:
+    @pytest.fixture(autouse=True)
+    def _no_configured_chat(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+    async def test_configured_invoking_chat_refreshes_once(self, monkeypatch, pinned):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", GROUP_ID)
+        chats = {GROUP_ID: {"announcement_id": 111}} if pinned else {}
+        context, store, trace = _post_create_context(GROUP_ID, chats)
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True, chat_data=store[GROUP_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is context.chat_data
+        cache.assert_not_awaited()
+        assert trace == [("refresh", GROUP_ID), ("mark", GROUP_ID)]
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_pinned_invoking_chat_refreshes(self):
+        context, store, trace = _post_create_context(
+            GROUP_ID, {GROUP_ID: {"announcement_id": 111}}
+        )
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True, chat_data=store[GROUP_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is context.chat_data
+        cache.assert_not_awaited()
+        assert trace == [("refresh", GROUP_ID), ("mark", GROUP_ID)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chats", [{}, {GROUP_ID: {"announcement_id": None}}], ids=["empty", "no-pin"]
+    )
+    async def test_without_targets_refreshes_cache_only(self, chats):
+        context, _, trace = _post_create_context(GROUP_ID, chats)
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_not_awaited()
+        cache.assert_awaited_once_with(context)
+        context.application.mark_data_for_update_persistence.assert_not_called()
+        assert trace == [("cache",)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cfg_known", [False, True], ids=["unseen", "known"])
+    async def test_configured_chat_differs_from_dm(self, monkeypatch, cfg_known):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        dm_status = {"outcome": "failure", "reason": "dm", "timestamp": "t"}
+        chats = {DM_ID: {K: dict(dm_status)}}
+        if cfg_known:
+            chats[CFG_ID] = {"announcement_id": 333}
+        context, store, trace = _post_create_context(DM_ID, chats)
+
+        def publish(chat_id, chat_data):
+            chat_data["announcement_id"] = 444
+            chat_data[K] = {"outcome": "success"}
+
+        with _post_create_mocks(trace, publish) as (announce, cache, _):
+            await main.refresh_after_event_created(context, DM_ID)
+
+        announce.assert_awaited_once_with(
+            context, CFG_ID, force_refresh=True, chat_data=store[CFG_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is store[CFG_ID]
+        assert store[CFG_ID]["announcement_id"] == 444
+        cache.assert_awaited_once_with(context)
+        assert trace == [("refresh", CFG_ID), ("mark", CFG_ID), ("cache",)]
+        assert context.chat_data is store[DM_ID]
+        assert store[DM_ID] == {K: dm_status}
+
+    @pytest.mark.asyncio
+    async def test_real_refresh_updates_only_configured_chat(self, monkeypatch):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        dm_status = {"outcome": "failure", "reason": "dm", "timestamp": "t"}
+        context, store, _ = _post_create_context(DM_ID, {DM_ID: {K: dict(dm_status)}})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(555))
+        snapshots = []
+        context.application.mark_data_for_update_persistence.side_effect = (
+            lambda chat_ids=None, user_ids=None: snapshots.append(
+                (set(chat_ids), dict(store[CFG_ID]), dict(store[DM_ID]))
+            )
+        )
+
+        with patch(
+            "events_calendar.requests.get", return_value=_teamup_response([])
+        ) as teamup:
+            await main.refresh_after_event_created(context, DM_ID)
+
+        [(marked, cfg, dm)] = snapshots
+        assert marked == {CFG_ID}
+        assert cfg["announcement_id"] == 555
+        assert isinstance(cfg["cache"], Cache)
+        assert cfg[K]["outcome"] == "success"
+        assert dm == {K: dm_status}
+        context.bot.send_message.assert_awaited_once()
+        assert context.bot.send_message.await_args.kwargs["chat_id"] == CFG_ID
+        assert teamup.call_count == 2
+        # The cache-only DM fallback may refresh only the DM's own cache.
+        assert (
+            sorted(store[DM_ID]),
+            store[DM_ID][K],
+            store[DM_ID]["cache"] is store[CFG_ID]["cache"],
+        ) == (sorted(["cache", K]), dm_status, False)
+
+    @pytest.mark.asyncio
+    async def test_cache_fallback_failure_is_logged_by_class(self):
+        context, _, trace = _post_create_context(GROUP_ID)
+
+        with _post_create_mocks(trace) as (announce, cache, error):
+            cache.side_effect = RuntimeError("private-marker")
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_not_awaited()
+        cache.assert_awaited_once_with(context)
+        log = _rendered(error)
+        assert "Post-create cache refresh failed: RuntimeError" in log
+        assert "private-marker" not in log
+
+    @pytest.mark.asyncio
+    async def test_post_create_first_target_failure_does_not_skip_second(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        context, store, trace = _post_create_context(
+            GROUP_ID, {GROUP_ID: {"announcement_id": 222}}
+        )
+        states = []
+
+        def mark(chat_ids=None, user_ids=None):
+            [target] = chat_ids
+            trace.append(("mark", target))
+            states.append((target, store[target].get("attempted")))
+
+        context.application.mark_data_for_update_persistence.side_effect = mark
+
+        def publish(chat_id, chat_data):
+            chat_data["attempted"] = True
+            if chat_id == CFG_ID:
+                raise RuntimeError("private-marker")
+
+        with _post_create_mocks(trace, publish) as (announce, cache, error):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        assert trace == [
+            ("refresh", CFG_ID),
+            ("mark", CFG_ID),
+            ("refresh", GROUP_ID),
+            ("mark", GROUP_ID),
+        ]
+        assert states == [(CFG_ID, True), (GROUP_ID, True)]
+        first, second = announce.await_args_list
+        assert first.kwargs["chat_data"] is store[CFG_ID]
+        assert second.kwargs["chat_data"] is context.chat_data
+        assert context.chat_data is store[GROUP_ID]
+        cache.assert_not_awaited()
+        log = _rendered(error)
+        assert "Post-create announcement refresh failed: RuntimeError" in log
+        assert "private-marker" not in log
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marking", [True, False], ids=["marked", "unmarked"])
+    async def test_post_create_pickle_round_trip(self, tmp_path, monkeypatch, marking):
+        from telegram.ext import (
+            ApplicationBuilder,
+            CallbackContext,
+            ExtBot,
+            PicklePersistence,
+        )
+
+        path = tmp_path / "bot_data"
+        app = (
+            ApplicationBuilder()
+            .token("123:ABC")
+            .persistence(PicklePersistence(path))
+            .updater(None)
+            .build()
+        )
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+
+        async def publish(context, chat_id, force_refresh=False, chat_data=None):
+            chat_data["post_create_marker"] = 1
+
+        suppress_mark = (
+            contextlib.nullcontext()
+            if marking
+            else patch.object(Application, "mark_data_for_update_persistence")
+        )
+        with (
+            patch.object(ExtBot, "initialize", new_callable=AsyncMock),
+            patch.object(ExtBot, "shutdown", new_callable=AsyncMock),
+        ):
+            await app.initialize()
+            try:
+                context = CallbackContext(app, chat_id=DM_ID)
+                with (
+                    patch(
+                        "main.update_announcement",
+                        new_callable=AsyncMock,
+                        side_effect=publish,
+                    ),
+                    patch("main.update_cache", new_callable=AsyncMock),
+                    suppress_mark,
+                ):
+                    await main.refresh_after_event_created(context, DM_ID)
+                assert app.chat_data[CFG_ID] == {"post_create_marker": 1}
+                await app.update_persistence()
+            finally:
+                await app.shutdown()
+
+        reader = PicklePersistence(path)
+        reader.set_bot(app.bot)
+        stored = await reader.get_chat_data()
+        if marking:
+            assert stored[CFG_ID] == {"post_create_marker": 1}
+        else:
+            assert CFG_ID not in stored
 
 
 class TestCreateEventLogs:
