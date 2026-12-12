@@ -1,4 +1,5 @@
 import datetime
+import html
 
 
 class Event:
@@ -21,7 +22,14 @@ class Event:
         self.description = description
 
     def __str__(self):
-        return f'<b>{datetime.datetime.strptime(self.start_time, "%Y-%m-%dT%H:%M:%S").strftime("%d.%m")}</b> - {self.title} @ {self.location} - <a href="{self.url}">{self.url}</a>'
+        date = datetime.datetime.strptime(self.start_time, "%Y-%m-%dT%H:%M:%S")
+        title = html.escape(self.title or "", quote=True)
+        location = html.escape(self.location or "", quote=True)
+        url = html.escape(self.url or "", quote=True)
+        return (
+            f'<b>{date.strftime("%d.%m")}</b> - {title} @ {location} - '
+            f'<a href="{url}">{url}</a>'
+        )
 
 
 class Cache:

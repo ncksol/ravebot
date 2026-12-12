@@ -54,7 +54,13 @@ class TestGetMention:
     def test_get_mention_with_special_chars(self):
         """Test get_mention with special characters in name"""
         result = get_mention(123456, "John & Doe")
-        assert result == "<a href='tg://user?id=123456'>John & Doe</a>"
+        assert result == "<a href='tg://user?id=123456'>John &amp; Doe</a>"
+
+    def test_mention_tags_and_missing_name(self):
+        assert get_mention(1, "<b>x</b>") == (
+            "<a href='tg://user?id=1'>&lt;b&gt;x&lt;/b&gt;</a>"
+        )
+        assert get_mention(42, None) == "<a href='tg://user?id=42'>42</a>"
 
 
 class TestFormatEventDate:

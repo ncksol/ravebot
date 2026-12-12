@@ -4,7 +4,7 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 import datetime
 from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User
-from telegram.constants import ChatType
+from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, ContextTypes
 from main import (
@@ -22,8 +22,10 @@ from text import (
     admin_access_error_message,
     duplicate_event_question_message,
     event_creation_error_message,
+    kick_message,
     no_upcoming_events_message,
 )
+from utils import get_mention
 
 
 class TestRemoveJobIfExists:
@@ -1034,6 +1036,48 @@ class TestCommandHandlers:
 
         assert "Last announcement update: Not recorded" in text
         assert "legacy-time" not in text
+
+    @pytest.mark.asyncio
+    async def test_status_escapes_dynamic_fields(self, monkeypatch):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setenv("APP_VERSION", '<v&"')
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {
+            K: {"outcome": "<ok>", "timestamp": "t&", "reason": "<b>&'"}
+        }
+        context.bot_data = {}
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Version: &lt;v&amp;&quot;" in text
+        assert (
+            "Last announcement update: &lt;ok&gt; at t&amp; (&lt;b&gt;&amp;&#x27;)"
+            in text
+        )
+
+    @pytest.mark.asyncio
+    async def test_kick_sends_html_mention(self):
+        from main import kick_command
+
+        update = _command_update(ChatType.GROUP, ADMIN_ID)
+        update.effective_chat.id = GROUP_ID
+        update.effective_message.parse_entities.return_value = {MagicMock(): "@guest"}
+        context = _command_context()
+        context.chat_data = {"@guest": 7}
+        context.job_queue.get_jobs_by_name.return_value = [MagicMock()]
+        context.bot.ban_chat_member = AsyncMock()
+        context.bot.delete_message = AsyncMock()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await kick_command(update, context)
+
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=GROUP_ID,
+            text=kick_message.format(name=get_mention(7, "@guest")),
+            parse_mode=ParseMode.HTML,
+        )
 
 
 def _status_chat(outcome, timestamp, event_count, announcement_id):

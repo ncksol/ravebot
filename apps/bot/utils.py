@@ -1,4 +1,5 @@
 import logging, datetime, sys, json
+import html
 from urllib.parse import urlparse, urlunparse
 
 from settings import LoggingConfiguration
@@ -50,8 +51,9 @@ def get_name(first_name: str, last_name: str) -> str:
     return first_name
 
 
-def get_mention(user_id: int, name: str) -> str:
-    return f"<a href='tg://user?id={str(user_id)}'>{name}</a>"
+def get_mention(user_id: int, name: str | None) -> str:
+    text = html.escape(str(user_id if name is None else name), quote=True)
+    return f"<a href='tg://user?id={str(user_id)}'>{text}</a>"
 
 
 def format_event_date(date: str, format: str) -> str:

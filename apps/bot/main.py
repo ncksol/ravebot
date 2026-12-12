@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import html
 import os
 from collections import defaultdict
 from collections.abc import Mapping
@@ -438,7 +439,9 @@ async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     success = remove_job_if_exists(str(user_id), context)
     if success:
         await context.bot.send_message(
-            chat_id=update.effective_chat.id, text=kick_message.format(name=mention)
+            chat_id=update.effective_chat.id,
+            text=kick_message.format(name=mention),
+            parse_mode=ParseMode.HTML,
         )
         await clean_up_welcome_message(context, update.effective_chat.id, user_id)
         await clean_up_warn_message(context, update.effective_chat.id, user_id)
@@ -474,7 +477,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_message = "🤖 <b>Bot Status</b>\n\n"
 
     # Version
-    app_version = os.environ.get("APP_VERSION", "dev")
+    app_version = html.escape(os.environ.get("APP_VERSION", "dev"), quote=True)
     status_message += f"📦 Version: {app_version}\n"
 
     # Check bot basic info
@@ -525,11 +528,16 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     last_announcement_update = status_chat_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
     if last_announcement_update:
-        outcome = last_announcement_update.get("outcome", "unknown")
-        timestamp = last_announcement_update.get("timestamp", "unknown")
+        outcome = html.escape(
+            str(last_announcement_update.get("outcome", "unknown")), quote=True
+        )
+        timestamp = html.escape(
+            str(last_announcement_update.get("timestamp", "unknown")), quote=True
+        )
         status_message += "🧾 Last announcement update: " f"{outcome} at {timestamp}"
         if last_announcement_update.get("reason"):
-            status_message += f" ({last_announcement_update['reason']})"
+            reason = html.escape(str(last_announcement_update["reason"]), quote=True)
+            status_message += f" ({reason})"
         status_message += "\n"
     else:
         status_message += "🧾 Last announcement update: Not recorded\n"
