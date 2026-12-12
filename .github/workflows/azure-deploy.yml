@@ -195,26 +195,26 @@ jobs:
         if: steps.current.outputs.deploy == 'true'
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
-          CREATE_RELEASE: ${{ steps.version.outputs.create_release }}
         run: |
           SHA_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
           REPO_DIGEST="${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"
-          IMAGE_REF=""
-          REUSED=false
 
-          # A released commit keeps its image: reuse the exact digest if it exists.
-          if [ "$CREATE_RELEASE" = "false" ] && docker pull "${SHA_IMAGE}"; then
+          # The commit tag is only pushed after a deploy, so an existing one is the
+          # image that shipped: reuse its digest, and rebuild only when the registry
+          # confirms the tag is missing. Any other pull error stops the run.
+          if PULL_OUT=$(docker pull "${SHA_IMAGE}" 2>&1); then
             DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${SHA_IMAGE}" || true)
             case "$DIGEST" in
-              "${REPO_DIGEST}"*)
-                BUILD_IMAGE="$SHA_IMAGE"
-                IMAGE_REF="$DIGEST"
-                REUSED=true
+              "${REPO_DIGEST}"*) ;;
+              *)
+                echo "::error::${SHA_IMAGE} exists but has no ${REPO_DIGEST} digest"
+                exit 1
                 ;;
             esac
-          fi
-
-          if [ "$REUSED" = false ]; then
+            BUILD_IMAGE="$SHA_IMAGE"
+            IMAGE_REF="$DIGEST"
+            REUSED=true
+          elif grep -Eqi 'manifest unknown|not found|name unknown' <<< "$PULL_OUT"; then
             BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             docker build \
               --build-arg APP_VERSION="${APP_VERSION}" \
@@ -228,6 +228,11 @@ jobs:
               "${REPO_DIGEST}"*) IMAGE_REF="$DIGEST" ;;
               *) IMAGE_REF="$BUILD_IMAGE" ;;
             esac
+            REUSED=false
+          else
+            printf '%s\n' "$PULL_OUT"
+            echo "::error::Could not check the registry for ${SHA_IMAGE}"
+            exit 1
           fi
           if [ -z "$IMAGE_REF" ]; then
             echo "::error::Could not resolve the pushed image"
