@@ -29,6 +29,7 @@ from main import (
     update_announcement_timer,
 )
 from models import Cache, Event
+import dice
 from text import (
     admin_access_error_message,
     duplicate_event_question_message,
@@ -1643,20 +1644,23 @@ class TestCreateEventLogs:
         update.effective_user.username = "unit"
         update.effective_message.parse_entities.return_value = {object(): url}
         context = _command_context()
-        response = MagicMock(status=200)
-        response.read.return_value = b"<html></html>"
+        response = MagicMock(
+            status_code=200, headers={"Content-Type": "text/html"}, encoding=None
+        )
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([b"<html></html>"])
         handler = utils.logger.handlers[0]
         stream = io.StringIO()
 
         with (
             patch("main.is_rate_limited", return_value=False),
-            patch("dice.urllib.request.urlopen", return_value=response) as urlopen,
+            patch.object(dice._NoRedirectSession, "get", return_value=response) as get,
             patch.object(handler, "stream", stream),
             patch.object(handler, "formatter", formatter),
         ):
             await create_event_command(update, context)
 
-        assert urlopen.call_args.args[0].full_url == url
+        assert get.call_args.args[0] == url
         logged = stream.getvalue()
         assert f"Retrieving the URL: {logged_url}" in logged
         assert not [part for part in hidden if part in logged]
