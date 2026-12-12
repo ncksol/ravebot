@@ -33,7 +33,13 @@ from events_calendar import (
     create_calendar_event,
     search_event,
 )
-from utils import get_name, get_mention, logger, validate_and_sanitize_url
+from utils import (
+    get_name,
+    get_mention,
+    logger,
+    redact_url_for_log,
+    validate_and_sanitize_url,
+)
 from text import (
     welcome_message,
     success_message,
@@ -297,7 +303,8 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     logger.info(
-        f"Valid URL from user {username} (ID: {user_id}): {sanitized_url}, domain: {domain}"
+        f"Valid URL from user {username} (ID: {user_id}): "
+        f"{redact_url_for_log(sanitized_url)}, domain: {domain}"
     )
 
     event = None
@@ -307,7 +314,9 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         event = await process_dice_event(sanitized_url)
 
     if event is None:
-        logger.error(f"Event processing failed for URL: {sanitized_url}")
+        logger.error(
+            f"Event processing failed for URL: {redact_url_for_log(sanitized_url)}"
+        )
         await update.effective_message.reply_text(event_creation_error_message)
         return
 
@@ -907,7 +916,9 @@ async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE):
 
 def should_ignore_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if update.message is None:
-        logger.info("Ignoring command: non-message update")
+        user = update.effective_user
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: non-message update from user {user_id}")
         return True
     user = update.effective_user
     if update.effective_chat.type == ChatType.PRIVATE and (

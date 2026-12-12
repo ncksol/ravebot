@@ -8,6 +8,7 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, ContextTypes
 from main import (
+    create_event_command,
     get_configured_announcement_job_name,
     register_configured_announcement_job,
     remove_job_if_exists,
@@ -724,6 +725,7 @@ class TestShouldIgnoreCommand:
         ("chat_type", "user_id", "age", "has_message", "expected", "reason"),
         [
             (ChatType.PRIVATE, None, 0, False, True, "non-message"),
+            (ChatType.GROUP, MEMBER_ID, 0, False, True, "non-message"),
             (ChatType.PRIVATE, None, 0, True, True, "private"),
             (ChatType.PRIVATE, MEMBER_ID, 0, True, True, "private"),
             (ChatType.PRIVATE, ADMIN_ID, 0, True, False, None),
@@ -1420,3 +1422,29 @@ class TestHandlerRouting:
         bot.answer_callback_query.assert_awaited_once()
         bot.edit_message_text.assert_awaited_once()
         update_cache.assert_awaited_once_with(context)
+
+
+class TestCreateEventLogs:
+    @pytest.mark.asyncio
+    async def test_logs_omit_query_and_fragment(self):
+        url = f"{RA_EVENT_URL}?code=secret#frag"
+        update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+        update.effective_user.username = "unit"
+        update.effective_message.parse_entities.return_value = {object(): url}
+        context = _command_context()
+
+        with (
+            patch("main.is_rate_limited", return_value=False),
+            patch(
+                "main.process_ra_event", new_callable=AsyncMock, return_value=None
+            ) as process_ra_event,
+            patch("main.logger.info") as info,
+            patch("main.logger.error") as error,
+        ):
+            await create_event_command(update, context)
+
+        process_ra_event.assert_awaited_once_with(url)
+        logged = _rendered(info) + "\n" + _rendered(error)
+        assert f"unit (ID: {MEMBER_ID}): {RA_EVENT_URL}, domain: ra.co" in logged
+        assert f"Event processing failed for URL: {RA_EVENT_URL}" in logged
+        assert "code=secret" not in logged and "frag" not in logged

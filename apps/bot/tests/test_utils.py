@@ -1,10 +1,12 @@
 import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import utils
 from utils import cut_string, get_name, get_mention, format_event_date
 
 BOT_DIR = Path(__file__).resolve().parents[1]
@@ -24,7 +26,7 @@ class TestLogger:
                 "assert utils.logger.level == logging.INFO",
                 "assert utils.logger.propagate is False",
                 "assert len(utils.logger.handlers) == 1",
-                'utils.logger.info("phase1-info")',
+                'utils.logger.info("phase1-info %s", "\\r\\nforged - ERROR - x")',
             ]
         )
 
@@ -41,9 +43,39 @@ class TestLogger:
         assert len(lines) == 1 and result.stderr == ""
         if value == "true":
             message = json.loads(lines[0])["message"]
+            assert message == "phase1-info \r\nforged - ERROR - x"
         else:
-            message = lines[0].split(" - ")[-1]
-        assert message == "phase1-info"
+            assert lines[0].endswith(" - INFO - phase1-info \\r\\nforged - ERROR - x")
+
+    def test_plain_formatter_keeps_traceback(self):
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            exc_info = sys.exc_info()
+        record = logging.LogRecord(
+            "utils", logging.ERROR, "", 0, "user %s", ("a\nb",), exc_info
+        )
+
+        formatter = utils.LineSafeFormatter("%(levelname)s - %(message)s")
+        lines = formatter.format(record).splitlines()
+
+        assert lines[0] == "ERROR - user a\\nb"
+        assert lines[1] == "Traceback (most recent call last):"
+        assert lines[-1] == "RuntimeError: boom"
+
+
+class TestRedactUrlForLog:
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://ra.co/events/7?code=secret#frag", "https://ra.co/events/7"),
+            ("https://dice.fm/event/x;p=1?q=2", "https://dice.fm/event/x"),
+            ("https://ra.co/events/7", "https://ra.co/events/7"),
+            ("https://[ra.co/events/7?code=secret", "[unparseable URL]"),
+        ],
+    )
+    def test_strips_query_and_fragment(self, url, expected):
+        assert utils.redact_url_for_log(url) == expected
 
 
 class TestCutString:

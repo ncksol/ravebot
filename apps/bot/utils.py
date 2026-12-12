@@ -19,6 +19,14 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(log_data)
 
 
+class LineSafeFormatter(logging.Formatter):
+    """Plain-text formatter that keeps each record's message line on one line."""
+
+    def formatMessage(self, record):
+        line = super().formatMessage(record)
+        return line.replace("\r", "\\r").replace("\n", "\\n")
+
+
 # Set up the logger
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -31,7 +39,7 @@ if not logger.handlers:
     if LoggingConfiguration.json_format:
         formatter = JsonFormatter()
     else:
-        formatter = logging.Formatter(
+        formatter = LineSafeFormatter(
             "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
         )
 
@@ -61,6 +69,15 @@ def get_mention(user_id: int, name: str | None) -> str:
 
 def format_event_date(date: str, format: str) -> str:
     return datetime.datetime.strptime(date, format).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def redact_url_for_log(url: str) -> str:
+    """Return the URL without parameters, query or fragment, for logging."""
+    try:
+        parsed = urlparse(url)
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    except (ValueError, AttributeError, TypeError):
+        return "[unparseable URL]"
 
 
 def validate_and_sanitize_url(
