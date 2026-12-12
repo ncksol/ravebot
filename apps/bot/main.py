@@ -352,6 +352,13 @@ async def button_click_handler(
 ) -> None:
     query = update.callback_query
     await query.answer()
+    if query.message is None:
+        return
+    if (
+        query.message.chat.type == ChatType.PRIVATE
+        and query.from_user.id != BotConfiguration.admin_id
+    ):
+        return
     if query.data == "duplicate_event_skip":
         message = query.message.text.replace(
             duplicate_event_question_message, duplicate_event_message
@@ -916,32 +923,28 @@ def is_old_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return difference.total_seconds() > 60
 
 
-if __name__ == "__main__":
-    logger.info("RaveBot starting up...")
-    logger.info(f"Environment: {ENVIRONMENT}")
-
-    persistence = PicklePersistence("bot_data")
-    application = (
-        ApplicationBuilder()
-        .token(BotConfiguration.token)
-        .persistence(persistence)
-        .build()
+def register_handlers(application: Application) -> None:
+    rave_handler = CommandHandler(
+        "rave", rave_command, filters=filters.UpdateType.MESSAGE
     )
-
-    # Register all handlers
-    rave_handler = CommandHandler("rave", rave_command)
     application.add_handler(rave_handler)
 
-    update_hander = CommandHandler("update", update_command)
+    update_hander = CommandHandler(
+        "update", update_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(update_hander)
 
-    help_handler = CommandHandler("help", help_command)
+    help_handler = CommandHandler(
+        "help", help_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(help_handler)
 
-    set_handler = CommandHandler("set", set_command)
+    set_handler = CommandHandler("set", set_command, filters=filters.UpdateType.MESSAGE)
     application.add_handler(set_handler)
 
-    unset_handler = CommandHandler("unset", unset_command)
+    unset_handler = CommandHandler(
+        "unset", unset_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(unset_handler)
 
     application.add_handler(
@@ -955,26 +958,53 @@ if __name__ == "__main__":
     )
 
     whois_handler = MessageHandler(
-        filters.Regex(r"(?i)(^|\s+)#whois($|\s+)"), whois_reply_command
+        filters.Regex(r"(?i)(^|\s+)#whois($|\s+)") & filters.ChatType.GROUPS,
+        whois_reply_command,
     )
     application.add_handler(whois_handler)
 
-    create_event_handler = CommandHandler("createevent", create_event_command)
+    create_event_handler = CommandHandler(
+        "createevent", create_event_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(create_event_handler)
 
-    guest_list_handler = CommandHandler("guestlist", guest_list_command)
+    guest_list_handler = CommandHandler(
+        "guestlist", guest_list_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(guest_list_handler)
 
-    kick_handler = CommandHandler("kick", kick_command)
+    kick_handler = CommandHandler(
+        "kick", kick_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(kick_handler)
 
-    calendar_handler = CommandHandler("calendar", calendar_command)
+    calendar_handler = CommandHandler(
+        "calendar", calendar_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(calendar_handler)
 
-    status_handler = CommandHandler("status", status_command)
+    status_handler = CommandHandler(
+        "status", status_command, filters=filters.UpdateType.MESSAGE
+    )
     application.add_handler(status_handler)
 
     application.add_handler(CallbackQueryHandler(button_click_handler))
+
+
+if __name__ == "__main__":
+    logger.info("RaveBot starting up...")
+    logger.info(f"Environment: {ENVIRONMENT}")
+
+    persistence = PicklePersistence("bot_data")
+    application = (
+        ApplicationBuilder()
+        .token(BotConfiguration.token)
+        .persistence(persistence)
+        .build()
+    )
+
+    # Register all handlers
+    register_handlers(application)
 
     # Add error handler to log all errors
     async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
