@@ -644,6 +644,7 @@ class TestUpdateAnnouncement:
 
         async def contend():
             lock = _announcement_lock(GROUP_ID)
+            assert asyncio.get_running_loop() in main._announcement_locks
             async with lock:
                 waiter = asyncio.ensure_future(lock.acquire())
                 await asyncio.sleep(0)
@@ -656,7 +657,6 @@ class TestUpdateAnnouncement:
         gc.collect()
 
         assert [ref() for ref in loop_refs] == [None] * 3
-        assert len(main._announcement_locks) == 0
 
     @pytest.mark.asyncio
     async def test_two_forced_refreshes_share_one_pin(self):

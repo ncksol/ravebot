@@ -464,27 +464,48 @@ QUICK_HTTP10_PAGE = (
 )
 
 
-def _timer_threads():
-    return [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
+@pytest.fixture
+def serve(monkeypatch):
+    servers = []
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(dice, "_validate_dice_url", lambda url: (url, None))
+
+    def start(head, drip=b"a"):
+        server = _DripServer(head, drip)
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def short_deadline(monkeypatch):
+    monkeypatch.setattr(dice, "FETCH_DEADLINE_SECONDS", 0.5)
+
+
+@pytest.fixture
+def watchdogs(monkeypatch):
+    made = []
+
+    class RecordingWatchdog(dice._Watchdog):
+        def __init__(self, deadline):
+            super().__init__(deadline)
+            made.append(self)
+
+    monkeypatch.setattr(dice, "_Watchdog", RecordingWatchdog)
+    return made
+
+
+def _assert_released(watchdogs):
+    (watchdog,) = watchdogs
+    assert not watchdog._timer.is_alive()
+    assert watchdog._owned
+    assert all(sock.fileno() == -1 for sock in watchdog._owned)
 
 
 class TestDiceWatchdog:
-    @pytest.fixture
-    def serve(self, monkeypatch):
-        servers = []
-        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-        monkeypatch.setattr(dice, "FETCH_DEADLINE_SECONDS", 0.5)
-        monkeypatch.setattr(dice, "_validate_dice_url", lambda url: (url, None))
-
-        def start(head, drip=b"a"):
-            server = _DripServer(head, drip)
-            servers.append(server)
-            return server
-
-        yield start
-        for server in servers:
-            server.close()
-
     @staticmethod
     def _fetch_in_thread(url):
         result = {}
@@ -497,7 +518,7 @@ class TestDiceWatchdog:
         worker.join(5)
         return worker, result, time.monotonic() - started
 
-    def _assert_cut_off(self, url):
+    def _assert_cut_off(self, url, watchdogs):
         with patch("dice.logger.error") as error:
             worker, result, elapsed = self._fetch_in_thread(url)
             assert not worker.is_alive()
@@ -506,45 +527,50 @@ class TestDiceWatchdog:
         assert 0.4 <= elapsed < 2.5
         assert error.call_args.args[0] == "Dice fetch deadline exceeded"
         assert "secret" not in str(error.call_args_list)
-        assert _timer_threads() == []
+        _assert_released(watchdogs)
 
     @pytest.mark.parametrize(
         "head",
         [SLOW_HEADER, SLOW_BODY, SLOW_CLOSE_BODY, SLOW_UNSIZED_BODY, SLOW_HTTP10_BODY],
         ids=["slow-header", "slow-body", "close-body", "unsized-body", "http10-body"],
     )
-    def test_dripping_response_is_cut_off_at_the_deadline(self, serve, head):
+    @pytest.mark.usefixtures("short_deadline")
+    def test_dripping_response_is_cut_off_at_the_deadline(self, serve, watchdogs, head):
         server = serve(head)
 
-        self._assert_cut_off(server.url)
+        self._assert_cut_off(server.url, watchdogs)
 
-    def test_dripping_tls_handshake_is_cut_off(self, serve):
+    # CPython bounds a whole TLS handshake by the connect timeout, which never
+    # exceeds the time left; the watchdog is a second guard here.
+    @pytest.mark.usefixtures("short_deadline")
+    def test_dripping_tls_handshake_is_cut_off(self, serve, watchdogs):
         server = serve(SLOW_TLS_HANDSHAKE, drip=b"\x00")
 
-        self._assert_cut_off(server.url.replace("http://", "https://"))
+        self._assert_cut_off(server.url.replace("http://", "https://"), watchdogs)
 
-    def test_dripping_proxy_connect_is_cut_off(self, serve, monkeypatch):
+    @pytest.mark.usefixtures("short_deadline")
+    def test_dripping_proxy_connect_is_cut_off(self, serve, watchdogs, monkeypatch):
         server = serve(SLOW_PROXY_CONNECT)
         proxy = server.url.split("/event/")[0]
         for name in ("HTTPS_PROXY", "https_proxy"):
             monkeypatch.setenv(name, proxy)
 
-        self._assert_cut_off("https://dice.example/event/slow?code=secret")
+        self._assert_cut_off("https://dice.example/event/slow?code=secret", watchdogs)
 
     @pytest.mark.parametrize(
         "head",
         [QUICK_PAGE, QUICK_UNSIZED_PAGE, QUICK_HTTP10_PAGE],
         ids=["close", "unsized", "http10"],
     )
-    def test_quick_page_is_unaffected_and_timer_cancelled(self, serve, head):
+    def test_quick_page_is_unaffected_and_timer_cancelled(self, serve, watchdogs, head):
         server = serve(head, drip=b"")
 
-        worker, result, elapsed = self._fetch_in_thread(server.url)
+        worker, result, _ = self._fetch_in_thread(server.url)
 
         assert not worker.is_alive()
         assert result == {"page": ("<p>ok</p>", server.url)}
-        assert elapsed < 0.4
-        assert _timer_threads() == []
+        assert not watchdogs[0].expired
+        _assert_released(watchdogs)
 
     def test_body_ended_by_the_watchdog_is_not_a_page(self):
         response = FakeResponse(200, chunks=[b"<html>"])
