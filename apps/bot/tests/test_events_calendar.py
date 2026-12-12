@@ -69,13 +69,6 @@ def _assert_redacted(mock_log):
     assert "[REDACTED]-long" not in logged
 
 
-def _assert_newline_keys_redacted(mock_log):
-    logged = _rendered(mock_log)
-    assert "[REDACTED]" in logged
-    assert "api-secret" not in logged
-    assert "cal-secret" not in logged
-
-
 def _sample_event():
     return Event(
         title="Test Event",
@@ -130,52 +123,133 @@ class TestRedactSecrets:
         ):
             assert _redact_secrets(f"<{shown}>") == "<[REDACTED]>"
 
-
-class TestNewlineKeyRedaction:
     @pytest.mark.parametrize(
-        ("call", "failed"),
+        ("key", "shown"),
         [
-            pytest.param(get_events, None, id="get_events"),
-            pytest.param(lambda: search_event(_sample_event()), None, id="search"),
-            pytest.param(
-                lambda: create_calendar_event(_sample_event()), False, id="create"
+            (b"cal\xffkey".decode("utf-8", "surrogateescape"), "cal%FFkey"),
+            ("cal\ud800key", "cal\\ud800key"),
+        ],
+    )
+    def test_undecodable_key_does_not_break_logging(self, key, shown):
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration", calendar_key=key, api_key=None
+        ):
+            assert _redact_secrets(f"<{key}> <{shown}>") == (
+                "<[REDACTED]> <[REDACTED]>"
+            )
+
+    def test_whitespace_only_key_leaves_text_alone(self):
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration", calendar_key=" ", api_key="\n"
+        ):
+            assert _redact_secrets("a b+c%20d") == "a b+c%20d"
+
+
+def _search():
+    return search_event(_sample_event())
+
+
+def _create():
+    return create_calendar_event(_sample_event())
+
+
+FETCH_FAILED = "Failed to fetch events from calendar API"
+SEARCH_FAILED = "Failed to search event"
+CREATE_FAILED = "Failed to create event (network error)"
+
+
+class TestRequestFailureLogs:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ValueError("Invalid header value b'api-secret\\n'"),
+            requests.exceptions.ConnectionError(
+                "Max retries exceeded with url: /cal-secret-long%0A/events"
             ),
+        ],
+        ids=["invalid-header", "connection"],
+    )
+    @pytest.mark.parametrize(
+        ("call", "failed", "operation"),
+        [
+            pytest.param(get_events, None, FETCH_FAILED, id="get_events"),
+            pytest.param(_search, None, SEARCH_FAILED, id="search"),
+            pytest.param(_create, False, CREATE_FAILED, id="create"),
         ],
     )
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.post")
     @patch("events_calendar.requests.get")
-    def test_api_key_header_error(
-        self, mock_get, mock_post, mock_error, call, failed, newline_keys
+    def test_request_error_logs_class_only(
+        self,
+        mock_get,
+        mock_post,
+        mock_error,
+        call,
+        failed,
+        operation,
+        error,
+        newline_keys,
     ):
-        error = ValueError("Invalid header value b'api-secret\\n'")
         mock_get.side_effect = error
         mock_post.side_effect = error
 
         assert call() is failed
-        _assert_newline_keys_redacted(mock_error)
+        assert _rendered(mock_error) == f"{operation}: {type(error).__name__}"
 
     @pytest.mark.parametrize(
-        "call",
+        ("call", "operation"),
         [
-            pytest.param(get_events, id="get_events"),
-            pytest.param(lambda: search_event(_sample_event()), id="search"),
+            pytest.param(get_events, FETCH_FAILED, id="get_events"),
+            pytest.param(_search, SEARCH_FAILED, id="search"),
         ],
     )
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
-    def test_calendar_key_percent_encoded_url(
-        self, mock_get, mock_error, call, newline_keys
-    ):
+    def test_http_error_logs_status_only(self, mock_get, mock_error, call, operation):
         mock_get.return_value.raise_for_status.side_effect = (
             requests.exceptions.HTTPError(
                 "404 Client Error: Not Found for url: "
-                "https://api.teamup.com/cal-secret-long%0A/events"
+                "https://api.teamup.com/key%20with$space/events",
+                response=MagicMock(status_code=404),
             )
         )
 
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration",
+            calendar_key="key with$space",
+            api_key="api-secret",
+        ):
+            assert call() is None
+
+        assert _rendered(mock_error) == f"{operation}: HTTPError (HTTP 404)"
+
+    @pytest.mark.parametrize(
+        ("call", "message"),
+        [
+            pytest.param(
+                get_events,
+                "Failed to parse JSON response from calendar API: "
+                "Expecting value: line 1 column 1 (char 0)",
+                id="get_events",
+            ),
+            pytest.param(
+                _search,
+                "Failed to parse JSON response: "
+                "Expecting value: line 1 column 1 (char 0)",
+                id="search",
+            ),
+        ],
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_json_error_is_a_parse_failure(self, mock_get, mock_error, call, message):
+        mock_get.return_value.json.side_effect = requests.exceptions.JSONDecodeError(
+            "Expecting value", "", 0
+        )
+
         assert call() is None
-        _assert_newline_keys_redacted(mock_error)
+        assert _rendered(mock_error) == message
 
 
 class TestParseEvent:
@@ -425,7 +499,7 @@ class TestGetEvents:
         )
 
         assert get_events() is None
-        _assert_redacted(mock_error)
+        assert _rendered(mock_error) == f"{FETCH_FAILED}: RequestException"
 
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
@@ -549,7 +623,7 @@ class TestSearchEvent:
         mock_response = MagicMock()
         mock_response.status_code = 500
         mock_response.raise_for_status.side_effect = requests.exceptions.HTTPError(
-            "500 https://api.teamup.com/unit-key-long/events"
+            "500 https://api.teamup.com/unit-key-long/events", response=mock_response
         )
         mock_get.return_value = mock_response
 
@@ -557,7 +631,7 @@ class TestSearchEvent:
 
         assert result is None
         mock_response.json.assert_not_called()
-        _assert_redacted(mock_error)
+        assert _rendered(mock_error) == f"{SEARCH_FAILED}: HTTPError (HTTP 500)"
 
     @pytest.mark.parametrize("has_good_row", [False, True])
     @patch("events_calendar.requests.get")
@@ -630,7 +704,7 @@ class TestCreateCalendarEvent:
         mock_post.return_value = mock_response
 
         assert create_calendar_event(_sample_event()) is False
-        _assert_redacted(mock_error)
+        assert _rendered(mock_error) == "Failed to create event: HTTP 400"
 
     @patch("events_calendar.requests.post")
     def test_create_calendar_event_null_text(self, mock_post):

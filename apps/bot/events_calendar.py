@@ -9,19 +9,28 @@ from models import Event
 from settings import CalendarConfiguration
 
 
+def _quoted_variants(value: str) -> "set[str]":
+    try:
+        return {
+            urllib.parse.quote(value, safe="", errors="surrogateescape"),
+            urllib.parse.quote_plus(value, errors="surrogateescape"),
+        }
+    except UnicodeEncodeError:
+        return set()
+
+
 def _secret_variants(secret: object) -> "set[str]":
     """Return the forms a credential can take in exception and URL text."""
-    if not isinstance(secret, str) or not secret:
+    if not isinstance(secret, str) or not secret.strip():
         return set()
     stripped = secret.strip()
     return {
         secret,
         stripped,
-        urllib.parse.quote(secret, safe=""),
-        urllib.parse.quote(stripped, safe=""),
-        urllib.parse.quote_plus(secret),
         repr(secret)[1:-1],
         secret.encode("unicode_escape").decode("ascii"),
+        *_quoted_variants(secret),
+        *_quoted_variants(stripped),
     }
 
 
@@ -33,6 +42,14 @@ def _redact_secrets(text: object) -> str:
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
     return text
+
+
+def _request_failure(operation: str, error: Exception) -> str:
+    """Describe a failed Teamup request without its URL, headers or body."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(error, requests.exceptions.HTTPError) and isinstance(status, int):
+        return f"{operation}: {type(error).__name__} (HTTP {status})"
+    return f"{operation}: {type(error).__name__}"
 
 
 def get_calendar_date(
@@ -153,10 +170,11 @@ def get_events() -> "list[Event] | None":
     try:
         r = requests.get(api_url, headers=headers, timeout=30)
         r.raise_for_status()
-        response_data = r.json()
-    except requests.exceptions.RequestException as e:
-        logger.error(_redact_secrets(f"Failed to fetch events from calendar API: {e}"))
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logger.error(_request_failure("Failed to fetch events from calendar API", e))
         return None
+    try:
+        response_data = r.json()
     except ValueError as e:
         logger.error(
             _redact_secrets(f"Failed to parse JSON response from calendar API: {e}")
@@ -185,10 +203,11 @@ def search_event(event: Event) -> "str | None":
     try:
         r = requests.get(api_url, headers=headers, timeout=30)
         r.raise_for_status()
-        response_data = r.json()
-    except requests.exceptions.RequestException as e:
-        logger.error(_redact_secrets(f"Failed to search event: {e}"))
+    except (requests.exceptions.RequestException, ValueError) as e:
+        logger.error(_request_failure("Failed to search event", e))
         return None
+    try:
+        response_data = r.json()
     except ValueError as e:
         logger.error(_redact_secrets(f"Failed to parse JSON response: {e}"))
         return None
@@ -223,11 +242,11 @@ def create_calendar_event(event: Event) -> bool:
     try:
         r = requests.post(api_url, headers=headers, json=payload, timeout=30)
         if r.status_code != 201:
-            logger.error(_redact_secrets(f"Failed to create event: {r.text}"))
+            logger.error(f"Failed to create event: HTTP {r.status_code}")
             return False
         return True
     except (requests.exceptions.RequestException, ValueError) as e:
-        logger.error(_redact_secrets(f"Failed to create event (network error): {e}"))
+        logger.error(_request_failure("Failed to create event (network error)", e))
         return False
 
 
