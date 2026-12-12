@@ -2635,23 +2635,49 @@ class TestManualKick:
         assert pickle.dumps(context.chat_data) == before
 
     @pytest.mark.parametrize("live_username", ["Renamed", None])
-    async def test_changed_handle_evicts_only_stale_alias(
+    async def test_changed_handle_evicts_every_stale_alias(
         self, admin, replies, live_username
     ):
+        chat_data = pending_kick_chat_data()
+        chat_data["@other"] = 8
         context, calls = kick_context(
-            pending_kick_chat_data(),
-            members=[live(make_user(7, username=live_username))],
+            chat_data, members=[live(make_user(7, username=live_username))]
         )
-        entry = context.chat_data[PENDING_KEY][7]
+        expected_entry = {**chat_data[PENDING_KEY][7], "username": live_username}
 
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
         replies.text.assert_awaited_once_with(kick_stale_username_message)
         assert names(calls) == ["lookup"]
         assert context.chat_data[KNOWN_MEMBERS_KEY] == {"alice": ALICE_RECORD}
-        assert context.chat_data[PENDING_KEY] == {7: entry}
-        assert context.chat_data["@Guest"] == 7
+        assert context.chat_data[PENDING_KEY] == {7: expected_entry}
+        assert "@Guest" not in context.chat_data
+        assert context.chat_data["@other"] == 8
+        assert context.chat_data["welcome_7"] == 11
         assert onboarding._active_removals == set()
+
+    async def test_stale_handle_stops_matching_after_live_mismatch(
+        self, admin, replies
+    ):
+        context, calls = kick_context(
+            pending_kick_chat_data(),
+            members=[live(make_user(7, username="Renamed"))],
+        )
+        await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
+
+        await guest_list_command(
+            admin_command("/guestlist @guest", mentions=["@guest"]), context
+        )
+
+        assert replies.text.await_args_list[-1].args == (queue_user_not_found_message,)
+        assert 7 in context.chat_data[PENDING_KEY]
+
+        await guest_list_command(
+            admin_command("/guestlist @renamed", mentions=["@renamed"]), context
+        )
+
+        assert context.chat_data[PENDING_KEY] == {}
+        replies.html.assert_awaited_once()
 
     @pytest.mark.parametrize("failing", ["lookup", "ban"])
     @pytest.mark.parametrize("error", [Forbidden("no rights"), TimedOut()])

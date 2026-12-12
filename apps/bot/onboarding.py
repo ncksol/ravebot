@@ -790,13 +790,28 @@ async def guest_list_command(
         logger.warning(f"Failed to welcome guestlisted user {user_id}: {e}")
 
 
-def _evict_known_alias(chat_data: dict, username: str, user_id: int) -> None:
+def _evict_stale_handle(
+    chat_data: dict, username: str, user_id: int, live_username: str | None
+) -> None:
     known = chat_data.get(KNOWN_MEMBERS_KEY)
-    if not isinstance(known, dict):
-        return
-    record = known.get(username)
-    if isinstance(record, dict) and record.get("user_id") == user_id:
-        del known[username]
+    if isinstance(known, dict):
+        record = known.get(username)
+        if isinstance(record, dict) and record.get("user_id") == user_id:
+            del known[username]
+    entry = _pending_view(chat_data).get(user_id)
+    if isinstance(entry, dict):
+        entry["username"] = live_username
+    stale_key = f"@{username}"
+    aliases = [
+        key
+        for key, value in chat_data.items()
+        if isinstance(key, str)
+        and key.lower() == stale_key
+        and _is_int(value)
+        and value == user_id
+    ]
+    for key in aliases:
+        del chat_data[key]
 
 
 async def _kick_after_live_check(
@@ -820,7 +835,9 @@ async def _kick_after_live_check(
         return
     live_username = (member.user.username or "").lower()
     if target.via_username is not None and live_username != target.via_username:
-        _evict_known_alias(context.chat_data, target.via_username, user_id)
+        _evict_stale_handle(
+            context.chat_data, target.via_username, user_id, member.user.username
+        )
         await _reply_text(message, kick_stale_username_message)
         return
 
