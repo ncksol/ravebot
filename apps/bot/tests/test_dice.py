@@ -2,6 +2,7 @@ import asyncio
 import socket
 import threading
 import time
+import types
 
 import bs4
 import pytest
@@ -437,9 +438,29 @@ SLOW_BODY = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
     b"Content-Length: 1000000\r\n\r\n<html>"
 )
+# With Connection: close or HTTP/1.0, http.client hands the socket to the
+# response and clears conn.sock once the headers are read.
+SLOW_CLOSE_BODY = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+    b"Content-Length: 1000000\r\nConnection: close\r\n\r\n<html>"
+)
+SLOW_UNSIZED_BODY = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>"
+)
+SLOW_HTTP10_BODY = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html>"
+# A TLS handshake record announcing 16 KiB, then one byte at a time.
+SLOW_TLS_HANDSHAKE = b"\x16\x03\x03\x40\x00"
+SLOW_PROXY_CONNECT = b"HTTP/1.1 200 Connection established\r\nX-Slow: "
 QUICK_PAGE = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
     b"Content-Length: 9\r\nConnection: close\r\n\r\n<p>ok</p>"
+)
+QUICK_UNSIZED_PAGE = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+    b"Connection: close\r\n\r\n<p>ok</p>"
+)
+QUICK_HTTP10_PAGE = (
+    b"HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>ok</p>"
 )
 
 
@@ -476,14 +497,9 @@ class TestDiceWatchdog:
         worker.join(5)
         return worker, result, time.monotonic() - started
 
-    @pytest.mark.parametrize(
-        "head", [SLOW_HEADER, SLOW_BODY], ids=["slow-header", "slow-body"]
-    )
-    def test_dripping_response_is_cut_off_at_the_deadline(self, serve, head):
-        server = serve(head)
-
+    def _assert_cut_off(self, url):
         with patch("dice.logger.error") as error:
-            worker, result, elapsed = self._fetch_in_thread(server.url)
+            worker, result, elapsed = self._fetch_in_thread(url)
             assert not worker.is_alive()
 
         assert result == {"page": None}
@@ -492,8 +508,36 @@ class TestDiceWatchdog:
         assert "secret" not in str(error.call_args_list)
         assert _timer_threads() == []
 
-    def test_quick_page_is_unaffected_and_timer_cancelled(self, serve):
-        server = serve(QUICK_PAGE, drip=b"")
+    @pytest.mark.parametrize(
+        "head",
+        [SLOW_HEADER, SLOW_BODY, SLOW_CLOSE_BODY, SLOW_UNSIZED_BODY, SLOW_HTTP10_BODY],
+        ids=["slow-header", "slow-body", "close-body", "unsized-body", "http10-body"],
+    )
+    def test_dripping_response_is_cut_off_at_the_deadline(self, serve, head):
+        server = serve(head)
+
+        self._assert_cut_off(server.url)
+
+    def test_dripping_tls_handshake_is_cut_off(self, serve):
+        server = serve(SLOW_TLS_HANDSHAKE, drip=b"\x00")
+
+        self._assert_cut_off(server.url.replace("http://", "https://"))
+
+    def test_dripping_proxy_connect_is_cut_off(self, serve, monkeypatch):
+        server = serve(SLOW_PROXY_CONNECT)
+        proxy = server.url.split("/event/")[0]
+        for name in ("HTTPS_PROXY", "https_proxy"):
+            monkeypatch.setenv(name, proxy)
+
+        self._assert_cut_off("https://dice.example/event/slow?code=secret")
+
+    @pytest.mark.parametrize(
+        "head",
+        [QUICK_PAGE, QUICK_UNSIZED_PAGE, QUICK_HTTP10_PAGE],
+        ids=["close", "unsized", "http10"],
+    )
+    def test_quick_page_is_unaffected_and_timer_cancelled(self, serve, head):
+        server = serve(head, drip=b"")
 
         worker, result, elapsed = self._fetch_in_thread(server.url)
 
@@ -501,6 +545,16 @@ class TestDiceWatchdog:
         assert result == {"page": ("<p>ok</p>", server.url)}
         assert elapsed < 0.4
         assert _timer_threads() == []
+
+    def test_body_ended_by_the_watchdog_is_not_a_page(self):
+        response = FakeResponse(200, chunks=[b"<html>"])
+        watchdog = types.SimpleNamespace(expired=True)
+
+        with patch("dice.logger.error") as error:
+            body = dice._read_body(response, time.monotonic() + 60, watchdog)
+
+        assert body is None
+        assert error.call_args.args[0] == "Dice fetch deadline exceeded"
 
 
 DROP = object()

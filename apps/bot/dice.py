@@ -49,13 +49,9 @@ class _NoRedirectSession(requests.Session):
         return iter(())
 
 
-def _shutdown_socket(conn) -> None:
-    sock = getattr(conn, "sock", None)
-    if not isinstance(sock, socket.socket):
-        return
+def _shutdown_socket(sock: socket.socket) -> None:
     try:
-        # The base-class shutdown leaves any TLS state to the reading thread.
-        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
 
@@ -65,30 +61,47 @@ class _Watchdog:
 
     requests' read timeout only bounds each recv, so a server that drips one
     byte at a time could otherwise hold the worker thread indefinitely.
+
+    Each TCP socket is tracked the moment it connects, through a duplicate
+    descriptor the watchdog owns. Shutting that down ends the connection under
+    every layer built on it: a proxy CONNECT, TLS (which detaches the original
+    socket object) and a body http.client has handed to the response (which
+    clears conn.sock). DNS lookup and the TCP connect come before there is a
+    socket to shut down; the connect timeout bounds them per address, and
+    process_dice_event's wait_for bounds the handler regardless.
     """
 
     def __init__(self, deadline: float):
         self._lock = threading.Lock()
-        self._connections: list = []
+        self._sockets: list[socket.socket] = []
+        self._owned: list[socket.socket] = []
         self.expired = False
         self._timer = threading.Timer(
             max(0.0, deadline - time.monotonic()), self._expire
         )
         self._timer.daemon = True
 
-    def track(self, conn) -> None:
+    def track(self, sock: socket.socket) -> None:
+        try:
+            handle, owned = sock.dup(), True
+        except OSError:
+            # Out of descriptors: the object itself still works until TLS
+            # detaches it.
+            handle, owned = sock, False
         with self._lock:
-            self._connections.append(conn)
+            self._sockets.append(handle)
+            if owned:
+                self._owned.append(handle)
             expired = self.expired
         if expired:
-            _shutdown_socket(conn)
+            _shutdown_socket(handle)
 
     def _expire(self) -> None:
         with self._lock:
             self.expired = True
-            connections = list(self._connections)
-        for conn in connections:
-            _shutdown_socket(conn)
+            sockets = list(self._sockets)
+        for sock in sockets:
+            _shutdown_socket(sock)
 
     def watch(self, pool) -> None:
         base = pool.ConnectionCls
@@ -99,9 +112,11 @@ class _Watchdog:
         class WatchedConnection(base):
             _dice_watchdog = watchdog
 
-            def connect(self):
-                super().connect()
-                watchdog.track(self)
+            def _new_conn(self):
+                # Runs before any proxy tunnel or TLS handshake.
+                sock = super()._new_conn()
+                watchdog.track(sock)
+                return sock
 
         pool.ConnectionCls = WatchedConnection
 
@@ -112,6 +127,8 @@ class _Watchdog:
     def __exit__(self, *exc_info) -> None:
         self._timer.cancel()
         self._timer.join()
+        for sock in self._owned:
+            sock.close()
 
 
 class _WatchedAdapter(HTTPAdapter):
@@ -150,17 +167,18 @@ def _decode_body(response, body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
-def _read_body(response, deadline: float) -> bytes | None:
+def _read_body(response, deadline: float, watchdog: _Watchdog) -> bytes | None:
     body = bytearray()
     for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
         body.extend(chunk)
         if len(body) > MAX_RESPONSE_BYTES:
             logger.error("Dice page exceeds the size limit")
             return None
-        if time.monotonic() > deadline:
+        if watchdog.expired or time.monotonic() > deadline:
             logger.error("Dice fetch deadline exceeded")
             return None
-    if time.monotonic() > deadline:
+    # The watchdog's shutdown reads as a normal end of a close-delimited body.
+    if watchdog.expired or time.monotonic() > deadline:
         logger.error("Dice fetch deadline exceeded")
         return None
     return bytes(body)
@@ -218,7 +236,7 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
                         logger.error(f"Failed to retrieve Dice page: HTTP {status}")
                         return None
 
-                    body = _read_body(response, deadline)
+                    body = _read_body(response, deadline, watchdog)
                     if body is None:
                         return None
                     return _decode_body(response, body), current
