@@ -18,6 +18,8 @@ DICE_URL = "https://dice.fm/event/test"
 
 
 class FakeResponse:
+    is_redirect = requests.Response.is_redirect
+
     def __init__(self, status=200, chunks=(), headers=None, encoding=None):
         self.status_code = status
         self.headers = CaseInsensitiveDict(headers or {})
@@ -144,6 +146,31 @@ class TestDiceTransport:
         assert result == ("<html></html>", "https://dice.fm/event/slug")
         assert _requested(get) == [DICE_URL, "https://dice.fm/event/slug"]
         assert not hop.read_body and hop.closed
+
+    def test_utf8_location_is_encoded_once(self):
+        # http.client hands header bytes over decoded as latin-1.
+        raw_location = "/event/Caf\u00e9".encode("utf-8").decode("latin-1")
+        hop = _redirect(raw_location)
+
+        result, get = _fetch([hop, _page()])
+
+        assert result == ("<html></html>", "https://dice.fm/event/Caf\u00e9")
+        prepared = requests.Request("GET", _requested(get)[1]).prepare()
+        assert prepared.url == "https://dice.fm/event/Caf%C3%A9"
+        assert not hop.read_body and hop.closed
+
+    @pytest.mark.parametrize("location", ["/event/Caf\u00e9", "/event/\u20ac"])
+    @patch("dice.logger.error")
+    def test_undecodable_location_is_rejected(self, error, location):
+        hop = _redirect(location)
+
+        result, get = _fetch([hop, _page()])
+
+        assert result is None
+        assert get.call_count == 1
+        assert not hop.read_body and hop.closed
+        assert error.call_args.args[0] == "Dice redirect rejected: Malformed Location"
+        assert "/event" not in str(error.call_args_list)
 
     def test_allowed_www_hop(self):
         result, get = _fetch([_redirect("https://www.dice.fm/event/slug?x=1"), _page()])

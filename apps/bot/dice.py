@@ -194,7 +194,12 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
                 ) as response:
                     status = response.status_code
                     if status in REDIRECT_STATUSES:
-                        location = response.headers.get("Location")
+                        try:
+                            # Re-decodes the latin-1 header text as UTF-8.
+                            location = session.get_redirect_target(response)
+                        except UnicodeError:
+                            logger.error("Dice redirect rejected: Malformed Location")
+                            return None
                         if not location:
                             logger.error("Dice redirect rejected: missing Location")
                             return None
