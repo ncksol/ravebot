@@ -7,9 +7,11 @@ from telegram import Chat, ForumTopicCreated, Message, MessageEntity, Update, Us
 from telegram.constants import ChatType, ParseMode
 from telegram.error import Forbidden, NetworkError, TimedOut
 
+import onboarding
 from onboarding import (
     JOB_KWARGS,
     KICK_NOTICE_TTL_SECONDS,
+    KICK_RETRY_SECONDS,
     KNOWN_MEMBERS_KEY,
     KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
@@ -31,6 +33,7 @@ from onboarding import (
     clean_up_warn_message,
     clean_up_welcome_message,
     delete_kick_message,
+    kick_idle,
     kick_notice_job_name,
     onboarding_job_name,
     track_group_member,
@@ -839,3 +842,176 @@ class TestRemovalPrimitives:
         context.bot.delete_message.assert_awaited_once_with(
             chat_id=CHAT_ID, message_id=51
         )
+
+
+@pytest.fixture(autouse=True)
+def reset_active_removals():
+    onboarding._active_removals.clear()
+    yield
+    onboarding._active_removals.clear()
+
+
+def idle_job(generation="g1", chat_type=ChatType.SUPERGROUP, user_id=7):
+    return make_job({"generation": generation, "chat_type": chat_type}, user_id=user_id)
+
+
+def idle_context(entry=None, chat_type=ChatType.SUPERGROUP, **chat_data):
+    pending = {} if entry is None else {7: entry}
+    context = make_context({PENDING_KEY: pending, **chat_data})
+    context.job = idle_job(chat_type=chat_type)
+    return context
+
+
+class TestIdleKick:
+    @pytest.mark.parametrize(
+        "data",
+        [None, "g1", {}, {"generation": None}, {"generation": "other"}],
+    )
+    async def test_unmatched_job_does_nothing(self, data):
+        context = idle_context(make_entry(welcome=11))
+        calls = record_bot_calls(context)
+        context.job = make_job(data)
+
+        await kick_idle(context)
+
+        assert calls == []
+        assert 7 in context.chat_data[PENDING_KEY]
+
+    async def test_missing_entry_does_nothing(self):
+        context = idle_context()
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert calls == []
+
+    async def test_claimed_key_reschedules_without_popping(self):
+        entry = make_entry(welcome=11)
+        context = idle_context(entry, **{"welcome_7": 11, "@guest": 7})
+        calls = record_bot_calls(context)
+        context.user_data["new_member"] = True
+        onboarding._active_removals.add((CHAT_ID, 7))
+
+        await kick_idle(context)
+
+        context.job_queue.run_once.assert_called_once_with(
+            kick_idle,
+            when=60,
+            chat_id=CHAT_ID,
+            user_id=7,
+            data=context.job.data,
+            name=f"onboarding:{CHAT_ID}:7",
+            job_kwargs={"misfire_grace_time": 300},
+        )
+        assert [name for name, _ in calls] == ["schedule"]
+        assert context.chat_data[PENDING_KEY] == {7: entry}
+        assert context.chat_data["welcome_7"] == 11
+        assert context.chat_data["@guest"] == 7
+        assert context.user_data == {"new_member": True}
+        assert KICK_RETRY_SECONDS == 60
+
+    async def test_supergroup_state_consumed_before_ban_then_ordered(self):
+        entry = make_entry(name="<Guest>", welcome=11, warn=12, joined=13)
+        context = idle_context(
+            entry,
+            **{
+                "welcome_7": 11,
+                "joined_7": 13,
+                "7": True,
+                "@guest": 7,
+                "@other": 8,
+                KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}},
+            },
+        )
+        context.user_data.update(new_member=True, event="keep")
+        calls = record_bot_calls(context)
+        seen = {}
+
+        async def ban(**kwargs):
+            seen["pending"] = dict(context.chat_data[PENDING_KEY])
+            seen["keys"] = set(context.chat_data)
+            seen["known"] = dict(context.chat_data[KNOWN_MEMBERS_KEY])
+            seen["user_data"] = dict(context.user_data)
+            seen["claimed"] = (CHAT_ID, 7) in onboarding._active_removals
+            calls.append(("ban", kwargs))
+            return True
+
+        context.bot.ban_chat_member.side_effect = ban
+
+        await kick_idle(context)
+
+        assert seen == {
+            "pending": {},
+            "keys": {PENDING_KEY, KNOWN_MEMBERS_KEY, "@other"},
+            "known": {},
+            "user_data": {"event": "keep"},
+            "claimed": True,
+        }
+        assert [name for name, _ in calls] == [
+            "ban",
+            "unban",
+            "send",
+            "schedule",
+            "delete",
+            "delete",
+            "delete",
+        ]
+        assert "until_date" in calls[0][1]
+        assert calls[1][1]["only_if_banned"] is True
+        assert "&lt;Guest&gt;" in calls[2][1]["text"]
+        assert calls[3][1]["name"] == f"kick_msg:{CHAT_ID}:7"
+        assert deleted_ids(context) == [11, 12, 13]
+        assert onboarding._active_removals == set()
+
+    async def test_basic_group_has_no_unban(self):
+        context = idle_context(make_entry(welcome=11), chat_type=ChatType.GROUP)
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert [name for name, _ in calls] == ["ban", "send", "schedule", "delete"]
+        assert calls[0][1] == {"chat_id": CHAT_ID, "user_id": 7}
+        context.bot.unban_chat_member.assert_not_awaited()
+
+    async def test_ban_failure_consumes_entry_without_notice_or_retry(self):
+        context = idle_context(make_entry(welcome=11, warn=12))
+        calls = record_bot_calls(context)
+        context.bot.ban_chat_member.side_effect = Forbidden("no rights")
+
+        await kick_idle(context)
+
+        assert calls == []
+        assert context.chat_data[PENDING_KEY] == {}
+        assert onboarding._active_removals == set()
+        context.bot.send_message.assert_not_awaited()
+        context.bot.delete_message.assert_not_awaited()
+
+    async def test_unban_failure_still_announces_and_cleans_up(self):
+        context = idle_context(make_entry(welcome=11, warn=12))
+        record_bot_calls(context)
+        context.bot.unban_chat_member.side_effect = NetworkError("down")
+
+        await kick_idle(context)
+
+        context.bot.send_message.assert_awaited_once()
+        assert deleted_ids(context) == [11, 12]
+
+    async def test_notice_or_delete_failure_keeps_remaining_cleanup(self):
+        context = idle_context(make_entry(welcome=11, warn=12, joined=13))
+        record_bot_calls(context)
+        context.bot.send_message.side_effect = Forbidden("no rights")
+        context.bot.delete_message.side_effect = [NetworkError("down"), True, True]
+
+        await kick_idle(context)
+
+        assert deleted_ids(context) == [11, 12, 13]
+        context.job_queue.run_once.assert_not_called()
+
+    async def test_shared_join_survives_for_other_pending_member(self):
+        context = idle_context(make_entry(welcome=11, joined=13))
+        context.chat_data[PENDING_KEY][8] = make_entry("g8", joined=13)
+        record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert deleted_ids(context) == [11]

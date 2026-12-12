@@ -16,6 +16,7 @@ KNOWN_MEMBERS_KEY = "known_members"
 KNOWN_MEMBERS_LIMIT = 2000
 BAN_WINDOW = datetime.timedelta(minutes=2)
 KICK_NOTICE_TTL_SECONDS = 300
+KICK_RETRY_SECONDS = 60
 JOB_KWARGS = {"misfire_grace_time": 300}
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
@@ -24,6 +25,9 @@ _MESSAGE_ROLES = (
     ("warn_msg_id", "warn_"),
     ("joined_msg_id", "joined_"),
 )
+
+# (chat_id, user_id) pairs with a removal in flight; process-local by design.
+_active_removals: set[tuple[int, int]] = set()
 
 
 class Entry(TypedDict):
@@ -411,3 +415,41 @@ async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     except TelegramError as e:
         logger.warning(f"Failed to delete kick notice in chat {job.chat_id}: {e}")
+
+
+async def kick_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
+    job = context.job
+    chat_id, user_id = job.chat_id, job.user_id
+    entry = _entry_matches(context.chat_data, user_id, job)
+    if entry is None:
+        return
+
+    key = (chat_id, user_id)
+    if key in _active_removals:
+        context.job_queue.run_once(
+            kick_idle,
+            when=KICK_RETRY_SECONDS,
+            chat_id=chat_id,
+            user_id=user_id,
+            data=job.data,
+            name=onboarding_job_name(chat_id, user_id),
+            job_kwargs=JOB_KWARGS,
+        )
+        return
+
+    _pending_view(context.chat_data).pop(user_id, None)
+    ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=True)
+    _forget_member(context.chat_data, user_id)
+    context.user_data.pop("new_member", None)
+    _active_removals.add(key)
+    try:
+        removed = await _remove_member(
+            context, chat_id, job.data.get("chat_type"), user_id
+        )
+        if not removed:
+            logger.error(f"Idle user {user_id} was not removed from chat {chat_id}")
+            return
+        await _post_kick_notice(context, chat_id, user_id, entry.get("name"))
+        await _delete_ids(context, chat_id, ids)
+    finally:
+        _active_removals.discard(key)
