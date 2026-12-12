@@ -200,9 +200,14 @@ jobs:
           REPO_DIGEST="${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"
 
           # The commit tag is only pushed after a deploy, so an existing one is the
-          # image that shipped: reuse its digest, and rebuild only when the registry
-          # confirms the tag is missing. Any other pull error stops the run.
-          if PULL_OUT=$(docker pull "${SHA_IMAGE}" 2>&1); then
+          # image that shipped: reuse its digest when it carries this version, and
+          # rebuild only when the registry reports the manifest or repository as
+          # missing. Any other lookup error stops the run.
+          if MANIFEST_OUT=$(docker manifest inspect "${SHA_IMAGE}" 2>&1); then
+            if ! docker pull "${SHA_IMAGE}"; then
+              echo "::error::Could not pull the existing ${SHA_IMAGE}"
+              exit 1
+            fi
             DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${SHA_IMAGE}" || true)
             case "$DIGEST" in
               "${REPO_DIGEST}"*) ;;
@@ -211,10 +216,15 @@ jobs:
                 exit 1
                 ;;
             esac
+            IMAGE_ENV=$(docker inspect --format='{{range .Config.Env}}{{println .}}{{end}}' "${SHA_IMAGE}")
+            if ! grep -Fxq "APP_VERSION=${APP_VERSION}" <<< "$IMAGE_ENV"; then
+              echo "::error::${SHA_IMAGE} exists but was not built as ${APP_VERSION}"
+              exit 1
+            fi
             BUILD_IMAGE="$SHA_IMAGE"
             IMAGE_REF="$DIGEST"
             REUSED=true
-          elif grep -Eqi 'manifest unknown|not found|name unknown' <<< "$PULL_OUT"; then
+          elif grep -Eqi 'manifest unknown|no such manifest|name unknown' <<< "$MANIFEST_OUT"; then
             BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             docker build \
               --build-arg APP_VERSION="${APP_VERSION}" \
@@ -230,7 +240,7 @@ jobs:
             esac
             REUSED=false
           else
-            printf '%s\n' "$PULL_OUT"
+            printf '%s\n' "$MANIFEST_OUT"
             echo "::error::Could not check the registry for ${SHA_IMAGE}"
             exit 1
           fi

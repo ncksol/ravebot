@@ -135,9 +135,11 @@ annotated = lambda tag, sha: f"{t}\trefs/tags/{tag}\n{sha}\trefs/tags/{tag}^{{}}
 light = lambda tag, sha: f"{sha}\trefs/tags/{tag}\n"
 LS_REMOTE = ('ls-remote) [ -z "${GIT_FAIL:-}" ] || return 2; shift 3; local p; '
     'for p in "$@"; do printf "%s" "$REFS" | awk -v r="$p" \'$2 == r\'; done ;; ')
-fake_docker = ('docker() { case "$1" in inspect) [ -n "$DIGEST" ] && printf "%s\\n" "$DIGEST" ;; '
-    '*) printf "docker %s\\n" "$*" >> "$GITHUB_OUTPUT"; [ "$1" != pull ] || [ -z "${PULL_ERR:-}" ] '
-    '|| { printf "%s\\n" "$PULL_ERR" >&2; return 1; } ;; esac; }\n')
+fake_docker = ('docker() { case "$1" in inspect) case "$2" in *RepoDigests*) [ -n "$DIGEST" ] && printf "%s\\n" "$DIGEST" ;; '
+    '*) printf "PATH=/usr/bin\\n%s\\n" "${IMAGE_ENV:-}" ;; esac ;; '
+    '*) printf "docker %s\\n" "$*" >> "$GITHUB_OUTPUT"; case "$1" in '
+    'manifest) [ -z "${MANIFEST_ERR:-}" ] || { printf "%s\\n" "$MANIFEST_ERR" >&2; return 1; } ;; '
+    'pull) [ -z "${PULL_FAIL:-}" ] ;; esac ;; esac; }\n')
 def test_immutable_image_ships_before_tags():
     image = by_id["image"]
     assert "docker" not in "\n".join(scripts[:steps.index(image)])
@@ -145,26 +147,33 @@ def test_immutable_image_ships_before_tags():
     tag, sha_tag, latest = f"acr.test/bot:build-{a}-9-2", f"acr.test/bot:{a}", "acr.test/bot:latest"
     digest, foreign = "acr.test/bot@sha256:" + "d"*64, "other.test/bot@sha256:" + "d"*64
     built = f"docker build --build-arg APP_VERSION=v1.0.4 -t {tag} ./apps/bot\ndocker push {tag}\n"
-    pulled = f"docker pull {sha_tag}\n"
-    missing = ("Error response from daemon: manifest unknown",
-        f"Error response from daemon: manifest for acr.test/bot:{a} not found",
-        "Error response from daemon: name unknown: repository bot does not exist")
-    transient = ("Error response from daemon: Get https://acr.test/v2/: net/http: TLS handshake timeout",
-        "received unexpected HTTP status: 503 Service Unavailable", "unauthorized: authentication required")
-    def run(create, pull_err, out):
-        return shell(fake_docker+image["run"], CREATE_RELEASE=create, PULL_ERR=pull_err, DIGEST=out,
-            ACR_REGISTRY="acr.test", IMAGE_NAME="bot", TARGET_SHA=a, GITHUB_RUN_ID="9",
-            GITHUB_RUN_ATTEMPT="2", APP_VERSION="v1.0.4")
+    probed, pulled = f"docker manifest inspect {sha_tag}\n", f"docker pull {sha_tag}\n"
+    absent = ("Error response from daemon: manifest unknown", f"no such manifest: acr.test/bot:{a}",
+        "name unknown: The repository with name 'bot' does not exist in the registry")
+    errors = (f"Get https://acr.test/v2/bot/blobs/sha256:{'e'*64}: 404 Not Found",
+        'error fetching token: Get "https://acr.test/oauth2/token?scope=repository:bot:pull": 404 Not Found',
+        "bash: docker: command not found", "received unexpected HTTP status: 503 Service Unavailable",
+        "unauthorized: authentication required", "Get https://acr.test/v2/: net/http: TLS handshake timeout")
+    baked = "APP_VERSION=v1.0.4"
+    def run(create, manifest_err, out, env=baked, pull_fail=""):
+        return shell(fake_docker+image["run"], CREATE_RELEASE=create, MANIFEST_ERR=manifest_err, DIGEST=out,
+            IMAGE_ENV=env, PULL_FAIL=pull_fail, ACR_REGISTRY="acr.test", IMAGE_NAME="bot", TARGET_SHA=a,
+            GITHUB_RUN_ID="9", GITHUB_RUN_ATTEMPT="2", APP_VERSION="v1.0.4")
+    def fails(result, logged):
+        return result[0] != 0 and result[1] == logged.strip()
     for create in ("true", "false"):
-        assert run(create, "", digest) == (0, pulled + f"build={sha_tag}\nref={digest}\nreused=true")
-        for err in missing:
-            assert run(create, err, digest) == (0, pulled + built + f"build={tag}\nref={digest}\nreused=false")
-            for other in ("", foreign):
-                assert run(create, err, other) == (0, pulled + built + f"build={tag}\nref={tag}\nreused=false")
-        for err in transient:
-            assert run(create, err, digest)[0] != 0 and run(create, err, digest)[1] == pulled.strip()
+        assert run(create, "", digest) == (0, probed + pulled + f"build={sha_tag}\nref={digest}\nreused=true")
+        for env in ("APP_VERSION=v1.0.3", "APP_VERSION=v1.0.40", "APP_VERSION=v1x0x4", "XAPP_VERSION=v1.0.4", ""):
+            assert fails(run(create, "", digest, env=env), probed + pulled)
+        assert fails(run(create, "", digest, pull_fail="1"), probed + pulled)
         for other in ("", foreign):
-            assert run(create, "", other)[0] != 0 and run(create, "", other)[1] == pulled.strip()
+            assert fails(run(create, "", other), probed + pulled)
+        for err in absent:
+            assert run(create, err, digest) == (0, probed + built + f"build={tag}\nref={digest}\nreused=false")
+            for other in ("", foreign):
+                assert run(create, err, other) == (0, probed + built + f"build={tag}\nref={tag}\nreused=false")
+        for err in errors:
+            assert fails(run(create, err, digest), probed)
     ship = steps[ship_index()]
     assert ship["env"]["IMAGE_REF"] == "${{ steps.image.outputs.ref }}" and '--image "${IMAGE_REF}"' in ship["run"]
     assert ship["env"]["ANNOUNCEMENT_CHAT_ID"] == "${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}"
@@ -236,7 +245,8 @@ print("deploy contract OK")
   In `deploy`, keep all four existing service env values. Wire lock/SHA/checkout exactly as tested. Immediately after checkout run §6A's `id: current` shell step: if `main` lookup fails/is empty, fail; if different, `::notice::` and `deploy=false`; otherwise `deploy=true`. Gate **every** subsequent step with the tested `if:` (retains implicit prior-step success). In order: determine version; validate; Azure login; ACR login; build both local tags using the computed `APP_VERSION`, push **only** `"${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"`; `az containerapp update` using that SHA image and existing env block; push `:latest` on a separate step; create release last with `VERSION: ${{ steps.version.outputs.version }}`, `GH_TOKEN`, and `gh release create "$VERSION" --target "$TARGET_SHA" --title "$VERSION" --generate-notes`. Keep the three credentials in the emptiness loop, not chat ID. Keep **all three** integer validations and both copies of the three variable fallbacks.
   **Review amendment (PR #41).** Supersedes the matching parts of Step 3 and spec §6A. No top-level `permissions`: `resolve` gets `permissions: {}`, `deploy` gets `permissions: { contents: write }`. `deploy.concurrency` is `group: azure-deploy-prod`, `cancel-in-progress: false`, `queue: max`, so an older rerun cannot evict a pending deploy of current `main`. `id: version` rejects a latest tag that is not `vMAJOR.MINOR.PATCH`; reads `refs/tags/<tag>` and `refs/tags/<tag>^{}` with `git ls-remote --tags origin`, preferring the peeled commit; reuses the latest tag with `create_release=false` when it already points to `TARGET_SHA`; otherwise fails when the next tag exists on another commit, and sets `create_release=true`. `id: image` builds and pushes only `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}`, deploys its pushed digest (or that tag when no digest for this repository is available), and outputs `build` and `ref`. `id: pre_deploy_current` repeats the `main` tip check immediately before `az containerapp update`. Deploy, tag promotion (`:${TARGET_SHA}` then `:latest`, both only after Azure accepts the image) and release are gated on both tip checks; release also needs `create_release == 'true'`.
   **Second review amendment (PR #41).** Supersedes the matching parts of the first amendment. `id: version` reads only published releases (`gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""'`). With none, the next version is `v0.0.1` and no existing tag is reused. A latest tag must match canonical `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`, and the patch is incremented in Python so it cannot overflow. When `create_release` is `false`, `id: image` first pulls `:${TARGET_SHA}`; if its digest belongs to this repository, it deploys that digest without rebuilding and outputs `reused=true`, otherwise it builds as before. Promotion skips re-pushing `:${TARGET_SHA}` for a reused image but always moves `:latest`. The release step creates the version tag at `TARGET_SHA` and pushes it without force. If the push fails, it reads the remote tag (peeled commit first) and stops unless the tag points to `TARGET_SHA`. It then runs `gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes`.
-  **Third review amendment (PR #41).** Supersedes the image reuse in the second amendment. `id: image` always runs `docker pull "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"` first, whatever `create_release` is, and keeps its combined output. If the pull succeeds, it deploys that image's digest with `reused=true`, and stops when the digest is missing or belongs to another repository. If the pull fails with output that matches `grep -Eqi 'manifest unknown|not found|name unknown'`, it builds and pushes `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` as before, with `reused=false`. Any other pull error is printed and stops the run, so a registry outage never rebuilds over a commit image that already shipped. The contract above tests all three amendments: it fails one of its six tests against the second amendment, three against the first and five against the Step 3 workflow.
+  **Third review amendment (PR #41).** Supersedes the image reuse in the second amendment. `id: image` always runs `docker pull "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"` first, whatever `create_release` is, and keeps its combined output. If the pull succeeds, it deploys that image's digest with `reused=true`, and stops when the digest is missing or belongs to another repository. If the pull fails with output that matches `grep -Eqi 'manifest unknown|not found|name unknown'`, it builds and pushes `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` as before, with `reused=false`. Any other pull error is printed and stops the run, so a registry outage never rebuilds over a commit image that already shipped.
+  **Fourth review amendment (PR #41).** Supersedes the image lookup in the third amendment. `id: image` first runs `docker manifest inspect "${SHA_IMAGE}"` and keeps its combined output. When the manifest exists, it pulls the image and stops if the pull fails, if the digest is missing or belongs to another repository, or if the image's `.Config.Env` has no exact `APP_VERSION=${APP_VERSION}` line (`grep -Fxq`); otherwise it deploys that digest with `reused=true`. It builds only when the lookup output matches `grep -Eqi 'manifest unknown|no such manifest|name unknown'`. A bare `not found` no longer counts, so a blob or token-service 404 or `docker: command not found` stops the run like any other error. The contract above tests all four amendments: it fails one of its six tests against the third and second amendments, three against the first and five against the Step 3 workflow.
 - [ ] **Step 4: Run green.** `$deployChecks | python -` → `deploy contract OK`. Inspect the version/build/push/`--image` arguments, fallback values and step order against §6A. The tip check is inside the lock, not an atomic lock on Git pushes. Dispatch from `main` remains a manual override; YAML does not secure repo-wide secrets against writers modifying other refs. Protected Environments and runtime health probes are **not** part of this PR.
 - [ ] **Step 5: Commit** `ci: deploy the resolved main revision before publishing latest and release`.
 
