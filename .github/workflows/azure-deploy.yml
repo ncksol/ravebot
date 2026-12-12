@@ -203,11 +203,12 @@ jobs:
 
           # The commit tag is only pushed after a deploy, so an existing one is the
           # image that shipped: reuse its digest when it carries this version, and
-          # rebuild only when the registry API reports the manifest or repository as
-          # unknown. docker manifest inspect reports auth and other failures as a
-          # missing manifest, so ask the registry for this tag directly: the probe
-          # exits 0 when the tag exists, 44 when it is confirmed absent and any
-          # other code when the answer proves neither.
+          # rebuild only when the registry API, asked with the registry credentials,
+          # reports the manifest or repository as unknown. docker manifest inspect
+          # reports auth and other failures as a missing manifest, so ask the
+          # registry for this tag directly: the probe exits 0 when the tag exists,
+          # 44 when it is confirmed absent and any other code when the answer
+          # proves neither.
           PROBE_RC=0
           python3 - <<'PY' || PROBE_RC=$?
           import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
@@ -249,12 +250,18 @@ jobs:
               sys.exit(1)
 
 
+          def port(parts):
+              return 443 if parts.port is None else parts.port
+
+
           def probe():
               user = os.environ.get("ACR_USERNAME", "")
               password = os.environ.get("ACR_PASSWORD", "")
               if not user or not password:
                   fail("missing registry credentials")
-              status, headers, body = get(URL, {"Accept": ACCEPT})
+              basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+              # Authenticate from the first request, so no 404 answers an anonymous one.
+              status, headers, body = get(URL, {"Accept": ACCEPT, "Authorization": basic})
               if status == 401:
                   scheme, _, params = headers.get("WWW-Authenticate", "").partition(" ")
                   params = dict(re.findall(r'(\w+)="([^"]*)"', params))
@@ -264,15 +271,16 @@ jobs:
                   if (
                       scheme.lower() != "bearer"
                       or realm.scheme != "https"
+                      or realm.username is not None
+                      or realm.password is not None
                       or realm.hostname != home.hostname
-                      or (realm.port or 443) != (home.port or 443)
+                      or port(realm) != port(home)
                   ):
                       fail("untrusted token challenge")
                   scope = {k: params[k] for k in ("service", "scope") if k in params}
                   query = "&".join(filter(None, (realm.query, urllib.parse.urlencode(scope))))
                   token_url = urllib.parse.urlunsplit(realm._replace(query=query, fragment=""))
-                  basic = base64.b64encode(f"{user}:{password}".encode()).decode()
-                  status, _, body = get(token_url, {"Authorization": "Basic " + basic})
+                  status, _, body = get(token_url, {"Authorization": basic})
                   if status != 200:
                       fail(f"token request HTTP {status}")
                   data = json.loads(body)
@@ -290,10 +298,14 @@ jobs:
                       errors = json.loads(body).get("errors")
                   except (ValueError, AttributeError):
                       errors = None
-                  if isinstance(errors, list) and any(
-                      isinstance(e, dict)
-                      and e.get("code") in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")
-                      for e in errors
+                  if (
+                      isinstance(errors, list)
+                      and errors
+                      and all(
+                          isinstance(e, dict)
+                          and e.get("code") in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")
+                          for e in errors
+                      )
                   ):
                       sys.exit(44)
               fail(f"HTTP {status}")
