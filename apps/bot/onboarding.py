@@ -8,8 +8,18 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
-from handler_utils import remove_job_if_exists
-from text import kick_message, success_message, warn_message, welcome_message
+from handler_utils import remove_job_if_exists, should_ignore_command
+from settings import BotConfiguration
+from text import (
+    admin_access_error_message,
+    group_only_command_message,
+    guest_list_success_message,
+    kick_message,
+    queue_user_not_found_message,
+    success_message,
+    warn_message,
+    welcome_message,
+)
 from utils import get_mention, get_name, logger
 
 PENDING_KEY = "pending_onboarding"
@@ -590,3 +600,64 @@ async def member_left_command(
     _cancel_onboarding_jobs(context, chat_id, member.id)
     ids = _take_message_ids(context.chat_data, member.id, entry, include_joined=False)
     await _delete_ids(context, chat_id, ids)
+
+
+async def _reply_text(message: Message, text: str) -> None:
+    try:
+        await message.reply_text(text)
+    except TelegramError as e:
+        logger.warning(f"Failed to reply in chat {message.chat_id}: {e}")
+
+
+async def _admin_in_group(update: Update) -> bool:
+    message = update.effective_message
+    user = update.effective_user
+    if user is None or user.id != BotConfiguration.admin_id:
+        await _reply_text(message, admin_access_error_message)
+        return False
+    if update.effective_chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await _reply_text(message, group_only_command_message)
+        return False
+    return True
+
+
+async def guest_list_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if should_ignore_command(update, context):
+        return
+    if not await _admin_in_group(update):
+        return
+
+    message = update.effective_message
+    chat_id = update.effective_chat.id
+    target = _resolve_target_user(update, context)
+    pending = _pending_view(context.chat_data)
+    if not isinstance(target, Resolved) or (
+        target.user_id not in pending
+        and not _has_live_job(context, chat_id, target.user_id)
+    ):
+        await _reply_text(message, queue_user_not_found_message)
+        return
+
+    user_id = target.user_id
+    entry = pending.pop(user_id, None)
+    _cancel_onboarding_jobs(context, chat_id, user_id)
+    ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=False)
+    name = entry.get("name") if isinstance(entry, dict) else target.name
+    mention = get_mention(user_id, name)
+
+    try:
+        await message.reply_html(guest_list_success_message.format(name=mention))
+    except TelegramError as e:
+        logger.warning(f"Failed to confirm guestlist in chat {chat_id}: {e}")
+    await _delete_ids(context, chat_id, ids)
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=success_message.format(name=mention),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=False,
+        )
+    except TelegramError as e:
+        logger.warning(f"Failed to welcome guestlisted user {user_id}: {e}")

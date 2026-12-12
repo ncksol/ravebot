@@ -28,6 +28,8 @@ guest_list_success_message = "{name} провели через гест лист
 
 kick_message = "{name}, not today. Sorry!"
 
+group_only_command_message = "Эта команда работает только в группе."
+
 upcoming_events_header = "<u>На этой неделе мы гуляем тут:</u>\n\n"
 
 no_upcoming_events_message = "А нигде мы не гуляем! Дома сидим."

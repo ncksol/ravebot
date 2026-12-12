@@ -41,13 +41,23 @@ from onboarding import (
     kick_idle,
     kick_notice_job_name,
     member_left_command,
+    guest_list_command,
     new_member_welcome_command,
     onboarding_job_name,
     track_group_member,
     warn_idle,
     whois_reply_command,
 )
-from text import kick_message, success_message, warn_message, welcome_message
+from text import (
+    admin_access_error_message,
+    group_only_command_message,
+    guest_list_success_message,
+    kick_message,
+    queue_user_not_found_message,
+    success_message,
+    warn_message,
+    welcome_message,
+)
 from utils import get_mention
 
 CHAT_ID = -100123
@@ -115,10 +125,10 @@ def make_chat(chat_id=CHAT_ID, chat_type=ChatType.SUPERGROUP):
     return Chat(id=chat_id, type=chat_type)
 
 
-def make_message(message_id=100, chat=None, from_user=None, **kwargs):
+def make_message(message_id=100, chat=None, from_user=None, date=NOW, **kwargs):
     return Message(
         message_id=message_id,
-        date=NOW,
+        date=date,
         chat=make_chat() if chat is None else chat,
         from_user=from_user,
         **kwargs,
@@ -1632,3 +1642,242 @@ class TestDeparture:
         assert _resolve_target_user(
             command_update("/kick @guest", mentions=["@guest"]), context
         ) == Resolved(7, "@guest", "guest")
+
+
+@pytest.fixture
+def admin(mocker):
+    mocker.patch("onboarding.BotConfiguration.admin_id", ADMIN.id)
+    return ADMIN
+
+
+def admin_command(text, **kwargs):
+    return command_update(
+        text, date=datetime.datetime.now(datetime.timezone.utc), **kwargs
+    )
+
+
+GUEST_POST = make_message(150, from_user=GUEST, text="hi")
+
+
+def guestlist_targets():
+    return {
+        "reply": dict(text="/guestlist", reply=GUEST_POST),
+        "text_mention": dict(text="/guestlist Guest", text_mentions=[("Guest", GUEST)]),
+        "mention": dict(text="/guestlist @guest", mentions=["@guest"]),
+    }
+
+
+def record_visible(context, replies):
+    calls = []
+
+    def track(name, mock):
+        original = mock.side_effect
+
+        async def side_effect(*args, **kwargs):
+            calls.append(name)
+            if original is not None:
+                return await original(*args, **kwargs)
+
+        mock.side_effect = side_effect
+
+    track("reply_html", replies.html)
+    track("reply_text", replies.text)
+    track("delete", context.bot.delete_message)
+    track("send", context.bot.send_message)
+    return calls
+
+
+class TestGuestlist:
+    def guestlist_context(self, **chat_data):
+        entry = make_entry(
+            name="<Guest>", username="Guest", welcome=11, warn=12, joined=13
+        )
+        context = make_context({PENDING_KEY: {7: entry}, **chat_data})
+        context.bot.get_chat_member = AsyncMock()
+        return context
+
+    async def test_ordinary_group_caller_gets_admin_error(self, admin, replies):
+        context = self.guestlist_context()
+        before = pickle.dumps(context.chat_data)
+
+        await guest_list_command(
+            admin_command("/guestlist", reply=GUEST_POST, from_user=MEMBER_A),
+            context,
+        )
+
+        replies.text.assert_awaited_once_with(admin_access_error_message)
+        assert pickle.dumps(context.chat_data) == before
+
+    async def test_private_non_admin_is_silent(self, admin, replies):
+        context = self.guestlist_context()
+
+        await guest_list_command(
+            admin_command(
+                "/guestlist",
+                from_user=MEMBER_A,
+                chat=make_chat(MEMBER_A.id, ChatType.PRIVATE),
+            ),
+            context,
+        )
+
+        replies.text.assert_not_awaited()
+        replies.html.assert_not_awaited()
+
+    async def test_private_admin_gets_group_only_message(self, admin, replies, mocker):
+        context = self.guestlist_context()
+        resolver = mocker.spy(onboarding, "_resolve_target_user")
+
+        await guest_list_command(
+            admin_command(
+                "/guestlist @guest",
+                mentions=["@guest"],
+                chat=make_chat(ADMIN.id, ChatType.PRIVATE),
+            ),
+            context,
+        )
+
+        replies.text.assert_awaited_once_with(group_only_command_message)
+        resolver.assert_not_called()
+        assert 7 in context.chat_data[PENDING_KEY]
+
+    async def test_stale_command_is_ignored(self, admin, replies):
+        context = self.guestlist_context()
+
+        await guest_list_command(
+            command_update(
+                "/guestlist",
+                reply=GUEST_POST,
+                date=datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(minutes=5),
+            ),
+            context,
+        )
+
+        replies.text.assert_not_awaited()
+        replies.html.assert_not_awaited()
+        assert 7 in context.chat_data[PENDING_KEY]
+
+    @pytest.mark.parametrize("target", list(guestlist_targets()))
+    async def test_pending_target_is_guestlisted(self, admin, replies, target):
+        context = self.guestlist_context(welcome_7=11, **{"@Guest": 7})
+        job = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [job] if name == f"onboarding:{CHAT_ID}:7" else ()
+        )
+        seen = {}
+
+        async def reply(text):
+            seen["pending"] = dict(context.chat_data[PENDING_KEY])
+            seen["cancelled"] = job.schedule_removal.called
+            seen["legacy"] = {"welcome_7", "@Guest"} & set(context.chat_data)
+
+        replies.html.side_effect = reply
+        calls = record_visible(context, replies)
+
+        await guest_list_command(admin_command(**guestlist_targets()[target]), context)
+
+        mention = get_mention(7, "<Guest>")
+        assert seen == {"pending": {}, "cancelled": True, "legacy": set()}
+        assert calls == ["reply_html", "delete", "delete", "send"]
+        replies.html.assert_awaited_once_with(
+            guest_list_success_message.format(name=mention)
+        )
+        assert deleted_ids(context) == [11, 12]
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=CHAT_ID,
+            text=success_message.format(name=mention),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=False,
+        )
+        context.bot.get_chat_member.assert_not_awaited()
+
+    @pytest.mark.parametrize("failing", ["reply_html", "delete", "send"])
+    async def test_each_visible_step_is_best_effort(self, admin, replies, failing):
+        context = self.guestlist_context()
+        if failing == "reply_html":
+            replies.html.side_effect = Forbidden("no rights")
+        elif failing == "delete":
+            context.bot.delete_message.side_effect = [NetworkError("down"), True]
+        else:
+            context.bot.send_message.side_effect = NetworkError("down")
+
+        await guest_list_command(admin_command("/guestlist", reply=GUEST_POST), context)
+
+        replies.html.assert_awaited_once()
+        assert deleted_ids(context) == [11, 12]
+        context.bot.send_message.assert_awaited_once()
+        assert context.chat_data[PENDING_KEY] == {}
+
+    @pytest.mark.parametrize(
+        "chat_data, kwargs",
+        [
+            ({}, dict(text="/guestlist")),
+            (
+                {"@Guest": 7, "@guest": 8},
+                dict(text="/guestlist @guest", mentions=["@guest"]),
+            ),
+            (
+                {"@guest": 7, "welcome_7": 11, "7": "First Last"},
+                dict(text="/guestlist @guest", mentions=["@guest"]),
+            ),
+            (
+                {"@guest": 7, "welcome_7": 11, "7": "First Last"},
+                dict(text="/guestlist", reply=GUEST_POST),
+            ),
+            (
+                {PENDING_KEY: {8: make_entry("g8")}},
+                dict(
+                    text="/guestlist",
+                    reply=make_message(151, from_user=MEMBER_A, text="hi"),
+                ),
+            ),
+        ],
+        ids=[
+            "unresolved",
+            "ambiguous",
+            "legacy-mention",
+            "legacy-reply",
+            "not-pending",
+        ],
+    )
+    async def test_non_pending_target_is_not_found(
+        self, admin, replies, chat_data, kwargs
+    ):
+        context = make_context(copy.deepcopy(chat_data))
+        before = pickle.dumps(context.chat_data)
+
+        await guest_list_command(admin_command(**kwargs), context)
+
+        replies.text.assert_awaited_once_with(queue_user_not_found_message)
+        replies.html.assert_not_awaited()
+        context.bot.delete_message.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        assert pickle.dumps(context.chat_data) == before
+
+    async def test_legacy_handle_still_resolves_after_refusal(self, admin, replies):
+        context = make_context({"@guest": 7, "welcome_7": 11})
+
+        await guest_list_command(
+            admin_command("/guestlist @guest", mentions=["@guest"]), context
+        )
+
+        assert _resolve_target_user(
+            command_update("/kick @guest", mentions=["@guest"]), context
+        ) == Resolved(7, "@guest", "guest")
+
+    async def test_recordless_live_job_is_guestlisted(self, admin, replies):
+        context = make_context({"welcome_7": 11, "warn_7": 12, "7": "First Last"})
+        legacy = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [legacy] if name == "7" else ()
+        )
+
+        await guest_list_command(admin_command("/guestlist", reply=GUEST_POST), context)
+
+        mention = get_mention(7, "First Last")
+        legacy.schedule_removal.assert_called_once()
+        replies.html.assert_awaited_once_with(
+            guest_list_success_message.format(name=mention)
+        )
+        assert deleted_ids(context) == [11, 12]
+        assert context.chat_data == {}
