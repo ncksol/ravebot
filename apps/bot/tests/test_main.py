@@ -66,6 +66,16 @@ class TestRemoveJobIfExists:
         mock_job2.schedule_removal.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "name", ["remove_job_if_exists", "should_ignore_command", "is_old_command"]
+)
+def test_main_shares_handler_utils(name):
+    import handler_utils
+    import main
+
+    assert getattr(main, name) is getattr(handler_utils, name)
+
+
 class TestConfiguredAnnouncementJob:
     def test_get_configured_announcement_job_name(self):
         assert (
