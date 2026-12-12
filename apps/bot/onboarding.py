@@ -41,6 +41,8 @@ KNOWN_MEMBERS_LIMIT = 2000
 BAN_WINDOW = datetime.timedelta(minutes=2)
 KICK_NOTICE_TTL_SECONDS = 300
 KICK_RETRY_SECONDS = 60
+KICK_QUEUE_DEFER_SECONDS = 10
+KICK_QUEUE_MAX_DEFERRALS = 6
 KICK_DELAY_SECONDS = 1800
 WARN_DELAY_SECONDS = 5400
 JOB_KWARGS = {"misfire_grace_time": 300}
@@ -486,11 +488,42 @@ def _is_privileged(member) -> bool:
     return member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
 
 
+def _updates_waiting(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    application = getattr(context, "application", None)
+    queue = getattr(application, "update_queue", None)
+    empty = getattr(queue, "empty", None)
+    return callable(empty) and not empty()
+
+
+def _defer_for_queued_updates(context: ContextTypes.DEFAULT_TYPE, job: Job) -> bool:
+    # Updates are handled one at a time, so a #whois may be waiting behind a
+    # slow handler; give it a chance before removing anyone.
+    if not _updates_waiting(context):
+        return False
+    deferrals = job.data.get("queue_deferrals", 0)
+    if not _is_int(deferrals) or deferrals < 0:
+        deferrals = 0
+    if deferrals >= KICK_QUEUE_MAX_DEFERRALS:
+        return False
+    context.job_queue.run_once(
+        kick_idle,
+        when=KICK_QUEUE_DEFER_SECONDS,
+        chat_id=job.chat_id,
+        user_id=job.user_id,
+        data={**job.data, "queue_deferrals": deferrals + 1},
+        name=onboarding_job_name(job.chat_id, job.user_id),
+        job_kwargs=JOB_KWARGS,
+    )
+    return True
+
+
 async def kick_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
     job = context.job
     chat_id, user_id = job.chat_id, job.user_id
     entry = _entry_matches(context.chat_data, user_id, job)
     if entry is None:
+        return
+    if _defer_for_queued_updates(context, job):
         return
 
     key = (chat_id, user_id)

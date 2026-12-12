@@ -98,6 +98,7 @@ def make_context(chat_data=None, user_data=None):
     context.bot.delete_message = AsyncMock()
     context.bot.send_message = AsyncMock()
     context.job_queue.get_jobs_by_name.return_value = ()
+    context.application.update_queue.empty.return_value = True
     return context
 
 
@@ -1072,6 +1073,80 @@ class TestIdleKick:
         assert context.chat_data["@guest"] == 7
         assert context.user_data == {"new_member": True}
         assert KICK_RETRY_SECONDS == 60
+
+    @pytest.mark.parametrize(
+        "deferrals, next_deferrals",
+        [(None, 1), (0, 1), (5, 6), ("x", 1), (-3, 1), (True, 1)],
+    )
+    async def test_queued_updates_defer_the_kick(self, deferrals, next_deferrals):
+        entry = make_entry(welcome=11)
+        context = idle_context(entry, **{"welcome_7": 11})
+        if deferrals is not None:
+            context.job.data["queue_deferrals"] = deferrals
+        context.application.update_queue.empty.return_value = False
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert [name for name, _ in calls] == ["schedule"]
+        assert calls[0][1] == {
+            "callback": kick_idle,
+            "when": 10,
+            "chat_id": CHAT_ID,
+            "user_id": 7,
+            "data": {
+                "generation": "g1",
+                "chat_type": ChatType.SUPERGROUP,
+                "queue_deferrals": next_deferrals,
+            },
+            "name": f"onboarding:{CHAT_ID}:7",
+            "job_kwargs": {"misfire_grace_time": 300},
+        }
+        assert context.chat_data == {PENDING_KEY: {7: entry}, "welcome_7": 11}
+        assert onboarding._active_removals == set()
+
+    async def test_kick_proceeds_once_deferrals_run_out(self):
+        context = idle_context(make_entry(welcome=11))
+        context.job.data["queue_deferrals"] = 6
+        context.application.update_queue.empty.return_value = False
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+
+        assert [name for name, _ in calls] == [
+            "lookup",
+            "ban",
+            "send",
+            "schedule",
+            "delete",
+        ]
+        assert calls[3][1]["callback"] is delete_kick_message
+        assert context.chat_data[PENDING_KEY] == {}
+
+    async def test_whois_queued_behind_a_slow_update_is_not_kicked(self, replies):
+        context = idle_context(make_entry(welcome=11, warn=12))
+        context.application.update_queue = asyncio.Queue()
+        whois = whois_update()
+        context.application.update_queue.put_nowait(whois)
+        calls = record_bot_calls(context)
+
+        await kick_idle(context)
+        [deferred] = retries(calls)
+        assert deferred["when"] == 10
+
+        await whois_reply_command(
+            context.application.update_queue.get_nowait(), context
+        )
+        await replay(context, deferred)
+
+        context.bot.get_chat_member.assert_not_awaited()
+        context.bot.ban_chat_member.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        assert names(calls) == ["schedule"]
+        assert context.chat_data[PENDING_KEY] == {}
+        replies.html.assert_awaited_once_with(
+            success_message.format(name=get_mention(7, "First Last"))
+        )
 
     @pytest.mark.parametrize(
         "status",
