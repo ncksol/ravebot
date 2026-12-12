@@ -2,8 +2,12 @@ import asyncio
 import threading
 
 import pytest
+import requests
+from requests.structures import CaseInsensitiveDict
 from unittest.mock import patch, MagicMock
 import json
+
+import dice
 from dice import get_dice_event_id, process_dice_event, get_event_details
 
 DICE_URL = "https://dice.fm/event/test"
@@ -14,6 +18,353 @@ VALID_DICE_DETAILS = {
     "end_date": "2024-01-15T23:00:00",
     "venue_address": "Test Venue",
 }
+
+
+class FakeResponse:
+    def __init__(self, status=200, chunks=(), headers=None, encoding=None):
+        self.status_code = status
+        self.headers = CaseInsensitiveDict(headers or {})
+        self.encoding = encoding
+        self._chunks = chunks
+        self.chunk_size = None
+        self.read_body = False
+        self.closed = False
+
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        self.read_body = True
+        self.chunk_size = chunk_size
+        yield from self._chunks
+
+    @property
+    def content(self):
+        self.read_body = True
+        return b"".join(self._chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.closed = True
+        return False
+
+
+def _redirect(location, status=308):
+    headers = {} if location is None else {"Location": location}
+    return FakeResponse(status, headers=headers)
+
+
+def _page(body=b"<html></html>", content_type="text/html; charset=utf-8", **kw):
+    headers = {"Content-Type": content_type} if content_type else {}
+    return FakeResponse(200, chunks=[body], headers=headers, **kw)
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+
+def _fetch(responses, url=DICE_URL):
+    with patch.object(
+        dice._NoRedirectSession, "get", side_effect=list(responses)
+    ) as get:
+        return dice.fetch_dice_event_html(url), get
+
+
+def _requested(get):
+    return [c.args[0] for c in get.call_args_list]
+
+
+def _real_redirect(request, **kwargs):
+    response = requests.Response()
+    response.status_code = 308
+    response.headers["Location"] = "https://dice.fm/event/slug"
+    response.url = request.url
+    response.request = request
+    response.raw = MagicMock()
+    response.raw.stream.return_value = iter([b"x"])
+    return response
+
+
+class TestDiceTransport:
+    @pytest.mark.parametrize(
+        ("url", "final"),
+        [
+            ("https://dice.fm/event/x?code=1", "https://dice.fm/event/x?code=1"),
+            ("https://WWW.dice.fm/event/x", "https://www.dice.fm/event/x"),
+        ],
+    )
+    def test_valid_initial_url(self, url, final):
+        page = _page(b"<p>ok</p>")
+
+        result, get = _fetch([page], url)
+
+        assert result == ("<p>ok</p>", final)
+        assert _requested(get) == [final]
+        kwargs = get.call_args.kwargs
+        assert kwargs["headers"] == dice.HEADERS
+        assert kwargs["allow_redirects"] is False and kwargs["stream"] is True
+        assert page.chunk_size == 65536 and page.closed
+
+    def test_headers_keep_existing_browser_identity(self):
+        assert dice.HEADERS == {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:106.0) "
+                "Gecko/20100101 Firefox/106.0"
+            ),
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            ),
+            "Accept-Language": "en-US,en;q=0.5",
+        }
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.com/event/x",
+            "http://dice.fm/event/x",
+            "https://dice.fm:8443/event/x",
+            "https://u:p@dice.fm/event/x",
+            "https://sub.dice.fm/event/x",
+            None,
+        ],
+    )
+    def test_invalid_initial_url_makes_no_request(self, url):
+        result, get = _fetch([], url)
+
+        assert result is None
+        get.assert_not_called()
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_follows_each_redirect_status(self, status):
+        hop = _redirect("/event/slug", status)
+
+        result, get = _fetch([hop, _page()])
+
+        assert result == ("<html></html>", "https://dice.fm/event/slug")
+        assert _requested(get) == [DICE_URL, "https://dice.fm/event/slug"]
+        assert not hop.read_body and hop.closed
+
+    def test_allowed_www_hop(self):
+        result, get = _fetch([_redirect("https://www.dice.fm/event/slug?x=1"), _page()])
+
+        assert result == ("<html></html>", "https://www.dice.fm/event/slug?x=1")
+
+    def test_five_redirects_then_page(self):
+        hops = [_redirect(f"/event/hop{i}") for i in range(5)]
+
+        result, get = _fetch(hops + [_page()])
+
+        assert result == ("<html></html>", "https://dice.fm/event/hop4")
+        assert get.call_count == 6
+        assert not any(hop.read_body for hop in hops)
+
+    @patch("dice.logger.error")
+    def test_six_redirects_stop(self, error):
+        hops = [_redirect(f"/event/hop{i}") for i in range(6)]
+
+        result, get = _fetch(hops)
+
+        assert result is None
+        assert get.call_count == 6
+        assert error.call_args.args[0] == "Too many Dice redirects"
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            None,
+            "",
+            "https://evil.com/event/x",
+            "//evil.com/event/x",
+            "http://dice.fm/event/x",
+            "https://dice.fm:8443/event/x",
+            "https://u:p@dice.fm/event/x",
+            "http://[::1",
+        ],
+    )
+    @patch("dice.logger.error")
+    def test_rejected_redirect(self, error, location):
+        hop = _redirect(location)
+
+        result, get = _fetch([hop, _page()])
+
+        assert result is None
+        assert get.call_count == 1
+        assert not hop.read_body and hop.closed
+        logged = " ".join(str(c.args[0]) for c in error.call_args_list)
+        assert logged.startswith("Dice redirect rejected: ")
+        assert "evil" not in logged and "8443" not in logged and "::1" not in logged
+
+    @pytest.mark.parametrize("status", [403, 500])
+    @patch("dice.logger.error")
+    def test_error_status(self, error, status):
+        page = FakeResponse(status, chunks=[b"denied"])
+
+        result, _ = _fetch([page])
+
+        assert result is None
+        assert not page.read_body and page.closed
+        assert error.call_args.args[0] == f"Failed to retrieve Dice page: HTTP {status}"
+
+    @patch("dice.logger.info")
+    @patch("dice.logger.error")
+    def test_request_exception_logs_class_only(self, error, info):
+        url = "https://dice.fm/event/x?code=secret#frag"
+        failure = requests.exceptions.ConnectionError(
+            "private-marker https://evil.com/next"
+        )
+
+        result, _ = _fetch([failure], url)
+
+        assert result is None
+        assert error.call_args.args[0] == (
+            "Failed to retrieve Dice page: ConnectionError"
+        )
+        logged = " ".join(
+            str(c.args[0]) for c in error.call_args_list + info.call_args_list
+        )
+        assert "Retrieving the URL: https://dice.fm/event/x" in logged
+        for hidden in ("private-marker", "code=secret", "frag", "evil"):
+            assert hidden not in logged
+
+    @pytest.mark.parametrize("extra", [0, 1])
+    def test_body_cap(self, extra):
+        chunks = [b"a" * 65536] * 80 + ([b"a"] if extra else [])
+        page = FakeResponse(
+            200,
+            chunks=chunks,
+            headers={"Content-Type": "text/html", "Content-Length": "10"},
+        )
+
+        result, _ = _fetch([page])
+
+        if extra:
+            assert result is None
+        else:
+            assert len(result[0]) == dice.MAX_RESPONSE_BYTES == 5 * 1024 * 1024
+
+    @pytest.mark.parametrize(
+        ("body", "content_type", "encoding", "expected"),
+        [
+            (
+                "Привет".encode("cp1251"),
+                "text/html; charset=windows-1251",
+                "windows-1251",
+                "Привет",
+            ),
+            ("Привет".encode("utf-8"), "text/html", "ISO-8859-1", "Привет"),
+            ("Привет".encode("utf-8"), None, None, "Привет"),
+            (
+                b"caf\xc3\xa9 \xff",
+                "text/html; charset=x-unknown",
+                "x-unknown",
+                "caf\u00e9 \ufffd",
+            ),
+        ],
+        ids=["declared", "absent-latin1-guess", "no-header", "unknown"],
+    )
+    def test_charset(self, body, content_type, encoding, expected):
+        result, _ = _fetch([_page(body, content_type, encoding=encoding)])
+
+        assert result == (expected, DICE_URL)
+
+    def test_timeouts_track_remaining_deadline(self):
+        clock = FakeClock(100.0)
+        responses = [_redirect("/event/slug"), _page()]
+        timeouts = []
+
+        def get(url, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            clock.now = 156.0
+            return responses.pop(0)
+
+        with (
+            patch("dice.time", clock),
+            patch.object(dice._NoRedirectSession, "get", side_effect=get),
+        ):
+            result = dice.fetch_dice_event_html(DICE_URL)
+
+        assert result == ("<html></html>", "https://dice.fm/event/slug")
+        assert timeouts == [(10, 60), (4, 4)]
+
+    @patch("dice.logger.error")
+    def test_deadline_before_hop_makes_no_request(self, error):
+        clock = FakeClock(0.0)
+
+        def get(url, **kwargs):
+            clock.now = 60.0
+            return _redirect("/event/slug")
+
+        with (
+            patch("dice.time", clock),
+            patch.object(dice._NoRedirectSession, "get", side_effect=get) as mock,
+        ):
+            assert dice.fetch_dice_event_html(DICE_URL) is None
+
+        assert mock.call_count == 1
+        assert error.call_args.args[0] == "Dice fetch deadline exceeded"
+
+    def test_deadline_between_chunks(self):
+        clock = FakeClock(0.0)
+
+        def chunks():
+            yield b"<html>"
+            clock.now = 61.0
+            yield b"</html>"
+
+        with patch("dice.time", clock):
+            result, _ = _fetch([FakeResponse(200, chunks=chunks())])
+
+        assert result is None
+
+    @pytest.mark.parametrize("good_chunks", [0, 1])
+    def test_deadline_at_stream_eof(self, good_chunks):
+        clock = FakeClock(0.0)
+
+        def chunks():
+            clock.now = 59.0
+            if good_chunks:
+                yield b"<html></html>"
+            clock.now = 61.0
+
+        with patch("dice.time", clock):
+            result, _ = _fetch([FakeResponse(200, chunks=chunks())])
+
+        assert result is None
+
+    def test_no_redirect_session_leaves_redirect_body_unread(self):
+        with patch.object(
+            requests.adapters.HTTPAdapter, "send", side_effect=_real_redirect
+        ):
+            with dice._NoRedirectSession() as session:
+                response = session.get(DICE_URL, allow_redirects=False, stream=True)
+
+        assert response.status_code == 308
+        response.raw.stream.assert_not_called()
+        assert not response._content_consumed
+
+    def test_plain_session_control_consumes_redirect_body(self):
+        with patch.object(
+            requests.adapters.HTTPAdapter, "send", side_effect=_real_redirect
+        ):
+            with requests.Session() as session:
+                response = session.get(DICE_URL, allow_redirects=False, stream=True)
+
+        response.raw.stream.assert_called()
+        assert response._content_consumed
+
+    def test_resolve_redirects_yields_nothing(self):
+        with patch.object(
+            requests.adapters.HTTPAdapter, "send", side_effect=_real_redirect
+        ):
+            with dice._NoRedirectSession() as session:
+                response = session.get(DICE_URL, allow_redirects=False, stream=True)
+                assert list(session.resolve_redirects(response, response.request)) == []
+
+        response.raw.stream.assert_not_called()
 
 
 class TestGetDiceEventId:

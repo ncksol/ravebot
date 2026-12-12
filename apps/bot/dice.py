@@ -1,10 +1,145 @@
 import asyncio
+import time
 import urllib.request
 import json
+from collections.abc import Iterator
+from urllib.parse import urljoin
+
+import requests
 from bs4 import BeautifulSoup
 
-from utils import logger, format_event_date
+from utils import (
+    logger,
+    format_event_date,
+    redact_url_for_log,
+    validate_and_sanitize_url,
+)
 from models import Event
+
+ALLOWED_DICE_DOMAINS = ["dice.fm", "www.dice.fm"]
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+FETCH_DEADLINE_SECONDS = 60.0
+CONNECT_TIMEOUT_SECONDS = 10.0
+CHUNK_SIZE = 65536
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:106.0) "
+        "Gecko/20100101 Firefox/106.0"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.5",
+}
+
+
+class _NoRedirectSession(requests.Session):
+    # requests prepares Response.next even with allow_redirects=False, and
+    # doing so reads the redirect body. Yielding nothing skips that work.
+    def resolve_redirects(
+        self, *args, **kwargs
+    ) -> Iterator[requests.Response | requests.PreparedRequest]:
+        return iter(())
+
+
+def _validate_dice_url(url: object) -> tuple[str | None, str | None]:
+    is_valid, sanitized, error, _ = validate_and_sanitize_url(url, ALLOWED_DICE_DOMAINS)
+    if not is_valid:
+        return None, error
+    return sanitized, None
+
+
+def _declared_charset(response) -> str | None:
+    content_type = response.headers.get("Content-Type") or ""
+    for param in content_type.split(";")[1:]:
+        key, _, value = param.partition("=")
+        if key.strip().lower() == "charset":
+            return value.strip().strip("'\"") or None
+    return None
+
+
+def _decode_body(response, body: bytes) -> str:
+    charset = _declared_charset(response)
+    encoding = (response.encoding or charset) if charset else "utf-8"
+    try:
+        return body.decode(encoding, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
+def _read_body(response, deadline: float) -> bytes | None:
+    body = bytearray()
+    for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+        body.extend(chunk)
+        if len(body) > MAX_RESPONSE_BYTES:
+            logger.error("Dice page exceeds the size limit")
+            return None
+        if time.monotonic() > deadline:
+            logger.error("Dice fetch deadline exceeded")
+            return None
+    if time.monotonic() > deadline:
+        logger.error("Dice fetch deadline exceeded")
+        return None
+    return bytes(body)
+
+
+def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
+    current, error = _validate_dice_url(url)
+    if current is None:
+        logger.error(f"Invalid Dice URL: {error}")
+        return None
+
+    deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    with _NoRedirectSession() as session:
+        for _ in range(MAX_REDIRECTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.error("Dice fetch deadline exceeded")
+                return None
+
+            logger.info(f"Retrieving the URL: {redact_url_for_log(current)}")
+            try:
+                with session.get(
+                    current,
+                    headers=HEADERS,
+                    timeout=(min(CONNECT_TIMEOUT_SECONDS, remaining), remaining),
+                    stream=True,
+                    allow_redirects=False,
+                ) as response:
+                    status = response.status_code
+                    if status in REDIRECT_STATUSES:
+                        location = response.headers.get("Location")
+                        if not location:
+                            logger.error("Dice redirect rejected: missing Location")
+                            return None
+                        try:
+                            target = urljoin(current, location)
+                        except ValueError:
+                            logger.error("Dice redirect rejected: Malformed URL")
+                            return None
+                        current, error = _validate_dice_url(target)
+                        if current is None:
+                            logger.error(f"Dice redirect rejected: {error}")
+                            return None
+                        continue
+
+                    if status != 200:
+                        logger.error(f"Failed to retrieve Dice page: HTTP {status}")
+                        return None
+
+                    body = _read_body(response, deadline)
+                    if body is None:
+                        return None
+                    return _decode_body(response, body), current
+            except requests.exceptions.RequestException as e:
+                logger.error(f"Failed to retrieve Dice page: {type(e).__name__}")
+                return None
+
+    logger.error("Too many Dice redirects")
+    return None
 
 
 def get_dice_event_id(url) -> str:
