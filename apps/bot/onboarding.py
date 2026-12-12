@@ -178,7 +178,17 @@ def _take_message_ids(
             candidates.append(entry.get(field))
         candidates.append(chat_data.get(f"{prefix}{user_id}"))
     _pop_legacy_keys(chat_data, user_id)
-    return _unique_ids(candidates)
+    ids = _unique_ids(candidates)
+    if include_joined:
+        # Only the last record referencing a join message may take it, so two
+        # removals that overlap across awaits never both delete it.
+        shared = {
+            other.get("joined_msg_id")
+            for other_id, other in _pending_view(chat_data).items()
+            if other_id != user_id and isinstance(other, dict)
+        }
+        ids = [message_id for message_id in ids if message_id not in shared]
+    return ids
 
 
 def _join_still_shared(chat_data: dict, message_id: int) -> bool:
@@ -261,7 +271,9 @@ def _remember_member(chat_data: dict, user: User) -> None:
     pending = _pending_view(chat_data)
     if username is not None:
         key = username.lower()
-        known = chat_data.setdefault(KNOWN_MEMBERS_KEY, {})
+        known = chat_data.get(KNOWN_MEMBERS_KEY)
+        if not isinstance(known, dict):
+            known = chat_data[KNOWN_MEMBERS_KEY] = {}
         known.pop(key, None)
         known[key] = KnownMember(
             user_id=user.id, name=get_name(user.first_name, user.last_name)
@@ -312,7 +324,8 @@ def _resolve_username(chat_data: dict, handle: str) -> Resolved | Failure:
     known = chat_data.get(KNOWN_MEMBERS_KEY)
     record = known.get(req) if isinstance(known, dict) else None
     if isinstance(record, dict) and _is_int(record.get("user_id")):
-        return Resolved(record["user_id"], str(record.get("name")), req)
+        name = record.get("name")
+        return Resolved(record["user_id"], name if isinstance(name, str) else "", req)
 
     pending = _pending_view(chat_data)
     pending_ids = [
@@ -899,13 +912,7 @@ def register_onboarding_handlers(application: Application) -> None:
     application.add_handler(
         MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, member_left_command)
     )
-    application.add_handler(
-        MessageHandler(
-            (filters.Regex(WHOIS_PATTERN) | filters.CaptionRegex(WHOIS_PATTERN))
-            & filters.ChatType.GROUPS,
-            whois_reply_command,
-        )
-    )
+    # Commands come before #whois so "/kick @spammer no #whois" still kicks.
     application.add_handler(
         CommandHandler(
             "guestlist", guest_list_command, filters=filters.UpdateType.MESSAGE
@@ -913,6 +920,13 @@ def register_onboarding_handlers(application: Application) -> None:
     )
     application.add_handler(
         CommandHandler("kick", kick_command, filters=filters.UpdateType.MESSAGE)
+    )
+    application.add_handler(
+        MessageHandler(
+            (filters.Regex(WHOIS_PATTERN) | filters.CaptionRegex(WHOIS_PATTERN))
+            & filters.ChatType.GROUPS,
+            whois_reply_command,
+        )
     )
     application.add_handler(
         MessageHandler(

@@ -452,6 +452,16 @@ class TestMemberIndex:
 
         assert chat_data == {}
 
+    @pytest.mark.parametrize("corrupt", [["junk"], None, "x", 5])
+    def test_corrupt_index_is_rebuilt(self, corrupt):
+        chat_data = {KNOWN_MEMBERS_KEY: corrupt}
+
+        _remember_member(chat_data, make_user(7, username="Guest"))
+
+        assert chat_data == {
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}}
+        }
+
     def test_forget_member_drops_only_that_user(self):
         chat_data = {
             KNOWN_MEMBERS_KEY: {
@@ -880,6 +890,13 @@ class TestResolveTarget:
 
         assert self.resolve(by_handle, chat_data) == Resolved(7, "", "guest")
         assert self.resolve(by_reply, chat_data) == Resolved(7, "", None)
+
+    @pytest.mark.parametrize("record", [{"user_id": 7}, {"user_id": 7, "name": None}])
+    def test_nameless_known_record_resolves_with_empty_name(self, record):
+        chat_data = {KNOWN_MEMBERS_KEY: {"guest": record}}
+        update = command_update("/kick @guest", mentions=["@guest"])
+
+        assert self.resolve(update, chat_data) == Resolved(7, "", "guest")
 
 
 def live(user, status=ChatMemberStatus.MEMBER, is_member=True):
@@ -1370,6 +1387,36 @@ class TestIdleKick:
         await kick_idle(context)
 
         assert deleted_ids(context) == [11]
+
+    async def test_concurrent_kicks_delete_a_shared_join_once(self):
+        first = idle_context(make_entry(welcome=11, joined=30))
+        first.chat_data[PENDING_KEY][8] = make_entry(
+            "g8", name="Second", welcome=21, joined=30
+        )
+        second = make_context(first.chat_data)
+        second.job = idle_job("g8", user_id=8)
+        first_calls = record_bot_calls(first)
+        record_bot_calls(second)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_ban(**kwargs):
+            first_calls.append(("ban", kwargs))
+            entered.set()
+            await release.wait()
+            return True
+
+        first.bot.ban_chat_member.side_effect = slow_ban
+        first_kick = asyncio.create_task(kick_idle(first))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await kick_idle(second)
+        finally:
+            release.set()
+            await asyncio.wait_for(first_kick, 2)
+
+        assert deleted_ids(first) == [11]
+        assert deleted_ids(second) == [21, 30]
+        assert first.chat_data[PENDING_KEY] == {}
 
 
 class TestWarning:

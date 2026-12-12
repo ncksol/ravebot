@@ -1391,7 +1391,9 @@ class TestHandlerRouting:
         [
             ("/rave #whois", "rave_command"),
             ("/createevent #whois", "whois_reply_command"),
-            ("/kick #whois", "whois_reply_command"),
+            ("/kick #whois", "kick_command"),
+            ("/kick @spammer no #whois", "kick_command"),
+            ("/guestlist #whois", "guest_list_command"),
         ],
     )
     def test_command_with_whois_routes_to_first_match(self, text, expected):
@@ -1418,9 +1420,9 @@ class TestHandlerRouting:
             main.unset_command,
             onboarding.new_member_welcome_command,
             onboarding.member_left_command,
-            onboarding.whois_reply_command,
             onboarding.guest_list_command,
             onboarding.kick_command,
+            onboarding.whois_reply_command,
             main.create_event_command,
             main.calendar_command,
             main.status_command,
