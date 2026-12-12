@@ -6,6 +6,7 @@ import logging
 import pickle
 import re
 import sys
+import threading
 import time
 import types
 from collections import defaultdict
@@ -691,6 +692,29 @@ class TestUpdateAnnouncement:
         assert context.chat_data[K]["outcome"] == "success"
 
 
+class _GatedFetches:
+    """A get_events stand-in whose concurrent calls finish in a chosen order."""
+
+    def __init__(self, *results):
+        self._results = results
+        self._calls = 0
+        self._lock = threading.Lock()
+        self.started = [threading.Event() for _ in results]
+        self.release = [threading.Event() for _ in results]
+
+    def __call__(self):
+        with self._lock:
+            index, self._calls = self._calls, self._calls + 1
+        self.started[index].set()
+        assert self.release[index].wait(5)
+        return self._results[index]
+
+    async def start(self, coro, index):
+        task = asyncio.create_task(coro)
+        assert await asyncio.to_thread(self.started[index].wait, 5)
+        return task
+
+
 class TestUpdateCache:
     @pytest.mark.asyncio
     @patch("main.get_events")
@@ -794,25 +818,50 @@ class TestUpdateCache:
         assert [event.title for event in own_cache.events] == ["Own"]
 
     @pytest.mark.asyncio
-    async def test_older_fetch_cannot_replace_newer_cache(self):
+    @pytest.mark.parametrize("finish_order", ["older-first", "newer-first"])
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+    async def test_fetch_started_later_always_wins(self, finish_order, warm):
         context = MagicMock()
-        context.chat_data = {}
-        newer_stamp = datetime.datetime.now(datetime.timezone.utc) + (
-            datetime.timedelta(hours=1)
-        )
-        newer = Cache(newer_stamp, [_event("Newer")])
+        stale = Cache(datetime.datetime.now(datetime.timezone.utc), [_event("Stale")])
+        context.chat_data = {"cache": stale} if warm else {}
+        gate = _GatedFetches([_event("A")], [_event("B")])
 
-        def slow_fetch():
-            # A newer write lands after this fetch started but before it returns.
-            context.chat_data["cache"] = newer
-            return [_event("Older")]
+        with patch("main.get_events", side_effect=gate):
+            fetch_a = await gate.start(update_cache(context), 0)
+            fetch_b = await gate.start(update_cache(context), 1)
+            for index in (0, 1) if finish_order == "older-first" else (1, 0):
+                gate.release[index].set()
+                assert await (fetch_a, fetch_b)[index] is True
 
-        with patch("main.get_events", side_effect=slow_fetch):
-            assert await update_cache(context) is True
+        cache = context.chat_data["cache"]
+        assert [event.title for event in cache.events] == ["B"]
+        assert cache is stale or not warm
 
-        assert context.chat_data["cache"] is newer
-        assert newer.last_update is newer_stamp
-        assert [event.title for event in newer.events] == ["Newer"]
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_order", ["older-first", "newer-first"])
+    async def test_hourly_refresh_publishes_its_newer_fetch(self, finish_order):
+        chat_data = {}
+        context = _announcement_context(chat_data)
+        context.bot.send_message.return_value = _pinnable(77)
+        gate = _GatedFetches([_event("Older night")], [_event("Newer night")])
+
+        with patch("main.get_events", side_effect=gate):
+            rave = await gate.start(get_rave_message(context), 0)
+            hourly = await gate.start(
+                main.update_announcement(context, GROUP_ID, force_refresh=True), 1
+            )
+            for index in (0, 1) if finish_order == "older-first" else (1, 0):
+                gate.release[index].set()
+                await (rave, hourly)[index]
+
+        context.bot.send_message.assert_awaited_once()
+        published = context.bot.send_message.await_args.kwargs["text"]
+        assert "Newer night" in published
+        assert "Older night" not in published
+        assert chat_data[main.LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert [event.title for event in chat_data["cache"].events] == ["Newer night"]
+        if finish_order == "newer-first":
+            assert "Newer night" in rave.result()
 
     @pytest.mark.asyncio
     async def test_naive_cache_written_during_fetch_is_replaced(self):

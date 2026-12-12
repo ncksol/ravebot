@@ -1,10 +1,12 @@
 import asyncio
 import datetime
 import html
+import itertools
 import os
 import re
 import secrets
 import time
+import weakref
 from collections import defaultdict
 from collections.abc import Mapping
 import threading
@@ -90,6 +92,13 @@ MAX_MESSAGE_HTML_BYTES = 32768
 
 # Per-loop, per-chat locks serializing announcement updates. Never persisted.
 _announcement_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+# Fetch-start order of the calendar data applied to each Cache, so a slow older
+# fetch never replaces a newer one whatever order they finish in. Never persisted.
+_cache_fetch_sequence = itertools.count(1)
+_cache_generations: "weakref.WeakKeyDictionary[Cache, int]" = (
+    weakref.WeakKeyDictionary()
+)
 
 # Duplicate-confirmation prompts, stored per chat as plain pickle-safe dicts.
 PENDING_DUPLICATES_KEY = "pending_duplicate_events"
@@ -932,23 +941,20 @@ async def update_cache(
     context: ContextTypes.DEFAULT_TYPE, chat_data: dict | None = None
 ) -> bool:
     data = context.chat_data if chat_data is None else chat_data
-    started = datetime.datetime.now(datetime.timezone.utc)
+    generation = next(_cache_fetch_sequence)
     events = await asyncio.to_thread(get_events)
     if events is None:
         logger.warning("API failure, keeping existing cache")
         return False
     cache = data.get("cache")
-    if (
-        cache is not None
-        and _is_aware(cache.last_update)
-        and cache.last_update > started
-    ):
+    if cache is not None and _cache_generations.get(cache, 0) > generation:
         logger.info("Newer cache already stored; discarding older fetch")
         return True
     if cache is None:
         cache = Cache(datetime.datetime.now(datetime.timezone.utc), [])
     cache.update(events)
     data["cache"] = cache
+    _cache_generations[cache] = generation
     logger.info(f"Cache updated with {len(events)} events")
     return True
 
