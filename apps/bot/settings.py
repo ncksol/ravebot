@@ -11,6 +11,16 @@ config_env = {
 ENVIRONMENT = config_env.get("ENVIRONMENT", "prod")
 
 
+def _parse_int_env(name: str, raw: str | None, *, min_value: int) -> int:
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer >= {min_value}") from None
+    if value < min_value:
+        raise ValueError(f"{name} must be an integer >= {min_value}")
+    return value
+
+
 class RAConfiguration:
     query_template_path = config_env["RA_QUERY_TEMPLATE_PATH"]
 
@@ -33,12 +43,13 @@ class CalendarConfiguration:
             or config_env["TEAMUP_CALENDAR_KEY"]
         )
         calendar_reader_key = config_env["TEAMUP_CALENDAR_READER_KEY"]
-        subcalendar_id = config_env["TEAMUP_SUBCALENDAR_ID"]
     else:
         api_key = config_env["TEAMUP_API_KEY"]
         calendar_key = config_env["TEAMUP_CALENDAR_KEY"]
         calendar_reader_key = config_env["TEAMUP_CALENDAR_READER_KEY"]
-        subcalendar_id = config_env["TEAMUP_SUBCALENDAR_ID"]
+    subcalendar_id = _parse_int_env(
+        "TEAMUP_SUBCALENDAR_ID", config_env.get("TEAMUP_SUBCALENDAR_ID"), min_value=1
+    )
     api_url = f"https://api.teamup.com/{calendar_key}"
     reader_url = f"https://teamup.com/{calendar_reader_key}"
     timezone = config_env.get("CALENDAR_TIMEZONE", "Europe/London")
@@ -51,6 +62,14 @@ class LoggingConfiguration:
 class AnnouncementConfiguration:
     chat_id_value = config_env.get("ANNOUNCEMENT_CHAT_ID")
     chat_id = int(chat_id_value) if chat_id_value else None
-    interval_seconds = int(config_env.get("ANNOUNCEMENT_INTERVAL_SECONDS", "3600"))
-    first_run_seconds = int(config_env.get("ANNOUNCEMENT_FIRST_RUN_SECONDS", "60"))
+    interval_seconds = _parse_int_env(
+        "ANNOUNCEMENT_INTERVAL_SECONDS",
+        config_env.get("ANNOUNCEMENT_INTERVAL_SECONDS", "3600"),
+        min_value=1,
+    )
+    first_run_seconds = _parse_int_env(
+        "ANNOUNCEMENT_FIRST_RUN_SECONDS",
+        config_env.get("ANNOUNCEMENT_FIRST_RUN_SECONDS", "60"),
+        min_value=0,
+    )
     del chat_id_value
