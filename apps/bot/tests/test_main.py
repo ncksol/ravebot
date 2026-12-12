@@ -1452,13 +1452,35 @@ class TestCreateEventLogs:
         assert "code=secret" not in logged and "frag" not in logged
 
     @pytest.mark.parametrize(
+        ("url", "logged_url", "hidden"),
+        [
+            (
+                "https://dice.fm/event/test?code=secret#frag",
+                "https://dice.fm/event/test",
+                ("code=secret", "frag"),
+            ),
+            (
+                "https://dice.fm/event/new-year's-eve?campaign=sample#preview",
+                "https://dice.fm/event/new-year's-eve",
+                ("campaign", "sample", "preview"),
+            ),
+            (
+                "https://dice.fm/event/x?token='secret123'",
+                "https://dice.fm/event/x",
+                ("token", "secret123"),
+            ),
+        ],
+        ids=["query", "apostrophe-path", "apostrophe-query"],
+    )
+    @pytest.mark.parametrize(
         "formatter",
         [utils.LineSafeFormatter("%(levelname)s - %(message)s"), utils.JsonFormatter()],
         ids=["plain", "json"],
     )
     @pytest.mark.asyncio
-    async def test_dice_url_reaches_scraper_but_not_logs(self, formatter):
-        url = "https://dice.fm/event/test?code=secret#frag"
+    async def test_dice_url_reaches_scraper_but_not_logs(
+        self, formatter, url, logged_url, hidden
+    ):
         update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
         update.effective_user.username = "unit"
         update.effective_message.parse_entities.return_value = {object(): url}
@@ -1478,5 +1500,5 @@ class TestCreateEventLogs:
 
         assert urlopen.call_args.args[0].full_url == url
         logged = stream.getvalue()
-        assert "Retrieving the URL: https://dice.fm/event/test" in logged
-        assert "code=secret" not in logged and "frag" not in logged
+        assert f"Retrieving the URL: {logged_url}" in logged
+        assert not [part for part in hidden if part in logged]

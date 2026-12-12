@@ -5,16 +5,26 @@ from urllib.parse import urlparse, urlunparse
 
 from settings import LoggingConfiguration
 
-_LOG_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_LOG_URL = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
 _LINE_BREAKS = {
     ord(c): c.encode("unicode_escape").decode("ascii")
     for c in "\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 }
 
 
+def _redact_log_url(match: re.Match) -> str:
+    url, suffix = match.group(), ""
+    # Apostrophes are valid inside URLs, so only a closing quote that pairs with an
+    # opening quote right before the URL stays outside it.
+    start = match.start()
+    if start and match.string[start - 1] == "'" and url.endswith("'"):
+        url, suffix = url[:-1], "'"
+    return redact_url_for_log(url) + suffix
+
+
 def strip_log_urls(text: str) -> str:
     """Drop parameters, queries and fragments from URLs in log text."""
-    return _LOG_URL.sub(lambda match: redact_url_for_log(match.group()), text)
+    return _LOG_URL.sub(_redact_log_url, text)
 
 
 # Custom JSON formatter for structured logging

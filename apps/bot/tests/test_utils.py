@@ -101,6 +101,35 @@ class TestLogger:
         assert "RuntimeError: bad https://ra.co/e" in output
         assert "secret" not in output and "frag" not in output and "p=1" not in output
 
+    @pytest.mark.parametrize(
+        "formatter",
+        [utils.LineSafeFormatter("%(message)s"), utils.JsonFormatter()],
+        ids=["plain", "json"],
+    )
+    def test_formatters_strip_queries_around_apostrophes(self, formatter):
+        record = logging.LogRecord(
+            "utils",
+            logging.INFO,
+            "",
+            0,
+            "GET %s and %s from %s",
+            (
+                "https://dice.fm/event/new-year's-eve?campaign=sample#preview",
+                "https://dice.fm/event/x?token='secret123'",
+                "'https://dice.fm/event/new-year's-eve?code=secret'",
+            ),
+            None,
+        )
+
+        output = formatter.format(record)
+        if isinstance(formatter, utils.JsonFormatter):
+            output = json.loads(output)["message"]
+
+        assert output == (
+            "GET https://dice.fm/event/new-year's-eve and https://dice.fm/event/x"
+            " from 'https://dice.fm/event/new-year's-eve'"
+        )
+
 
 class TestRedactUrlForLog:
     @pytest.mark.parametrize(
