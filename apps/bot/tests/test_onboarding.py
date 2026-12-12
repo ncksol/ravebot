@@ -1201,6 +1201,33 @@ class TestIdleKick:
             success_message.format(name=get_mention(7, "First Last"))
         )
 
+    async def test_update_queued_during_lookup_defers_the_kick(self):
+        entry = make_entry(welcome=11)
+        context = idle_context(entry)
+        context.application.update_queue = asyncio.Queue()
+        calls = record_bot_calls(context)
+
+        async def lookup(**kwargs):
+            calls.append(("lookup", kwargs))
+            context.application.update_queue.put_nowait(whois_update())
+            return live(make_user(kwargs["user_id"]))
+
+        context.bot.get_chat_member.side_effect = lookup
+
+        await kick_idle(context)
+
+        assert names(calls) == ["lookup", "schedule"]
+        [deferred] = retries(calls)
+        assert deferred["when"] == 10
+        assert deferred["data"] == {
+            "generation": "g1",
+            "chat_type": ChatType.SUPERGROUP,
+            "queue_deferrals": 1,
+        }
+        context.bot.ban_chat_member.assert_not_awaited()
+        assert context.chat_data == {PENDING_KEY: {7: entry}}
+        assert onboarding._active_removals == set()
+
     @pytest.mark.parametrize(
         "status",
         [ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED],

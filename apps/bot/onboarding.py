@@ -575,6 +575,10 @@ async def _kick_idle_after_live_check(
     entry = _entry_matches(context.chat_data, user_id, job)
     if entry is None:
         return
+    # A #whois may also have been queued while the lookup was in flight.
+    removable = not _is_privileged(member) and not _is_absent(member)
+    if removable and _defer_for_queued_updates(context, job):
+        return
 
     _pending_view(context.chat_data).pop(user_id, None)
     context.user_data.pop("new_member", None)
