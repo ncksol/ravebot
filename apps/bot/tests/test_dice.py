@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import socket
 import threading
 import time
@@ -355,6 +356,28 @@ class TestDiceTransport:
         assert mock.call_count == 1
         assert error.call_args.args[0] == "Dice fetch deadline exceeded"
 
+    # A socket timeout set to the time left can beat the watchdog's timer.
+    @pytest.mark.parametrize(
+        "failure",
+        [requests.exceptions.ConnectTimeout("x"), requests.exceptions.SSLError("x")],
+        ids=["connect-timeout", "ssl-error"],
+    )
+    @patch("dice.logger.error")
+    def test_failure_at_the_deadline_is_a_missed_deadline(self, error, failure):
+        clock = FakeClock(0.0)
+
+        def get(url, **kwargs):
+            clock.now = 60.0
+            raise failure
+
+        with (
+            patch("dice.time", clock),
+            patch.object(dice._NoRedirectSession, "get", side_effect=get),
+        ):
+            assert dice.fetch_dice_event_html(DICE_URL) is None
+
+        assert error.call_args.args[0] == "Dice fetch deadline exceeded"
+
     def test_deadline_between_chunks(self):
         clock = FakeClock(0.0)
 
@@ -484,7 +507,9 @@ QUICK_HTTP10_PAGE = (
 @pytest.fixture
 def serve(monkeypatch):
     servers = []
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    # Linux and macOS read lowercase no_proxy first.
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1")
     monkeypatch.setattr(dice, "_validate_dice_url", lambda url: (url, None))
 
     def start(head, drip=b"a"):
@@ -509,7 +534,14 @@ def watchdogs(monkeypatch):
     class RecordingWatchdog(dice._Watchdog):
         def __init__(self, deadline):
             super().__init__(deadline)
+            self.handles = []
+            self.open_at_track = []
             made.append(self)
+
+        def track(self, sock):
+            self.open_at_track.append([h.fileno() != -1 for h in self.handles])
+            super().track(sock)
+            self.handles.append(self._sockets[-1])
 
     monkeypatch.setattr(dice, "_Watchdog", RecordingWatchdog)
     return made
@@ -518,8 +550,8 @@ def watchdogs(monkeypatch):
 def _assert_released(watchdogs):
     (watchdog,) = watchdogs
     assert not watchdog._timer.is_alive()
-    assert watchdog._owned
-    assert all(sock.fileno() == -1 for sock in watchdog._owned)
+    assert watchdog.handles
+    assert all(handle.fileno() == -1 for handle in watchdog.handles)
 
 
 class TestDiceWatchdog:
@@ -588,6 +620,45 @@ class TestDiceWatchdog:
         assert result == {"page": ("<p>ok</p>", server.url)}
         assert not watchdogs[0].expired
         _assert_released(watchdogs)
+
+    def test_redirect_hop_handles_are_released_before_the_next_hop(
+        self, serve, watchdogs
+    ):
+        final = serve(QUICK_PAGE, drip=b"")
+        first = serve(
+            b"HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n"
+            % final.url.encode(),
+            drip=b"",
+        )
+
+        assert dice.fetch_dice_event_html(first.url) == ("<p>ok</p>", final.url)
+        assert watchdogs[0].open_at_track == [[], [False]]
+        _assert_released(watchdogs)
+
+    @pytest.mark.parametrize("scheme", ["http", "https"])
+    def test_socket_the_watchdog_cannot_hold_is_never_used(
+        self, serve, watchdogs, monkeypatch, scheme
+    ):
+        server = serve(QUICK_PAGE, drip=b"")
+        refused = []
+
+        def dup(sock):
+            refused.append(sock)
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(socket.socket, "dup", dup)
+        with patch("dice.logger.error") as error:
+            result = dice.fetch_dice_event_html(
+                server.url.replace("http://", f"{scheme}://")
+            )
+
+        assert result is None
+        assert [sock.fileno() for sock in refused] == [-1]
+        assert error.call_args.args[0] == (
+            "Failed to retrieve Dice page: ConnectionError"
+        )
+        assert watchdogs[0].handles == []
+        assert not watchdogs[0]._timer.is_alive()
 
     def test_body_ended_by_the_watchdog_is_not_a_page(self):
         response = FakeResponse(200, chunks=[b"<html>"])

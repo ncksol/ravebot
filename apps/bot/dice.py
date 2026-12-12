@@ -68,15 +68,17 @@ class _Watchdog:
     descriptor the watchdog owns. Shutting that down ends the connection under
     every layer built on it: a proxy CONNECT, TLS (which detaches the original
     socket object) and a body http.client has handed to the response (which
-    clears conn.sock). DNS lookup and the TCP connect come before there is a
-    socket to shut down; the connect timeout bounds them per address, and
-    process_dice_event's wait_for bounds the handler regardless.
+    clears conn.sock). A socket that can't be duplicated is closed unused.
+
+    DNS lookup (getaddrinfo) and the TCP connect come before there is a socket
+    to shut down. No socket timeout bounds DNS, and the connect timeout bounds
+    only the TCP connect to each address; process_dice_event's wait_for bounds
+    the handler regardless.
     """
 
     def __init__(self, deadline: float):
         self._lock = threading.Lock()
         self._sockets: list[socket.socket] = []
-        self._owned: list[socket.socket] = []
         self.expired = False
         self._timer = threading.Timer(
             max(0.0, deadline - time.monotonic()), self._expire
@@ -84,26 +86,29 @@ class _Watchdog:
         self._timer.daemon = True
 
     def track(self, sock: socket.socket) -> None:
-        try:
-            handle, owned = sock.dup(), True
-        except OSError:
-            # Out of descriptors: the object itself still works until TLS
-            # detaches it.
-            handle, owned = sock, False
+        # Raises OSError, e.g. when out of descriptors: the original object is
+        # no substitute, as TLS detaches it.
+        handle = sock.dup()
         with self._lock:
             self._sockets.append(handle)
-            if owned:
-                self._owned.append(handle)
-            expired = self.expired
-        if expired:
-            _shutdown_socket(handle)
+            if self.expired:
+                _shutdown_socket(handle)
+
+    def release(self) -> None:
+        """Closes the handles on connections that are no longer in use."""
+        with self._lock:
+            for sock in self._sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self._sockets.clear()
 
     def _expire(self) -> None:
         with self._lock:
             self.expired = True
-            sockets = list(self._sockets)
-        for sock in sockets:
-            _shutdown_socket(sock)
+            for sock in self._sockets:
+                _shutdown_socket(sock)
 
     def watch(self, pool) -> None:
         base = pool.ConnectionCls
@@ -117,7 +122,12 @@ class _Watchdog:
             def _new_conn(self):
                 # Runs before any proxy tunnel or TLS handshake.
                 sock = super()._new_conn()
-                watchdog.track(sock)
+                try:
+                    watchdog.track(sock)
+                except OSError:
+                    # Never use a socket the watchdog can't cut off.
+                    sock.close()
+                    raise
                 return sock
 
         pool.ConnectionCls = WatchedConnection
@@ -129,8 +139,7 @@ class _Watchdog:
     def __exit__(self, *exc_info) -> None:
         self._timer.cancel()
         self._timer.join()
-        for sock in self._owned:
-            sock.close()
+        self.release()
 
 
 class _WithoutContentType:
@@ -194,6 +203,11 @@ def _decode_body(response, body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+def _past_deadline(watchdog: _Watchdog, deadline: float) -> bool:
+    # A socket timeout set to the time left can beat the watchdog's timer.
+    return watchdog.expired or time.monotonic() >= deadline
+
+
 def _read_body(response, deadline: float, watchdog: _Watchdog) -> bytes | None:
     body = bytearray()
     for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
@@ -201,11 +215,11 @@ def _read_body(response, deadline: float, watchdog: _Watchdog) -> bytes | None:
         if len(body) > MAX_RESPONSE_BYTES:
             logger.error("Dice page exceeds the size limit")
             return None
-        if watchdog.expired or time.monotonic() > deadline:
+        if _past_deadline(watchdog, deadline):
             logger.error("Dice fetch deadline exceeded")
             return None
     # The watchdog's shutdown reads as a normal end of a close-delimited body.
-    if watchdog.expired or time.monotonic() > deadline:
+    if _past_deadline(watchdog, deadline):
         logger.error("Dice fetch deadline exceeded")
         return None
     return bytes(body)
@@ -222,7 +236,12 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
         adapter = _WatchedAdapter(watchdog)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
-        for _ in range(MAX_REDIRECTS + 1):
+        for hop in range(MAX_REDIRECTS + 1):
+            if hop:
+                # The last hop's response is closed. Empty the pool so every
+                # later socket is new and tracked, then free the old handles.
+                adapter.close()
+                watchdog.release()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 logger.error("Dice fetch deadline exceeded")
@@ -268,14 +287,14 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
                         return None
                     return _decode_body(response, body), current
             except requests.exceptions.RequestException as e:
-                if watchdog.expired:
+                if _past_deadline(watchdog, deadline):
                     logger.error("Dice fetch deadline exceeded")
                 else:
                     logger.error(f"Failed to retrieve Dice page: {type(e).__name__}")
                 return None
             except OSError:
                 # A socket shut down by the watchdog can surface unwrapped.
-                if not watchdog.expired:
+                if not _past_deadline(watchdog, deadline):
                     raise
                 logger.error("Dice fetch deadline exceeded")
                 return None
