@@ -76,7 +76,7 @@ class KnownMember(TypedDict):
 class Resolved(NamedTuple):
     user_id: int
     name: str
-    via_username: str | None
+    via_usernames: tuple[str, ...] = ()
 
 
 class Failure(enum.Enum):
@@ -315,7 +315,7 @@ def _resolve_unique(ids: list[int], name, req: str) -> Resolved | Failure:
         return Failure.NOT_FOUND
     if len(distinct) > 1:
         return Failure.AMBIGUOUS
-    return Resolved(distinct[0], name(distinct[0]), req)
+    return Resolved(distinct[0], name(distinct[0]), (req,))
 
 
 def _resolve_username(chat_data: dict, handle: str) -> Resolved | Failure:
@@ -325,7 +325,8 @@ def _resolve_username(chat_data: dict, handle: str) -> Resolved | Failure:
     record = known.get(req) if isinstance(known, dict) else None
     if isinstance(record, dict) and _is_int(record.get("user_id")):
         name = record.get("name")
-        return Resolved(record["user_id"], name if isinstance(name, str) else "", req)
+        name = name if isinstance(name, str) else ""
+        return Resolved(record["user_id"], name, (req,))
 
     pending = _pending_view(chat_data)
     pending_ids = [
@@ -366,7 +367,7 @@ def _resolve_reply(
         humans = [member for member in reply.new_chat_members if not member.is_bot]
         if len(humans) != 1:
             return Failure.NOT_FOUND
-        return Resolved(humans[0].id, _user_name(humans[0]), None)
+        return Resolved(humans[0].id, _user_name(humans[0]))
     sender = reply.from_user
     if sender.id == context.bot.id:
         for user_id, entry in _pending_view(context.chat_data).items():
@@ -374,11 +375,11 @@ def _resolve_reply(
                 entry.get("welcome_msg_id"),
                 entry.get("warn_msg_id"),
             ):
-                return Resolved(user_id, entry.get("name", ""), None)
-        return Resolved(sender.id, _user_name(sender), None)
+                return Resolved(user_id, entry.get("name", ""))
+        return Resolved(sender.id, _user_name(sender))
     if sender.is_bot:
         return Failure.NOT_FOUND
-    return Resolved(sender.id, _user_name(sender), None)
+    return Resolved(sender.id, _user_name(sender))
 
 
 def _command_arguments(message: Message) -> str:
@@ -401,7 +402,7 @@ def _resolve_mentions(
             results.append(_resolve_username(context.chat_data, value))
         elif mention.user is not None:
             user = mention.user
-            results.append(Resolved(user.id, _user_name(user), None))
+            results.append(Resolved(user.id, _user_name(user)))
     return results
 
 
@@ -423,7 +424,9 @@ def _resolve_target_user(
         return Failure.NOT_FOUND
     if len({target.user_id for target in mentioned}) > 1:
         return Failure.AMBIGUOUS
-    target = mentioned[0]
+    # Every handle the admin typed must be live-checked, not just the first.
+    handles = dict.fromkeys(h for target in mentioned for h in target.via_usernames)
+    target = mentioned[0]._replace(via_usernames=tuple(handles))
     replied = _resolve_reply(message.reply_to_message, context)
     if isinstance(replied, Resolved) and replied.user_id != target.user_id:
         return Failure.AMBIGUOUS
@@ -847,10 +850,12 @@ async def _kick_after_live_check(
         await _reply_text(message, kick_forbidden_target_message)
         return
     live_username = (member.user.username or "").lower()
-    if target.via_username is not None and live_username != target.via_username:
-        _evict_stale_handle(
-            context.chat_data, target.via_username, user_id, member.user.username
-        )
+    stale = [handle for handle in target.via_usernames if handle != live_username]
+    if stale:
+        for handle in stale:
+            _evict_stale_handle(
+                context.chat_data, handle, user_id, member.user.username
+            )
         await _reply_text(message, kick_stale_username_message)
         return
 

@@ -569,7 +569,7 @@ class TestResolveTarget:
         target = make_user(30, "Zoë", "Mentioned")
         update = command_update("/kick 🙂 Zoë", text_mentions=[("Zoë", target)])
 
-        assert self.resolve(update) == Resolved(30, "Zoë Mentioned", None)
+        assert self.resolve(update) == Resolved(30, "Zoë Mentioned")
 
     def test_mixed_case_handle_resolves(self):
         update = command_update("/kick 🎉 @GuEsT", mentions=["@GuEsT"])
@@ -578,7 +578,7 @@ class TestResolveTarget:
             update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
         )
 
-        assert result == Resolved(7, "G", "guest")
+        assert result == Resolved(7, "G", ("guest",))
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -603,7 +603,7 @@ class TestResolveTarget:
     def test_bare_command_falls_back_to_reply(self, text):
         update = command_update(text, reply=self.reply_from(MEMBER_A))
 
-        assert self.resolve(update) == Resolved(20, "Alice A", None)
+        assert self.resolve(update) == Resolved(20, "Alice A")
 
     @pytest.mark.parametrize(
         "kwargs, expected",
@@ -636,7 +636,7 @@ class TestResolveTarget:
             ),
             (
                 dict(text="/kick @guest @GUEST", mentions=["@guest", "@GUEST"]),
-                Resolved(7, "G", "guest"),
+                Resolved(7, "G", ("guest",)),
             ),
             (
                 dict(
@@ -644,7 +644,7 @@ class TestResolveTarget:
                     mentions=["@guest"],
                     text_mentions=[("First", GUEST)],
                 ),
-                Resolved(7, "G", "guest"),
+                Resolved(7, "G", ("guest",)),
             ),
         ],
         ids=[
@@ -661,6 +661,42 @@ class TestResolveTarget:
             KNOWN_MEMBERS_KEY: {
                 "guest": {"user_id": 7, "name": "G"},
                 "alice": {"user_id": 20, "name": "Alice A"},
+            }
+        }
+
+        assert self.resolve(command_update(**kwargs), chat_data) == expected
+
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            (
+                dict(
+                    text="/kick Alice @oldname",
+                    text_mentions=[("Alice", MEMBER_A)],
+                    mentions=["@oldname"],
+                ),
+                Resolved(20, "Alice A", ("oldname",)),
+            ),
+            (
+                dict(
+                    text="/kick @oldname Alice",
+                    mentions=["@oldname"],
+                    text_mentions=[("Alice", MEMBER_A)],
+                ),
+                Resolved(20, "Old Alice", ("oldname",)),
+            ),
+            (
+                dict(text="/kick @alice @OldName", mentions=["@alice", "@OldName"]),
+                Resolved(20, "Alice A", ("alice", "oldname")),
+            ),
+        ],
+        ids=["text-mention-then-handle", "handle-then-text-mention", "two-handles"],
+    )
+    def test_every_handle_naming_one_user_is_kept(self, kwargs, expected):
+        chat_data = {
+            KNOWN_MEMBERS_KEY: {
+                "alice": {"user_id": 20, "name": "Alice A"},
+                "oldname": {"user_id": 20, "name": "Old Alice"},
             }
         }
 
@@ -711,7 +747,7 @@ class TestResolveTarget:
             update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
         )
 
-        assert result == Resolved(7, "G", "guest")
+        assert result == Resolved(7, "G", ("guest",))
 
     def test_index_beats_pending_beats_legacy(self):
         update = command_update("/kick @guest", mentions=["@guest"])
@@ -721,20 +757,20 @@ class TestResolveTarget:
             "@guest": 9,
         }
 
-        assert self.resolve(update, chat_data) == Resolved(7, "Indexed", "guest")
+        assert self.resolve(update, chat_data) == Resolved(7, "Indexed", ("guest",))
 
         del chat_data[KNOWN_MEMBERS_KEY]
-        assert self.resolve(update, chat_data) == Resolved(8, "Pending", "guest")
+        assert self.resolve(update, chat_data) == Resolved(8, "Pending", ("guest",))
 
         del chat_data[PENDING_KEY]
-        assert self.resolve(update, chat_data) == Resolved(9, "@guest", "guest")
+        assert self.resolve(update, chat_data) == Resolved(9, "@guest", ("guest",))
 
     def test_duplicate_legacy_keys_for_one_user_resolve(self):
         update = command_update("/kick @guest", mentions=["@guest"])
 
         result = self.resolve(update, {"@Guest": 7, "@guest": 7})
 
-        assert result == Resolved(7, "@guest", "guest")
+        assert result == Resolved(7, "@guest", ("guest",))
 
     def test_conflicting_legacy_keys_are_ambiguous(self):
         update = command_update("/kick @guest", mentions=["@guest"])
@@ -776,12 +812,12 @@ class TestResolveTarget:
         result = self.resolve(update, chat_data)
 
         assert result is expected_failure
-        assert result != Resolved(MEMBER_A.id, "Alice A", None)
+        assert result != Resolved(MEMBER_A.id, "Alice A")
 
     def test_reply_to_ordinary_member(self):
         update = command_update("/kick", reply=self.reply_from(MEMBER_A))
 
-        assert self.resolve(update) == Resolved(20, "Alice A", None)
+        assert self.resolve(update) == Resolved(20, "Alice A")
 
     def test_reply_to_join_with_one_human_targets_joiner_not_inviter(self):
         join = make_message(
@@ -791,7 +827,7 @@ class TestResolveTarget:
         )
         update = command_update("/kick", reply=join)
 
-        assert self.resolve(update) == Resolved(7, "First Last", None)
+        assert self.resolve(update) == Resolved(7, "First Last")
 
     @pytest.mark.parametrize(
         "members",
@@ -815,7 +851,7 @@ class TestResolveTarget:
 
         result = self.resolve(update, {PENDING_KEY: {7: entry}})
 
-        assert result == Resolved(7, "Pending Person", None)
+        assert result == Resolved(7, "Pending Person")
 
     def test_reply_to_unrelated_own_message_returns_bot(self):
         entry = make_entry(welcome=201, warn=202)
@@ -823,7 +859,7 @@ class TestResolveTarget:
 
         result = self.resolve(update, {PENDING_KEY: {7: entry}})
 
-        assert result == Resolved(BOT_ID, "Rave", None)
+        assert result == Resolved(BOT_ID, "Rave")
 
     @pytest.mark.parametrize(
         "reply",
@@ -879,7 +915,7 @@ class TestResolveTarget:
             "/kick", reply=reply, message_thread_id=150, is_topic_message=True
         )
 
-        assert self.resolve(update) == Resolved(20, "Alice A", None)
+        assert self.resolve(update) == Resolved(20, "Alice A")
 
     def test_nameless_pending_entry_resolves_with_empty_name(self):
         entry = make_entry(username="Guest", welcome=200)
@@ -888,15 +924,15 @@ class TestResolveTarget:
         by_handle = command_update("/kick @guest", mentions=["@guest"])
         by_reply = command_update("/kick", reply=self.reply_from(BOT_USER, 200))
 
-        assert self.resolve(by_handle, chat_data) == Resolved(7, "", "guest")
-        assert self.resolve(by_reply, chat_data) == Resolved(7, "", None)
+        assert self.resolve(by_handle, chat_data) == Resolved(7, "", ("guest",))
+        assert self.resolve(by_reply, chat_data) == Resolved(7, "")
 
     @pytest.mark.parametrize("record", [{"user_id": 7}, {"user_id": 7, "name": None}])
     def test_nameless_known_record_resolves_with_empty_name(self, record):
         chat_data = {KNOWN_MEMBERS_KEY: {"guest": record}}
         update = command_update("/kick @guest", mentions=["@guest"])
 
-        assert self.resolve(update, chat_data) == Resolved(7, "", "guest")
+        assert self.resolve(update, chat_data) == Resolved(7, "", ("guest",))
 
 
 def live(user, status=ChatMemberStatus.MEMBER, is_member=True):
@@ -2082,7 +2118,7 @@ class TestDeparture:
         assert context.user_data == {"new_member": True}
         assert _resolve_target_user(
             command_update("/kick @guest", mentions=["@guest"]), context
-        ) == Resolved(7, "@guest", "guest")
+        ) == Resolved(7, "@guest", ("guest",))
 
 
 @pytest.fixture
@@ -2304,7 +2340,7 @@ class TestGuestlist:
 
         assert _resolve_target_user(
             command_update("/kick @guest", mentions=["@guest"]), context
-        ) == Resolved(7, "@guest", "guest")
+        ) == Resolved(7, "@guest", ("guest",))
 
     async def test_recordless_live_job_is_guestlisted(self, admin, replies):
         context = make_context({"welcome_7": 11, "warn_7": 12, "7": "First Last"})
@@ -2382,6 +2418,9 @@ KICK_TARGETS = {
     "reply": dict(text="/kick", reply=GUEST_POST),
     "text_mention": dict(text="/kick Guest", text_mentions=[("Guest", GUEST)]),
     "mixed_case_handle": dict(text="/kick @GuEsT", mentions=["@GuEsT"]),
+    "same_handle_twice": dict(
+        text="/kick @guest @GUEST", mentions=["@guest", "@GUEST"]
+    ),
     "handle_matching_reply": dict(
         text="/kick @GuEsT", mentions=["@GuEsT"], reply=GUEST_POST
     ),
@@ -2725,6 +2764,44 @@ class TestManualKick:
 
         assert context.chat_data[PENDING_KEY] == {}
         replies.html.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(
+                text="/kick Alice @oldname",
+                text_mentions=[("Alice", MEMBER_A)],
+                mentions=["@oldname"],
+            ),
+            dict(
+                text="/kick @oldname Alice",
+                mentions=["@oldname"],
+                text_mentions=[("Alice", MEMBER_A)],
+            ),
+            dict(text="/kick @alice @oldname", mentions=["@alice", "@oldname"]),
+        ],
+        ids=["text-mention-then-handle", "handle-then-text-mention", "two-handles"],
+    )
+    async def test_every_named_handle_must_match_live_username(
+        self, admin, replies, kwargs
+    ):
+        context, calls = kick_context(
+            {
+                KNOWN_MEMBERS_KEY: {
+                    "alice": dict(ALICE_RECORD),
+                    "oldname": {"user_id": 20, "name": "Alice A"},
+                },
+                "@OldName": 20,
+            },
+            members=[live(MEMBER_A)],
+        )
+
+        await kick_command(admin_command(**kwargs), context)
+
+        replies.text.assert_awaited_once_with(kick_stale_username_message)
+        assert names(calls) == ["lookup"]
+        assert context.chat_data == {KNOWN_MEMBERS_KEY: {"alice": ALICE_RECORD}}
+        assert onboarding._active_removals == set()
 
     @pytest.mark.parametrize("failing", ["lookup", "ban"])
     @pytest.mark.parametrize("error", [Forbidden("no rights"), TimedOut()])
