@@ -1,3 +1,4 @@
+import asyncio
 import urllib.request
 import json
 from bs4 import BeautifulSoup
@@ -45,11 +46,11 @@ def get_dice_event_id(url) -> str:
 
 
 async def process_dice_event(url: str) -> Event:
-    event_id = get_dice_event_id(url)
+    event_id = await asyncio.to_thread(get_dice_event_id, url)
     if event_id is None:
         return
 
-    event_data = get_event_details(event_id)
+    event_data = await asyncio.to_thread(get_event_details, event_id)
     if event_data is None:
         return
 
