@@ -1,5 +1,7 @@
 import asyncio
+import socket
 import threading
+import time
 
 import pytest
 import requests
@@ -360,6 +362,112 @@ class TestDiceTransport:
         response.raw.stream.assert_not_called()
 
 
+class _DripServer:
+    """Answers each request with `head`, then one more byte every 50 ms."""
+
+    def __init__(self, head, drip=b"a"):
+        self.head, self.drip = head, drip
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.05)
+        port = self.listener.getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}/event/slow?code=secret"
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    conn.recv(65536)
+                    conn.sendall(self.head)
+                    while self.drip and not self.stop.wait(0.05):
+                        conn.sendall(self.drip)
+                except OSError:
+                    pass
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(5)
+        self.listener.close()
+
+
+SLOW_HEADER = b"HTTP/1.1 200 OK\r\nX-Slow: "
+SLOW_BODY = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+    b"Content-Length: 1000000\r\n\r\n<html>"
+)
+QUICK_PAGE = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+    b"Content-Length: 9\r\nConnection: close\r\n\r\n<p>ok</p>"
+)
+
+
+def _timer_threads():
+    return [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
+
+
+class TestDiceWatchdog:
+    @pytest.fixture
+    def serve(self, monkeypatch):
+        servers = []
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setattr(dice, "FETCH_DEADLINE_SECONDS", 0.5)
+        monkeypatch.setattr(dice, "_validate_dice_url", lambda url: (url, None))
+
+        def start(head, drip=b"a"):
+            server = _DripServer(head, drip)
+            servers.append(server)
+            return server
+
+        yield start
+        for server in servers:
+            server.close()
+
+    @staticmethod
+    def _fetch_in_thread(url):
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.update(page=dice.fetch_dice_event_html(url)),
+            daemon=True,
+        )
+        started = time.monotonic()
+        worker.start()
+        worker.join(5)
+        return worker, result, time.monotonic() - started
+
+    @pytest.mark.parametrize(
+        "head", [SLOW_HEADER, SLOW_BODY], ids=["slow-header", "slow-body"]
+    )
+    def test_dripping_response_is_cut_off_at_the_deadline(self, serve, head):
+        server = serve(head)
+
+        with patch("dice.logger.error") as error:
+            worker, result, elapsed = self._fetch_in_thread(server.url)
+            assert not worker.is_alive()
+
+        assert result == {"page": None}
+        assert 0.4 <= elapsed < 2.5
+        assert error.call_args.args[0] == "Dice fetch deadline exceeded"
+        assert "secret" not in str(error.call_args_list)
+        assert _timer_threads() == []
+
+    def test_quick_page_is_unaffected_and_timer_cancelled(self, serve):
+        server = serve(QUICK_PAGE, drip=b"")
+
+        worker, result, elapsed = self._fetch_in_thread(server.url)
+
+        assert not worker.is_alive()
+        assert result == {"page": ("<p>ok</p>", server.url)}
+        assert elapsed < 0.4
+        assert _timer_threads() == []
+
+
 DROP = object()
 PAGE_URL = "https://www.dice.fm/event/slug;p?code=x#s"
 
@@ -607,6 +715,31 @@ class TestProcessDiceEvent:
 
         spy.assert_awaited_once_with(dice._fetch_and_parse_dice_event, DICE_URL)
         assert event.title == "Night"
+
+    @pytest.mark.asyncio
+    async def test_caller_stops_waiting_at_the_deadline(self):
+        release = threading.Event()
+
+        def stuck(url):
+            release.wait(5)
+            return MagicMock()
+
+        try:
+            with (
+                patch.object(dice, "FETCH_DEADLINE_SECONDS", 0.2),
+                patch("dice._fetch_and_parse_dice_event", side_effect=stuck),
+                patch("dice.logger.warning") as warning,
+            ):
+                started = time.monotonic()
+                event = await process_dice_event(DICE_URL + "?code=secret")
+                elapsed = time.monotonic() - started
+        finally:
+            release.set()
+
+        assert event is None
+        assert 0.15 <= elapsed < 1.0
+        assert warning.call_args.args[0] == "Dice event processing timed out"
+        assert "secret" not in str(warning.call_args_list)
 
     @pytest.mark.asyncio
     async def test_fetch_and_parse_allow_heartbeat(self):

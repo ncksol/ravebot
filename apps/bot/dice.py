@@ -1,6 +1,8 @@
 import asyncio
 import datetime
 import json
+import socket
+import threading
 import time
 from collections.abc import Iterator
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -8,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 from settings import CalendarConfiguration
 from utils import (
@@ -44,6 +47,82 @@ class _NoRedirectSession(requests.Session):
         self, *args, **kwargs
     ) -> Iterator[requests.Response | requests.PreparedRequest]:
         return iter(())
+
+
+def _shutdown_socket(conn) -> None:
+    sock = getattr(conn, "sock", None)
+    if not isinstance(sock, socket.socket):
+        return
+    try:
+        # The base-class shutdown leaves any TLS state to the reading thread.
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class _Watchdog:
+    """Shuts down a fetch's sockets when its wall-clock deadline passes.
+
+    requests' read timeout only bounds each recv, so a server that drips one
+    byte at a time could otherwise hold the worker thread indefinitely.
+    """
+
+    def __init__(self, deadline: float):
+        self._lock = threading.Lock()
+        self._connections: list = []
+        self.expired = False
+        self._timer = threading.Timer(
+            max(0.0, deadline - time.monotonic()), self._expire
+        )
+        self._timer.daemon = True
+
+    def track(self, conn) -> None:
+        with self._lock:
+            self._connections.append(conn)
+            expired = self.expired
+        if expired:
+            _shutdown_socket(conn)
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            connections = list(self._connections)
+        for conn in connections:
+            _shutdown_socket(conn)
+
+    def watch(self, pool) -> None:
+        base = pool.ConnectionCls
+        if getattr(base, "_dice_watchdog", None) is self:
+            return
+        watchdog = self
+
+        class WatchedConnection(base):
+            _dice_watchdog = watchdog
+
+            def connect(self):
+                super().connect()
+                watchdog.track(self)
+
+        pool.ConnectionCls = WatchedConnection
+
+    def __enter__(self) -> "_Watchdog":
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._timer.cancel()
+        self._timer.join()
+
+
+class _WatchedAdapter(HTTPAdapter):
+    def __init__(self, watchdog: _Watchdog):
+        self._watchdog = watchdog
+        super().__init__()
+
+    def get_connection_with_tls_context(self, *args, **kwargs):
+        pool = super().get_connection_with_tls_context(*args, **kwargs)
+        self._watchdog.watch(pool)
+        return pool
 
 
 def _validate_dice_url(url: object) -> tuple[str | None, str | None]:
@@ -94,7 +173,10 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
         return None
 
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
-    with _NoRedirectSession() as session:
+    with _Watchdog(deadline) as watchdog, _NoRedirectSession() as session:
+        adapter = _WatchedAdapter(watchdog)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
         for _ in range(MAX_REDIRECTS + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -136,7 +218,16 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
                         return None
                     return _decode_body(response, body), current
             except requests.exceptions.RequestException as e:
-                logger.error(f"Failed to retrieve Dice page: {type(e).__name__}")
+                if watchdog.expired:
+                    logger.error("Dice fetch deadline exceeded")
+                else:
+                    logger.error(f"Failed to retrieve Dice page: {type(e).__name__}")
+                return None
+            except OSError:
+                # A socket shut down by the watchdog can surface unwrapped.
+                if not watchdog.expired:
+                    raise
+                logger.error("Dice fetch deadline exceeded")
                 return None
 
     logger.error("Too many Dice redirects")
@@ -246,4 +337,12 @@ def _fetch_and_parse_dice_event(url: str) -> Event | None:
 
 
 async def process_dice_event(url: str) -> Event | None:
-    return await asyncio.to_thread(_fetch_and_parse_dice_event, url)
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_fetch_and_parse_dice_event, url),
+            timeout=FETCH_DEADLINE_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        # The worker's own watchdog ends the request; stop waiting for it here.
+        logger.warning("Dice event processing timed out")
+        return None
