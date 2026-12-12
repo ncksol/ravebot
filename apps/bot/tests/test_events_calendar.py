@@ -42,6 +42,17 @@ def synthetic_keys():
         yield
 
 
+@pytest.fixture
+def newline_keys():
+    with patch.multiple(
+        "events_calendar.CalendarConfiguration",
+        calendar_key="cal-secret-long\n",
+        api_key="api-secret\n",
+        calendar_reader_key="public-reader",
+    ):
+        yield
+
+
 def _rendered(mock_log):
     return "\n".join(
         logging.LogRecord(
@@ -56,6 +67,13 @@ def _assert_redacted(mock_log):
     assert "[REDACTED]" in logged
     assert "unit-key" not in logged
     assert "[REDACTED]-long" not in logged
+
+
+def _assert_newline_keys_redacted(mock_log):
+    logged = _rendered(mock_log)
+    assert "[REDACTED]" in logged
+    assert "api-secret" not in logged
+    assert "cal-secret" not in logged
 
 
 def _sample_event():
@@ -92,6 +110,72 @@ class TestRedactSecrets:
             result = _redact_secrets("unit-key-long unit-key public-reader")
 
         assert result == "[REDACTED] [REDACTED] public-reader"
+
+    @pytest.mark.parametrize(
+        "shown",
+        [
+            "cal secret\n",
+            "cal secret",
+            "cal%20secret%0A",
+            "cal%20secret",
+            "cal+secret%0A",
+            "cal secret\\n",
+        ],
+    )
+    def test_redacts_key_representations(self, shown):
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration",
+            calendar_key="cal secret\n",
+            api_key=None,
+        ):
+            assert _redact_secrets(f"<{shown}>") == "<[REDACTED]>"
+
+
+class TestNewlineKeyRedaction:
+    @pytest.mark.parametrize(
+        ("call", "failed"),
+        [
+            pytest.param(get_events, None, id="get_events"),
+            pytest.param(lambda: search_event(_sample_event()), None, id="search"),
+            pytest.param(
+                lambda: create_calendar_event(_sample_event()), False, id="create"
+            ),
+        ],
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.post")
+    @patch("events_calendar.requests.get")
+    def test_api_key_header_error(
+        self, mock_get, mock_post, mock_error, call, failed, newline_keys
+    ):
+        error = ValueError("Invalid header value b'api-secret\\n'")
+        mock_get.side_effect = error
+        mock_post.side_effect = error
+
+        assert call() is failed
+        _assert_newline_keys_redacted(mock_error)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(get_events, id="get_events"),
+            pytest.param(lambda: search_event(_sample_event()), id="search"),
+        ],
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_calendar_key_percent_encoded_url(
+        self, mock_get, mock_error, call, newline_keys
+    ):
+        mock_get.return_value.raise_for_status.side_effect = (
+            requests.exceptions.HTTPError(
+                "404 Client Error: Not Found for url: "
+                "https://api.teamup.com/cal-secret-long%0A/events"
+            )
+        )
+
+        assert call() is None
+        _assert_newline_keys_redacted(mock_error)
 
 
 class TestParseEvent:

@@ -9,10 +9,27 @@ from models import Event
 from settings import CalendarConfiguration
 
 
+def _secret_variants(secret: object) -> "set[str]":
+    """Return the forms a credential can take in exception and URL text."""
+    if not isinstance(secret, str) or not secret:
+        return set()
+    stripped = secret.strip()
+    return {
+        secret,
+        stripped,
+        urllib.parse.quote(secret, safe=""),
+        urllib.parse.quote(stripped, safe=""),
+        urllib.parse.quote_plus(secret),
+        repr(secret)[1:-1],
+        secret.encode("unicode_escape").decode("ascii"),
+    }
+
+
 def _redact_secrets(text: object) -> str:
     """Mask Teamup credentials in a diagnostic before it is logged."""
     text = str(text)
-    secrets = {CalendarConfiguration.calendar_key, CalendarConfiguration.api_key}
+    secrets = _secret_variants(CalendarConfiguration.calendar_key)
+    secrets |= _secret_variants(CalendarConfiguration.api_key)
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
     return text
@@ -209,7 +226,7 @@ def create_calendar_event(event: Event) -> bool:
             logger.error(_redact_secrets(f"Failed to create event: {r.text}"))
             return False
         return True
-    except requests.exceptions.RequestException as e:
+    except (requests.exceptions.RequestException, ValueError) as e:
         logger.error(_redact_secrets(f"Failed to create event (network error): {e}"))
         return False
 
