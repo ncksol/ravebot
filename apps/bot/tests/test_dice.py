@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch, MagicMock
 import json
 
 import dice
+import events_calendar
 from dice import process_dice_event
 
 DICE_URL = "https://dice.fm/event/test"
@@ -621,10 +622,11 @@ class TestParseDiceJsonLd:
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
-            ("2026-12-12T23:00:00Z", "2026-12-12T23:00:00"),
-            ("2026-07-12T23:00:00+00:00", "2026-07-13T00:00:00"),
-            ("2026-07-12T23:00:00+0000", "2026-07-13T00:00:00"),
-            ("2026-07-12T22:00:00.123456Z", "2026-07-12T23:00:00"),
+            ("2026-12-12T23:00:00Z", "2026-12-12T23:00:00+00:00"),
+            ("2026-07-12T23:00:00+00:00", "2026-07-13T00:00:00+01:00"),
+            ("2026-07-12T23:00:00+0000", "2026-07-13T00:00:00+01:00"),
+            ("2026-07-12T22:00:00.123456Z", "2026-07-12T23:00:00+01:00"),
+            ("2026-07-12T20:00:00-02:00", "2026-07-12T23:00:00+01:00"),
             ("2026-07-12T23:00:00", "2026-07-12T23:00:00"),
         ],
     )
@@ -635,6 +637,26 @@ class TestParseDiceJsonLd:
         event = _parse(_ld_event(**{field: value}))
 
         assert getattr(event, attribute) == expected
+
+    @patch("events_calendar.requests.post")
+    @patch("events_calendar.requests.get")
+    def test_fall_back_night_reaches_teamup_unambiguous(self, get, post):
+        event = _parse(
+            _ld_event(startDate="2026-10-25T00:45:00Z", endDate="2026-10-25T01:15:00Z")
+        )
+        get.return_value.json.return_value = {"events": []}
+        post.return_value.status_code = 201
+
+        assert events_calendar.search_event(event).status == "not_found"
+        assert events_calendar.create_calendar_event(event) is True
+
+        assert "startDate=2026-10-25&" in get.call_args.args[0]
+        payload = post.call_args.kwargs["json"]
+        assert (payload["start_dt"], payload["end_dt"], payload["tz"]) == (
+            "2026-10-25T01:45:00+01:00",
+            "2026-10-25T01:15:00+00:00",
+            "Europe/London",
+        )
 
     @pytest.mark.parametrize("zone", ["Not/AZone", "../etc", ""])
     @pytest.mark.parametrize(
@@ -677,7 +699,7 @@ class TestProcessDiceEvent:
 
         assert (event.title, event.start_time, event.url) == (
             "Night",
-            "2026-07-13T00:00:00",
+            "2026-07-13T00:00:00+01:00",
             "https://dice.fm/event/night",
         )
         assert _requested(get) == [
@@ -788,6 +810,6 @@ class TestProcessDiceEvent:
         assert tids["fetch"] == tids["parse"] != loop_tid
         assert (event.title, event.start_time, event.url) == (
             "Night",
-            "2026-07-13T00:00:00",
+            "2026-07-13T00:00:00+01:00",
             "https://dice.fm/event/night",
         )

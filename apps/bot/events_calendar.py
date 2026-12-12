@@ -190,6 +190,20 @@ def get_events() -> "list[Event] | None":
     return events
 
 
+EVENT_TIME_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z")
+
+
+def _local_date(start_time: str) -> str:
+    """Return the wall-clock date of a local event time, with or without offset."""
+    for time_format in EVENT_TIME_FORMATS:
+        try:
+            parsed = datetime.datetime.strptime(start_time, time_format)
+        except ValueError:
+            continue
+        return parsed.strftime("%Y-%m-%d")
+    raise ValueError("Unrecognised event start time")
+
+
 class EventSearchResult(NamedTuple):
     status: Literal["found", "not_found", "error"]
     url: str | None = None
@@ -200,9 +214,7 @@ def search_event(event: Event) -> EventSearchResult:
     headers = {"TeamUp-Token": api_key, "Content-Type": "application/json"}
 
     try:
-        start_date = datetime.datetime.strptime(
-            event.start_time, "%Y-%m-%dT%H:%M:%S"
-        ).strftime("%Y-%m-%d")
+        start_date = _local_date(event.start_time)
     except (TypeError, ValueError) as e:
         logger.error(
             f"Invalid event start time for duplicate search: {type(e).__name__}"

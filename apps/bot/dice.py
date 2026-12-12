@@ -264,7 +264,8 @@ def _calendar_time(value: str, tz: ZoneInfo) -> str | None:
     try:
         dt = datetime.datetime.fromisoformat(value)
         if dt.tzinfo is not None and dt.utcoffset() is not None:
-            dt = dt.astimezone(tz)
+            # Keep the offset: wall times repeat when the clocks go back.
+            return dt.astimezone(tz).isoformat(timespec="seconds")
     except (ValueError, OverflowError):
         return None
     return dt.strftime(EVENT_TIME_FORMAT)

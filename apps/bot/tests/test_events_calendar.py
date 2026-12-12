@@ -681,7 +681,27 @@ class TestSearchEvent:
         assert search_event(_sample_event()) == SEARCH_ERROR
         assert "Calendar search returned no valid events" in _rendered(mock_error)
 
-    @pytest.mark.parametrize("start_time", ["bad", None])
+    @pytest.mark.parametrize(
+        ("start_time", "date"),
+        [
+            ("2024-01-15T20:00:00", "2024-01-15"),
+            ("2026-10-25T01:45:00+01:00", "2026-10-25"),
+            ("2026-10-25T23:30:00-05:00", "2026-10-25"),
+            ("2026-10-25T00:30:00+00:00", "2026-10-25"),
+        ],
+    )
+    @patch("events_calendar.requests.get")
+    def test_searches_from_the_local_start_date(self, mock_get, start_time, date):
+        event = _sample_event()
+        event.start_time = start_time
+        mock_get.return_value.json.return_value = {"events": []}
+
+        assert search_event(event).status == "not_found"
+        assert f"startDate={date}&" in mock_get.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        "start_time", ["bad", None, "2026-10-25", "2026-10-25T01:45:00+01:00 x"]
+    )
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
     def test_invalid_start_time_is_an_error(self, mock_get, mock_error, start_time):
@@ -690,7 +710,7 @@ class TestSearchEvent:
 
         assert search_event(event) == SEARCH_ERROR
         mock_get.assert_not_called()
-        expected = "ValueError" if start_time == "bad" else "TypeError"
+        expected = "TypeError" if start_time is None else "ValueError"
         assert _rendered(mock_error) == (
             f"Invalid event start time for duplicate search: {expected}"
         )
