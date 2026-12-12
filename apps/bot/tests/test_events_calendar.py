@@ -260,6 +260,35 @@ class TestRequestFailureLogs:
         assert call() == failed
         assert _rendered(mock_error) == message
 
+    @pytest.mark.parametrize(
+        ("call", "failed", "prefix"),
+        [
+            pytest.param(
+                get_events,
+                None,
+                "Failed to parse JSON response from calendar API: ",
+                id="get_events",
+            ),
+            pytest.param(
+                _search, SEARCH_ERROR, "Failed to parse JSON response: ", id="search"
+            ),
+        ],
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_deeply_nested_json_is_a_parse_failure(
+        self, mock_get, mock_error, call, failed, prefix
+    ):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"events": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+        mock_get.return_value = response
+
+        assert call() == failed
+        logged = _rendered(mock_error)
+        assert logged.startswith(prefix)
+        assert "[" not in logged and len(logged) < 200
+
 
 class TestParseEvent:
     @pytest.mark.parametrize("text", [None, 7])

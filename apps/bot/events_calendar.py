@@ -177,7 +177,7 @@ def get_events() -> "list[Event] | None":
         return None
     try:
         response_data = r.json()
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         logger.error(
             _redact_secrets(f"Failed to parse JSON response from calendar API: {e}")
         )
@@ -235,7 +235,7 @@ def search_event(event: Event) -> EventSearchResult:
         return EventSearchResult("error")
     try:
         response_data = r.json()
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         logger.error(_redact_secrets(f"Failed to parse JSON response: {e}"))
         return EventSearchResult("error")
 
