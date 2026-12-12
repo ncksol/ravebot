@@ -1,3 +1,4 @@
+import asyncio
 import requests, json, re, datetime
 
 from models import Event
@@ -55,7 +56,7 @@ async def process_ra_event(url: str) -> "Event | None":
         return
 
     event_id = match.group(1)
-    event_data = get_ra_event(event_id)
+    event_data = await asyncio.to_thread(get_ra_event, event_id)
     if event_data is None:
         return
 
