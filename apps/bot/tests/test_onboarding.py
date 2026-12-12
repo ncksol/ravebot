@@ -3,7 +3,7 @@ import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from telegram import Chat, Message, Update, User
+from telegram import Chat, ForumTopicCreated, Message, MessageEntity, Update, User
 from telegram.constants import ChatType
 from telegram.error import Forbidden, NetworkError
 
@@ -11,6 +11,8 @@ from onboarding import (
     KNOWN_MEMBERS_KEY,
     KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
+    Failure,
+    Resolved,
     _cancel_onboarding_jobs,
     _delete_ids,
     _entry_matches,
@@ -19,6 +21,7 @@ from onboarding import (
     _pending_view,
     _pop_legacy_keys,
     _remember_member,
+    _resolve_target_user,
     _take_message_ids,
     clean_up_joined_message,
     clean_up_warn_message,
@@ -101,6 +104,57 @@ def make_message(message_id=100, chat=None, from_user=None, **kwargs):
         from_user=from_user,
         **kwargs,
     )
+
+
+ADMIN = User(id=123456, first_name="Admin", is_bot=False, username="admin")
+BOT_USER = User(id=BOT_ID, first_name="Rave", is_bot=True, username="ravebot")
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def entity(kind, text, fragment, user=None):
+    start = text.index(fragment)
+    return MessageEntity(
+        type=kind,
+        offset=utf16_len(text[:start]),
+        length=utf16_len(fragment),
+        user=user,
+    )
+
+
+def command_update(
+    text,
+    *,
+    mentions=(),
+    text_mentions=(),
+    reply=None,
+    chat=None,
+    from_user=ADMIN,
+    context=None,
+    **kwargs,
+):
+    command = text.split()[0]
+    entities = [entity(MessageEntity.BOT_COMMAND, text, command)]
+    entities += [entity(MessageEntity.MENTION, text, handle) for handle in mentions]
+    entities += [
+        entity(MessageEntity.TEXT_MENTION, text, label, user)
+        for label, user in text_mentions
+    ]
+    entities.sort(key=lambda item: item.offset)
+    message = make_message(
+        message_id=500,
+        chat=chat,
+        from_user=from_user,
+        text=text,
+        entities=entities,
+        reply_to_message=reply,
+        **kwargs,
+    )
+    if context is not None:
+        message.set_bot(context.bot)
+    return Update(update_id=1, message=message)
 
 
 class TestState:
@@ -444,3 +498,213 @@ class TestMemberIndex:
         }
         assert PENDING_KEY not in context.chat_data
         context.bot.send_message.assert_not_awaited()
+
+
+MEMBER_A = make_user(20, "Alice", "A", username="alice")
+GUEST = make_user(7, "First", "Last", username="Guest")
+
+
+class TestResolveTarget:
+    def resolve(self, update, chat_data=None):
+        context = make_context({} if chat_data is None else chat_data)
+        before = copy.deepcopy(context.chat_data)
+        result = _resolve_target_user(update, context)
+        assert context.chat_data == before
+        context.bot.get_chat_member.assert_not_called()
+        return result
+
+    def reply_from(self, user, message_id=200, **kwargs):
+        return make_message(message_id=message_id, from_user=user, text="hi", **kwargs)
+
+    def test_text_mention_beats_handle_and_reply(self):
+        target = make_user(30, "Zoë", "Mentioned")
+        text = "/kick 🙂 Zoë @guest"
+        update = command_update(
+            text,
+            mentions=["@guest"],
+            text_mentions=[("Zoë", target)],
+            reply=self.reply_from(MEMBER_A),
+        )
+
+        result = self.resolve(
+            update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
+        )
+
+        assert result == Resolved(30, "Zoë Mentioned", None)
+
+    def test_mixed_case_handle_beats_reply(self):
+        update = command_update(
+            "/kick 🎉 @GuEsT",
+            mentions=["@GuEsT"],
+            reply=self.reply_from(MEMBER_A),
+        )
+
+        result = self.resolve(
+            update, {KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}}}
+        )
+
+        assert result == Resolved(7, "G", "guest")
+
+    def test_index_beats_pending_beats_legacy(self):
+        update = command_update("/kick @guest", mentions=["@guest"])
+        chat_data = {
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "Indexed"}},
+            PENDING_KEY: {8: make_entry(name="Pending", username="Guest")},
+            "@guest": 9,
+        }
+
+        assert self.resolve(update, chat_data) == Resolved(7, "Indexed", "guest")
+
+        del chat_data[KNOWN_MEMBERS_KEY]
+        assert self.resolve(update, chat_data) == Resolved(8, "Pending", "guest")
+
+        del chat_data[PENDING_KEY]
+        assert self.resolve(update, chat_data) == Resolved(9, "@guest", "guest")
+
+    def test_duplicate_legacy_keys_for_one_user_resolve(self):
+        update = command_update("/kick @guest", mentions=["@guest"])
+
+        result = self.resolve(update, {"@Guest": 7, "@guest": 7})
+
+        assert result == Resolved(7, "@guest", "guest")
+
+    def test_conflicting_legacy_keys_are_ambiguous(self):
+        update = command_update("/kick @guest", mentions=["@guest"])
+
+        result = self.resolve(update, {"@Guest": 7, "@guest": 8})
+
+        assert result is Failure.AMBIGUOUS
+
+    @pytest.mark.parametrize(
+        "text, handle, chat_data",
+        [
+            ("/kick @None", "@None", {"@None": 7}),
+            ("/kick @guest", "@guest", {"@guest": "7"}),
+            ("/kick @guest", "@guest", {"@guest": True}),
+        ],
+    )
+    def test_literal_none_and_non_int_legacy_values_do_not_resolve(
+        self, text, handle, chat_data
+    ):
+        update = command_update(text, mentions=[handle])
+
+        assert self.resolve(update, chat_data) is Failure.NOT_FOUND
+
+    @pytest.mark.parametrize(
+        "chat_data, expected_failure",
+        [
+            ({}, Failure.NOT_FOUND),
+            ({"@Guest": 7, "@guest": 8}, Failure.AMBIGUOUS),
+        ],
+        ids=["absent-handle", "conflicting-legacy"],
+    )
+    def test_explicit_handle_never_falls_back(self, chat_data, expected_failure):
+        update = command_update(
+            "/kick @guest",
+            mentions=["@guest"],
+            reply=self.reply_from(MEMBER_A),
+        )
+
+        result = self.resolve(update, chat_data)
+
+        assert result is expected_failure
+        assert result != Resolved(MEMBER_A.id, "Alice A", None)
+
+    def test_reply_to_ordinary_member(self):
+        update = command_update("/kick", reply=self.reply_from(MEMBER_A))
+
+        assert self.resolve(update) == Resolved(20, "Alice A", None)
+
+    def test_reply_to_join_with_one_human_targets_joiner_not_inviter(self):
+        join = make_message(
+            message_id=200,
+            from_user=make_user(99, "Inviter", None),
+            new_chat_members=[BOT_USER, GUEST],
+        )
+        update = command_update("/kick", reply=join)
+
+        assert self.resolve(update) == Resolved(7, "First Last", None)
+
+    @pytest.mark.parametrize(
+        "members",
+        [[BOT_USER], [GUEST, MEMBER_A]],
+        ids=["bot-only", "two-humans"],
+    )
+    def test_reply_to_join_without_single_human_is_not_found(self, members):
+        join = make_message(
+            message_id=200,
+            from_user=make_user(99, "Inviter", None),
+            new_chat_members=members,
+        )
+        update = command_update("/kick", reply=join)
+
+        assert self.resolve(update) is Failure.NOT_FOUND
+
+    @pytest.mark.parametrize("field", ["welcome", "warn"])
+    def test_reply_to_own_onboarding_message_targets_pending_member(self, field):
+        entry = make_entry(name="Pending Person", **{field: 200})
+        update = command_update("/kick", reply=self.reply_from(BOT_USER, 200))
+
+        result = self.resolve(update, {PENDING_KEY: {7: entry}})
+
+        assert result == Resolved(7, "Pending Person", None)
+
+    def test_reply_to_unrelated_own_message_returns_bot(self):
+        entry = make_entry(welcome=201, warn=202)
+        update = command_update("/kick", reply=self.reply_from(BOT_USER, 200))
+
+        result = self.resolve(update, {PENDING_KEY: {7: entry}})
+
+        assert result == Resolved(BOT_ID, "Rave", None)
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            None,
+            make_message(
+                message_id=200,
+                from_user=User(id=5, first_name="Other", is_bot=True),
+                text="hi",
+            ),
+            make_message(message_id=200, text="hi"),
+            make_message(
+                message_id=200,
+                from_user=User(id=777000, first_name="Telegram", is_bot=False),
+                sender_chat=make_chat(-100999, ChatType.CHANNEL),
+                text="hi",
+            ),
+            make_message(
+                message_id=200,
+                from_user=User(id=1087968824, first_name="Group", is_bot=True),
+                sender_chat=make_chat(),
+                text="hi",
+            ),
+            make_message(
+                message_id=200,
+                from_user=MEMBER_A,
+                forum_topic_created=ForumTopicCreated("Topic", 0x6FB9F0),
+                message_thread_id=200,
+                is_topic_message=True,
+            ),
+        ],
+        ids=[
+            "no-reply",
+            "other-bot",
+            "no-sender",
+            "channel-sender",
+            "anonymous-admin",
+            "topic-root",
+        ],
+    )
+    def test_unresolvable_replies_are_not_found(self, reply):
+        update = command_update("/kick", reply=reply)
+
+        assert self.resolve(update) is Failure.NOT_FOUND
+
+    def test_explicit_reply_inside_forum_topic_resolves(self):
+        reply = self.reply_from(MEMBER_A, message_thread_id=150, is_topic_message=True)
+        update = command_update(
+            "/kick", reply=reply, message_thread_id=150, is_topic_message=True
+        )
+
+        assert self.resolve(update) == Resolved(20, "Alice A", None)

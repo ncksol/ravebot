@@ -1,6 +1,7 @@
-from typing import TypedDict
+import enum
+from typing import NamedTuple, TypedDict
 
-from telegram import Update, User
+from telegram import Message, MessageEntity, Update, User
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
@@ -31,6 +32,17 @@ class Entry(TypedDict):
 class KnownMember(TypedDict):
     user_id: int
     name: str
+
+
+class Resolved(NamedTuple):
+    user_id: int
+    name: str
+    via_username: str | None
+
+
+class Failure(enum.Enum):
+    NOT_FOUND = "not_found"
+    AMBIGUOUS = "ambiguous"
 
 
 def onboarding_job_name(chat_id: int, user_id: int) -> str:
@@ -240,3 +252,90 @@ async def track_group_member(
     if message.new_chat_members:
         return
     _remember_member(context.chat_data, user)
+
+
+def _user_name(user: User) -> str:
+    return get_name(user.first_name, user.last_name)
+
+
+def _resolve_unique(ids: list[int], name, req: str) -> Resolved | Failure:
+    distinct = list(dict.fromkeys(ids))
+    if not distinct:
+        return Failure.NOT_FOUND
+    if len(distinct) > 1:
+        return Failure.AMBIGUOUS
+    return Resolved(distinct[0], name(distinct[0]), req)
+
+
+def _resolve_username(chat_data: dict, handle: str) -> Resolved | Failure:
+    req = handle.removeprefix("@").lower()
+
+    known = chat_data.get(KNOWN_MEMBERS_KEY)
+    record = known.get(req) if isinstance(known, dict) else None
+    if isinstance(record, dict) and _is_int(record.get("user_id")):
+        return Resolved(record["user_id"], str(record.get("name")), req)
+
+    pending = _pending_view(chat_data)
+    pending_ids = [
+        user_id
+        for user_id, entry in pending.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("username"), str)
+        and entry["username"].lower() == req
+    ]
+    if pending_ids:
+        return _resolve_unique(pending_ids, lambda uid: pending[uid]["name"], req)
+
+    legacy_ids = [
+        value
+        for key, value in chat_data.items()
+        if isinstance(key, str)
+        and key.startswith("@")
+        and key != "@None"
+        and key[1:].lower() == req
+        and _is_int(value)
+    ]
+    return _resolve_unique(legacy_ids, lambda uid: "@" + req, req)
+
+
+def _resolve_reply(
+    reply: Message | None, context: ContextTypes.DEFAULT_TYPE
+) -> Resolved | Failure:
+    if reply is None or getattr(reply, "forum_topic_created", None) is not None:
+        return Failure.NOT_FOUND
+    if reply.sender_chat is not None or reply.from_user is None:
+        return Failure.NOT_FOUND
+    if reply.new_chat_members:
+        humans = [member for member in reply.new_chat_members if not member.is_bot]
+        if len(humans) != 1:
+            return Failure.NOT_FOUND
+        return Resolved(humans[0].id, _user_name(humans[0]), None)
+    sender = reply.from_user
+    if sender.id == context.bot.id:
+        for user_id, entry in _pending_view(context.chat_data).items():
+            if isinstance(entry, dict) and reply.message_id in (
+                entry.get("welcome_msg_id"),
+                entry.get("warn_msg_id"),
+            ):
+                return Resolved(user_id, entry["name"], None)
+        return Resolved(sender.id, _user_name(sender), None)
+    if sender.is_bot:
+        return Failure.NOT_FOUND
+    return Resolved(sender.id, _user_name(sender), None)
+
+
+def _resolve_target_user(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> Resolved | Failure:
+    message = update.effective_message
+    text_mentions = message.parse_entities([MessageEntity.TEXT_MENTION])
+    for mention in text_mentions:
+        if mention.user is not None:
+            return Resolved(mention.user.id, _user_name(mention.user), None)
+
+    handles = list(message.parse_entities([MessageEntity.MENTION]).values())
+    if handles:
+        # An explicit handle never falls back to the replied-to author.
+        return _resolve_username(context.chat_data, handles[0])
+
+    return _resolve_reply(message.reply_to_message, context)
