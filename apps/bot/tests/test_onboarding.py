@@ -1427,6 +1427,65 @@ class TestEnrollment:
             joined=300,
         )
 
+    async def test_returning_member_keeps_legacy_history(self):
+        context = make_context(
+            {
+                "welcome_7": 11,
+                "warn_7": 12,
+                "joined_7": 15,
+                "7": "First Last",
+                "@Guest": 7,
+            }
+        )
+        context.bot.send_message.return_value = MagicMock(message_id=61)
+
+        await new_member_welcome_command(join_update(GUEST), context)
+
+        context.bot.delete_message.assert_not_awaited()
+        assert set(context.chat_data) == {PENDING_KEY, KNOWN_MEMBERS_KEY}
+        new_entry = context.chat_data[PENDING_KEY][7]
+        assert new_entry["welcome_msg_id"] == 61
+
+    async def test_batch_enrolls_everyone_before_any_await(self):
+        context = make_context(
+            {PENDING_KEY: {8: make_entry("old", name="Second", welcome=21)}}
+        )
+        stale_runs = []
+        welcome_ids = iter([61, 62])
+
+        async def send(**kwargs):
+            if not stale_runs:
+                pending = context.chat_data[PENDING_KEY]
+                stale_runs.append(
+                    {
+                        "generations": {
+                            uid: e["generation"] for uid, e in pending.items()
+                        },
+                        "scheduled": [job["user_id"] for job in scheduled(context)],
+                    }
+                )
+                stale = make_context(context.chat_data)
+                stale_calls = record_bot_calls(stale)
+                stale.bot.get_chat_member = AsyncMock(return_value=live(SECOND))
+                stale.job = idle_job("old", user_id=8)
+                await kick_idle(stale)
+                stale_runs.append(stale_calls)
+            return MagicMock(message_id=next(welcome_ids))
+
+        context.bot.send_message.side_effect = send
+
+        await new_member_welcome_command(join_update(GUEST, SECOND), context)
+
+        before_first_send, stale_calls = stale_runs
+        assert set(before_first_send["generations"]) == {7, 8}
+        assert before_first_send["generations"][8] != "old"
+        assert before_first_send["scheduled"] == [7, 8]
+        assert stale_calls == []
+        pending = context.chat_data[PENDING_KEY]
+        assert pending[8]["generation"] == before_first_send["generations"][8]
+        assert (pending[7]["welcome_msg_id"], pending[8]["welcome_msg_id"]) == (61, 62)
+        assert deleted_ids(context) == [21]
+
     async def test_stale_callbacks_after_rejoin_do_nothing(self):
         context = make_context({PENDING_KEY: {7: make_entry("old", welcome=11)}})
         context.bot.send_message.return_value = MagicMock(message_id=61)

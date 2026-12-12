@@ -561,17 +561,27 @@ async def new_member_welcome_command(
 ) -> None:
     message = update.effective_message
     chat = update.effective_chat
+    chat_data = context.chat_data
+
+    # Pass 1 has no awaits, so a stale timer can never see a half-enrolled batch.
+    enrolled = []
     for member in message.new_chat_members:
         if member.is_bot:
             continue
-        _remember_member(context.chat_data, member)
+        _remember_member(chat_data, member)
 
-        pending = context.chat_data.get(PENDING_KEY)
+        pending = chat_data.get(PENDING_KEY)
         if not isinstance(pending, dict):
-            pending = context.chat_data[PENDING_KEY] = {}
-        old_ids = _take_message_ids(
-            context.chat_data, member.id, pending.get(member.id), include_joined=True
-        )
+            pending = chat_data[PENDING_KEY] = {}
+        previous = pending.get(member.id)
+        if isinstance(previous, dict):
+            old_ids = _take_message_ids(
+                chat_data, member.id, previous, include_joined=True
+            )
+        else:
+            # A returning established member keeps their historical welcome.
+            _pop_legacy_keys(chat_data, member.id)
+            old_ids = []
         generation = uuid.uuid4().hex
         name = get_name(member.first_name, member.last_name)
         pending[member.id] = Entry(
@@ -592,19 +602,21 @@ async def new_member_welcome_command(
             name=onboarding_job_name(chat.id, member.id),
             job_kwargs=JOB_KWARGS,
         )
+        enrolled.append((member.id, name, generation, old_ids))
 
+    for user_id, name, generation, old_ids in enrolled:
         await _delete_ids(context, chat.id, old_ids)
         try:
             welcome = await context.bot.send_message(
                 chat_id=chat.id,
-                text=welcome_message.format(name=get_mention(member.id, name)),
+                text=welcome_message.format(name=get_mention(user_id, name)),
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=False,
             )
         except TelegramError as e:
-            logger.warning(f"Failed to welcome user {member.id} in chat {chat.id}: {e}")
+            logger.warning(f"Failed to welcome user {user_id} in chat {chat.id}: {e}")
             continue
-        entry = _pending_view(context.chat_data).get(member.id)
+        entry = _pending_view(chat_data).get(user_id)
         if isinstance(entry, dict) and entry.get("generation") == generation:
             entry["welcome_msg_id"] = welcome.message_id
 
