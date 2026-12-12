@@ -1,7 +1,10 @@
+import logging
+
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 import datetime
 from telegram import Update, User, Chat, Message
+from telegram.constants import ChatType
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 from main import (
@@ -11,10 +14,11 @@ from main import (
     get_rave_message,
     update_cache,
     is_old_command,
+    should_ignore_command,
     update_announcement_timer,
 )
 from models import Cache, Event
-from text import no_upcoming_events_message
+from text import admin_access_error_message, no_upcoming_events_message
 
 
 class TestRemoveJobIfExists:
@@ -552,6 +556,12 @@ class TestGetRaveMessage:
 
 
 class TestIsOldCommand:
+    def test_is_old_command_no_message(self):
+        update = MagicMock()
+        update.message = None
+
+        assert is_old_command(update, MagicMock()) is True
+
     def test_is_old_command_fresh(self):
         """Test is_old_command with fresh command"""
         update = MagicMock()
@@ -576,7 +586,139 @@ class TestIsOldCommand:
         assert result is True
 
 
+ADMIN_ID = 123456
+MEMBER_ID = 7
+SENTINEL_TEXT = "private text sentinel"
+GUARDED_COMMANDS = [
+    "rave_command",
+    "update_command",
+    "help_command",
+    "set_command",
+    "unset_command",
+    "create_event_command",
+    "guest_list_command",
+    "kick_command",
+    "calendar_command",
+    "status_command",
+]
+
+
+def _rendered(mock_log):
+    return "\n".join(
+        logging.LogRecord(
+            "test", 20, "", 0, call.args[0], call.args[1:], None
+        ).getMessage()
+        for call in mock_log.call_args_list
+    )
+
+
+def _command_update(chat_type, user_id, age_seconds=0, has_message=True):
+    update = MagicMock()
+    if has_message:
+        update.message.date = datetime.datetime.now(
+            datetime.timezone.utc
+        ) - datetime.timedelta(seconds=age_seconds)
+        update.message.text = SENTINEL_TEXT
+        update.effective_message.text = SENTINEL_TEXT
+    else:
+        update.message = None
+    update.effective_chat.type = chat_type
+    update.effective_chat.id = 42
+    update.effective_user = None if user_id is None else MagicMock(id=user_id)
+    update.effective_message.reply_text = AsyncMock()
+    update.effective_message.reply_html = AsyncMock()
+    return update
+
+
+def _command_context():
+    context = MagicMock()
+    context.bot.send_message = AsyncMock()
+    return context
+
+
+class TestShouldIgnoreCommand:
+    @pytest.mark.parametrize(
+        ("chat_type", "user_id", "age", "has_message", "expected", "reason"),
+        [
+            (ChatType.PRIVATE, None, 0, False, True, "non-message"),
+            (ChatType.PRIVATE, None, 0, True, True, "private"),
+            (ChatType.PRIVATE, MEMBER_ID, 0, True, True, "private"),
+            (ChatType.PRIVATE, ADMIN_ID, 0, True, False, None),
+            (ChatType.GROUP, MEMBER_ID, 0, True, False, None),
+            (ChatType.SUPERGROUP, MEMBER_ID, 0, True, False, None),
+            (ChatType.GROUP, MEMBER_ID, 120, True, True, "stale"),
+            (ChatType.GROUP, MEMBER_ID, -120, True, True, "stale"),
+        ],
+    )
+    def test_ignore_matrix(
+        self, chat_type, user_id, age, has_message, expected, reason
+    ):
+        update = _command_update(chat_type, user_id, age, has_message)
+        context = _command_context()
+
+        with (
+            patch("main.BotConfiguration.admin_id", ADMIN_ID),
+            patch("main.logger.info") as info,
+        ):
+            assert should_ignore_command(update, context) is expected
+
+        assert info.call_count == int(expected)
+        if expected:
+            logged = _rendered(info)
+            assert reason in logged and SENTINEL_TEXT not in logged
+            if user_id is not None:
+                assert str(user_id) in logged
+
+
 class TestCommandHandlers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", GUARDED_COMMANDS)
+    async def test_guard_first(self, name):
+        import main
+
+        handler = getattr(main, name)
+        update = _command_update(ChatType.PRIVATE, None, has_message=False)
+        context = _command_context()
+
+        with patch(
+            "main.should_ignore_command", wraps=main.should_ignore_command
+        ) as guard:
+            await handler(update, context)
+
+        guard.assert_called_once_with(update, context)
+        context.bot.send_message.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+        update.effective_message.reply_html.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["help_command", "status_command"])
+    async def test_private_member_commands_silent(self, name):
+        import main
+
+        update = _command_update(ChatType.PRIVATE, MEMBER_ID)
+        context = _command_context()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await getattr(main, name)(update, context)
+
+        context.bot.send_message.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+        update.effective_message.reply_html.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_group_admin_check_unchanged(self):
+        from main import status_command
+
+        update = _command_update(ChatType.GROUP, MEMBER_ID)
+        context = _command_context()
+
+        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
+            await status_command(update, context)
+
+        update.effective_message.reply_text.assert_awaited_once_with(
+            admin_access_error_message
+        )
+
     @pytest.mark.asyncio
     @patch("main.get_events")
     async def test_rave_command_basic(self, mock_get_events):

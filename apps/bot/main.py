@@ -18,7 +18,7 @@ from telegram.ext import (
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatType, ParseMode
 from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
@@ -73,10 +73,9 @@ rate_limit_lock = threading.Lock()  # Thread-safe lock for rate limiting
 
 
 async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info(f"Received /rave command from user {update.effective_user.id}")
-    if is_old_command(update, context):
-        logger.info("Command is old, ignoring")
+    if should_ignore_command(update, context):
         return
+    logger.info(f"Received /rave command from user {update.effective_user.id}")
     message = await get_rave_message(context)
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
@@ -88,16 +87,16 @@ async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     await update_cache(context)
     await update_announcement(context, update.effective_chat.id)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info(f"Received /help command from user {update.effective_user.id}")
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
+    logger.info(f"Received /help command from user {update.effective_user.id}")
     await context.bot.send_message(chat_id=update.effective_chat.id, text=help_message)
     logger.info("Help command completed")
 
@@ -172,7 +171,7 @@ async def whois_reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def set_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -206,7 +205,7 @@ async def set_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def unset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -251,7 +250,7 @@ def is_rate_limited(user_id: int) -> bool:
 
 
 async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
 
     # Check rate limiting
@@ -373,7 +372,7 @@ async def button_click_handler(
 
 
 async def guest_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -410,7 +409,7 @@ async def guest_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -445,7 +444,7 @@ async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     message = get_calendar_link()
     await context.bot.send_message(
@@ -458,7 +457,7 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin command to check bot health and status."""
-    if is_old_command(update, context):
+    if should_ignore_command(update, context):
         return
     user_id = update.effective_user.id
     if user_id != BotConfiguration.admin_id:
@@ -890,7 +889,27 @@ async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE):
         logger.warning(f"Failed to delete kick message: {e.message}")
 
 
+def should_ignore_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if update.message is None:
+        logger.info("Ignoring command: non-message update")
+        return True
+    user = update.effective_user
+    if update.effective_chat.type == ChatType.PRIVATE and (
+        user is None or user.id != BotConfiguration.admin_id
+    ):
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: private chat from user {user_id}")
+        return True
+    if is_old_command(update, context):
+        user_id = "unknown" if user is None else user.id
+        logger.info(f"Ignoring command: stale message from user {user_id}")
+        return True
+    return False
+
+
 def is_old_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return True
     difference = abs(
         update.message.date - datetime.datetime.now(update.message.date.tzinfo)
     )
