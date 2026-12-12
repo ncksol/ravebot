@@ -1,5 +1,6 @@
 import datetime
 import enum
+import uuid
 from typing import NamedTuple, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
@@ -8,7 +9,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
 from handler_utils import remove_job_if_exists
-from text import kick_message, warn_message
+from text import kick_message, warn_message, welcome_message
 from utils import get_mention, get_name, logger
 
 PENDING_KEY = "pending_onboarding"
@@ -18,6 +19,7 @@ BAN_WINDOW = datetime.timedelta(minutes=2)
 KICK_NOTICE_TTL_SECONDS = 300
 KICK_RETRY_SECONDS = 60
 KICK_DELAY_SECONDS = 1800
+WARN_DELAY_SECONDS = 5400
 JOB_KWARGS = {"misfire_grace_time": 300}
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
@@ -491,3 +493,56 @@ async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
         name=onboarding_job_name(chat_id, user_id),
         job_kwargs=JOB_KWARGS,
     )
+
+
+async def new_member_welcome_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    for member in message.new_chat_members:
+        if member.is_bot:
+            continue
+        _remember_member(context.chat_data, member)
+
+        pending = context.chat_data.get(PENDING_KEY)
+        if not isinstance(pending, dict):
+            pending = context.chat_data[PENDING_KEY] = {}
+        old_ids = _take_message_ids(
+            context.chat_data, member.id, pending.get(member.id), include_joined=True
+        )
+        generation = uuid.uuid4().hex
+        name = get_name(member.first_name, member.last_name)
+        pending[member.id] = Entry(
+            generation=generation,
+            name=name,
+            username=member.username,
+            welcome_msg_id=None,
+            warn_msg_id=None,
+            joined_msg_id=message.message_id,
+        )
+        _cancel_onboarding_jobs(context, chat.id, member.id)
+        context.job_queue.run_once(
+            warn_idle,
+            when=WARN_DELAY_SECONDS,
+            chat_id=chat.id,
+            user_id=member.id,
+            data={"generation": generation, "chat_type": chat.type},
+            name=onboarding_job_name(chat.id, member.id),
+            job_kwargs=JOB_KWARGS,
+        )
+
+        await _delete_ids(context, chat.id, old_ids)
+        try:
+            welcome = await context.bot.send_message(
+                chat_id=chat.id,
+                text=welcome_message.format(name=get_mention(member.id, name)),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=False,
+            )
+        except TelegramError as e:
+            logger.warning(f"Failed to welcome user {member.id} in chat {chat.id}: {e}")
+            continue
+        entry = _pending_view(context.chat_data).get(member.id)
+        if isinstance(entry, dict) and entry.get("generation") == generation:
+            entry["welcome_msg_id"] = welcome.message_id

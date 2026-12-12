@@ -1,5 +1,7 @@
 import copy
 import datetime
+import pickle
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,6 +18,7 @@ from onboarding import (
     KNOWN_MEMBERS_KEY,
     KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
+    WARN_DELAY_SECONDS,
     Failure,
     Resolved,
     _cancel_onboarding_jobs,
@@ -36,11 +39,12 @@ from onboarding import (
     delete_kick_message,
     kick_idle,
     kick_notice_job_name,
+    new_member_welcome_command,
     onboarding_job_name,
     track_group_member,
     warn_idle,
 )
-from text import kick_message, warn_message
+from text import kick_message, warn_message, welcome_message
 from utils import get_mention
 
 CHAT_ID = -100123
@@ -1124,3 +1128,227 @@ class TestWarning:
 
         context.bot.delete_message.assert_not_awaited()
         context.job_queue.run_once.assert_not_called()
+
+
+INVITER = make_user(99, "Inviter", None, "inviter")
+SECOND = make_user(8, "Second", None, None)
+
+
+def join_update(*members, chat=None, inviter=INVITER, message_id=300):
+    message = make_message(
+        message_id, chat=chat, from_user=inviter, new_chat_members=list(members)
+    )
+    return Update(update_id=1, message=message)
+
+
+def scheduled(context):
+    return [call.kwargs for call in context.job_queue.run_once.call_args_list]
+
+
+class TestEnrollment:
+    async def test_join_batch_enrolls_each_human(self):
+        context = make_context()
+        context.bot.send_message.side_effect = [
+            MagicMock(message_id=61),
+            MagicMock(message_id=62),
+        ]
+
+        await new_member_welcome_command(join_update(BOT_USER, GUEST, SECOND), context)
+
+        pending = context.chat_data[PENDING_KEY]
+        assert set(pending) == {7, 8}
+        generations = {pending[7]["generation"], pending[8]["generation"]}
+        assert len(generations) == 2
+        assert all(re.fullmatch(r"[0-9a-f]{32}", g) for g in generations)
+        assert pending[7] == make_entry(
+            pending[7]["generation"],
+            name="First Last",
+            username="Guest",
+            welcome=61,
+            joined=300,
+        )
+        assert pending[8] == make_entry(
+            pending[8]["generation"], name="Second", welcome=62, joined=300
+        )
+        assert context.user_data == {}
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == {
+            "guest": {"user_id": 7, "name": "First Last"}
+        }
+        assert [call.args for call in context.job_queue.run_once.call_args_list] == [
+            (warn_idle,),
+            (warn_idle,),
+        ]
+        assert scheduled(context) == [
+            {
+                "when": 5400,
+                "chat_id": CHAT_ID,
+                "user_id": user_id,
+                "data": {
+                    "generation": pending[user_id]["generation"],
+                    "chat_type": ChatType.SUPERGROUP,
+                },
+                "name": f"onboarding:{CHAT_ID}:{user_id}",
+                "job_kwargs": {"misfire_grace_time": 300},
+            }
+            for user_id in (7, 8)
+        ]
+        assert [call.kwargs for call in context.bot.send_message.await_args_list] == [
+            {
+                "chat_id": CHAT_ID,
+                "text": welcome_message.format(name=get_mention(user_id, name)),
+                "parse_mode": ParseMode.HTML,
+                "disable_web_page_preview": False,
+            }
+            for user_id, name in ((7, "First Last"), (8, "Second"))
+        ]
+        assert WARN_DELAY_SECONDS == 5400
+
+    async def test_bot_only_join_creates_no_state(self):
+        context = make_context()
+
+        await new_member_welcome_command(join_update(BOT_USER), context)
+
+        assert context.chat_data == {}
+        context.job_queue.run_once.assert_not_called()
+
+    async def test_failed_welcome_keeps_timer_and_welcomes_next(self):
+        context = make_context()
+        context.bot.send_message.side_effect = [
+            Forbidden("no rights"),
+            MagicMock(message_id=62),
+        ]
+
+        await new_member_welcome_command(join_update(GUEST, SECOND), context)
+
+        pending = context.chat_data[PENDING_KEY]
+        assert pending[7]["welcome_msg_id"] is None
+        assert pending[8]["welcome_msg_id"] == 62
+        assert [kwargs["user_id"] for kwargs in scheduled(context)] == [7, 8]
+
+    async def test_member_without_username_writes_no_alias_or_index(self):
+        context = make_context()
+        context.bot.send_message.return_value = MagicMock(message_id=62)
+
+        await new_member_welcome_command(join_update(SECOND), context)
+
+        assert set(context.chat_data) == {PENDING_KEY}
+        assert context.chat_data[PENDING_KEY][8]["username"] is None
+
+    async def test_rejoin_replaces_entry_before_deleting_old_messages(self):
+        old_entry = make_entry("old", welcome=11, warn=12, joined=13)
+        context = make_context(
+            {
+                PENDING_KEY: {7: old_entry},
+                "welcome_7": 11,
+                "joined_7": 15,
+                "7": "First Last",
+                "@Guest": 7,
+            }
+        )
+        old_job = MagicMock(chat_id=CHAT_ID)
+        context.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [old_job] if name == f"onboarding:{CHAT_ID}:7" else ()
+        )
+        context.bot.send_message.return_value = MagicMock(message_id=61)
+        seen = []
+
+        async def delete(**kwargs):
+            entry = context.chat_data[PENDING_KEY][7]
+            seen.append((entry["generation"], old_job.schedule_removal.called))
+
+        context.bot.delete_message.side_effect = delete
+
+        await new_member_welcome_command(join_update(GUEST), context)
+
+        new_entry = context.chat_data[PENDING_KEY][7]
+        assert new_entry["generation"] != "old"
+        assert seen == [(new_entry["generation"], True)] * 4
+        assert deleted_ids(context) == [11, 12, 13, 15]
+        assert set(context.chat_data) == {PENDING_KEY, KNOWN_MEMBERS_KEY}
+        assert new_entry == make_entry(
+            new_entry["generation"],
+            username="Guest",
+            welcome=61,
+            joined=300,
+        )
+
+    async def test_stale_callbacks_after_rejoin_do_nothing(self):
+        context = make_context({PENDING_KEY: {7: make_entry("old", welcome=11)}})
+        context.bot.send_message.return_value = MagicMock(message_id=61)
+        await new_member_welcome_command(join_update(GUEST), context)
+        new_entry = copy.deepcopy(context.chat_data[PENDING_KEY][7])
+
+        for callback in (warn_idle, kick_idle):
+            stale = make_context(context.chat_data)
+            calls = record_bot_calls(stale)
+            stale.job = idle_job("old")
+
+            await callback(stale)
+
+            assert calls == []
+        assert context.chat_data[PENDING_KEY][7] == new_entry
+
+    async def test_welcome_is_not_stored_on_a_newer_enrollment(self):
+        context = make_context()
+        newer = make_entry("newer", username="Guest", joined=301)
+
+        async def send(**kwargs):
+            context.chat_data[PENDING_KEY][7] = newer
+            return MagicMock(message_id=61)
+
+        context.bot.send_message.side_effect = send
+
+        await new_member_welcome_command(join_update(GUEST), context)
+
+        assert context.chat_data[PENDING_KEY][7] is newer
+        assert newer["welcome_msg_id"] is None
+
+    async def test_same_user_in_two_chats_is_independent(self):
+        job_a = MagicMock(chat_id=CHAT_ID)
+        legacy_a = MagicMock(chat_id=CHAT_ID)
+        jobs = {f"onboarding:{CHAT_ID}:7": [job_a], "7": [legacy_a]}
+        context_b = make_context()
+        context_b.job_queue.get_jobs_by_name.side_effect = lambda name: jobs.get(
+            name, ()
+        )
+        context_b.bot.send_message.return_value = MagicMock(message_id=61)
+
+        await new_member_welcome_command(
+            join_update(GUEST, chat=make_chat(OTHER_CHAT_ID)), context_b
+        )
+
+        job_a.schedule_removal.assert_not_called()
+        legacy_a.schedule_removal.assert_not_called()
+        assert scheduled(context_b)[0]["name"] == f"onboarding:{OTHER_CHAT_ID}:7"
+        assert scheduled(context_b)[0]["chat_id"] == OTHER_CHAT_ID
+
+    async def test_basic_group_enrollment_records_chat_type(self):
+        context = make_context()
+        context.bot.send_message.return_value = MagicMock(message_id=61)
+
+        await new_member_welcome_command(
+            join_update(GUEST, chat=make_chat(chat_type=ChatType.GROUP)), context
+        )
+
+        assert scheduled(context)[0]["data"]["chat_type"] == ChatType.GROUP
+
+    async def test_enrollment_pickle_subtrees(self):
+        context = make_context()
+        context.bot.send_message.side_effect = [
+            MagicMock(message_id=61),
+            MagicMock(message_id=62),
+        ]
+        await new_member_welcome_command(join_update(GUEST, SECOND), context)
+
+        restored = pickle.loads(pickle.dumps(context.chat_data))
+
+        def assert_plain(value):
+            assert type(value) in (dict, int, str, type(None))
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    assert_plain(key)
+                    assert_plain(item)
+
+        assert restored == context.chat_data
+        assert_plain(restored[PENDING_KEY])
+        assert_plain(restored[KNOWN_MEMBERS_KEY])
