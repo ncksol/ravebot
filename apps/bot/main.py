@@ -76,6 +76,7 @@ from text import (
     events_truncated_message,
     duplicate_event_message,
     duplicate_event_question_message,
+    duplicate_event_sent_as_chat_message,
     duplicate_event_create_button_text,
     duplicate_event_skip_button_text,
     duplicate_event_expired_message,
@@ -112,6 +113,8 @@ MAX_PENDING_DUPLICATES = 50
 EVENT_FIELDS = ("title", "start_time", "end_time", "location", "url", "description")
 DUP_CALLBACK_RE = re.compile(r"^dup:(create|skip):([A-Za-z0-9_-]{1,32})$")
 LEGACY_DUP_CALLBACKS = {"duplicate_event_create", "duplicate_event_skip"}
+# Telegram's stand-in users for anonymous group admins and channel posts.
+STAND_IN_SENDER_IDS = frozenset({1087968824, 136817688})
 PENDING_TEXT_LIMITS = {
     "title": MAX_TITLE_LENGTH,
     "location": MAX_LOCATION_LENGTH,
@@ -322,6 +325,18 @@ def _pending_event_fields(event: Event) -> dict:
     return fields
 
 
+def _sent_as_chat(update: Update) -> bool:
+    """True when the command was posted anonymously or on behalf of a chat.
+
+    The button click would then come from a real user id that can never match
+    the stand-in owner, so such senders get no confirmation buttons.
+    """
+    if update.effective_message.sender_chat is not None:
+        return True
+    user = update.effective_user
+    return user is not None and user.id in STAND_IN_SENDER_IDS
+
+
 def _event_from_pending(ev: dict) -> Event:
     return Event(
         title=ev["title"],
@@ -403,6 +418,15 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if search.status == "error":
         logger.error("Duplicate check failed; event not created")
         await update.effective_message.reply_text(event_creation_error_message)
+        return
+    if search.status == "found" and _sent_as_chat(update):
+        try:
+            await update.effective_message.reply_text(
+                duplicate_event_sent_as_chat_message + "\n\n" + search.url,
+                disable_web_page_preview=True,
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send duplicate notice: {e.message}")
         return
     if search.status == "found":
         token = _new_pending_token(context.chat_data)

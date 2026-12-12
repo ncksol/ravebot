@@ -51,6 +51,7 @@ from text import (
     duplicate_event_message,
     duplicate_event_not_owner_message,
     duplicate_event_question_message,
+    duplicate_event_sent_as_chat_message,
     event_created_message,
     event_creation_error_message,
     events_truncated_message,
@@ -1365,6 +1366,7 @@ def _command_update(chat_type, user_id, age_seconds=0, has_message=True):
     update.effective_chat.type = chat_type
     update.effective_chat.id = 42
     update.effective_user = None if user_id is None else MagicMock(id=user_id)
+    update.effective_message.sender_chat = None
     update.effective_message.reply_text = AsyncMock()
     update.effective_message.reply_html = AsyncMock()
     return update
@@ -2534,6 +2536,8 @@ async def _run_create_event(
     reply_error=None,
     chat_data=None,
     sent=types.SimpleNamespace(message_id=DUP_MESSAGE_ID),
+    user_id=MEMBER_ID,
+    sender_chat=None,
 ):
     from events_calendar import EventSearchResult
 
@@ -2552,7 +2556,8 @@ async def _run_create_event(
     async def refresh_after(context, chat_id):
         trace.append("refresh")
 
-    update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+    update = _command_update(ChatType.SUPERGROUP, user_id)
+    update.effective_message.sender_chat = sender_chat
     update.effective_chat.id = GROUP_ID
     update.effective_user.username = "unit"
     update.effective_message.parse_entities.return_value = {object(): RA_EVENT_URL}
@@ -2630,6 +2635,33 @@ class TestCreateEventSearch:
         assert before <= entry["created_at"] <= time.time()
         assert entry["event"] == _stored_fields(event)
         assert context.user_data == {"unrelated": "keep"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_id, sender_chat",
+        [
+            (MEMBER_ID, Chat(id=-100777, type=ChatType.CHANNEL)),
+            (MEMBER_ID, Chat(id=GROUP_ID, type=ChatType.SUPERGROUP)),
+            (1087968824, None),
+            (136817688, None),
+        ],
+        ids=["as-channel", "as-group", "anonymous-admin", "channel-bot"],
+    )
+    async def test_sender_posting_as_a_chat_gets_no_buttons(self, user_id, sender_chat):
+        known = "https://teamup.com/public/events/7"
+
+        update, context, _, create, refresh, _, trace = await _run_create_event(
+            ("found", known), user_id=user_id, sender_chat=sender_chat
+        )
+
+        update.effective_message.reply_text.assert_awaited_once_with(
+            duplicate_event_sent_as_chat_message + "\n\n" + known,
+            disable_web_page_preview=True,
+        )
+        assert trace == ["reply"]
+        assert main.PENDING_DUPLICATES_KEY not in context.chat_data
+        create.assert_not_called()
+        refresh.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
