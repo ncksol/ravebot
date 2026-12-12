@@ -85,15 +85,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Latest release tag (e.g. v1.0.3), or v0.0.0 before the first release
-          LATEST=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // "v0.0.0"')
-          echo "Latest release: $LATEST"
-          SEMVER='^v[0-9]+\.[0-9]+\.[0-9]+$'
-          if [[ ! "$LATEST" =~ $SEMVER ]]; then
-            echo "::error::Latest release tag '$LATEST' is not vMAJOR.MINOR.PATCH"
-            exit 1
-          fi
-
           # Print the commit a remote tag points to, preferring the peeled
           # commit of an annotated tag. Prints nothing when the tag is absent.
           tag_commit() {
@@ -103,19 +94,30 @@ jobs:
             printf '%s' "${peeled:-$direct}"
           }
 
-          LATEST_REFS=$(git ls-remote --tags origin "refs/tags/${LATEST}" "refs/tags/${LATEST}^{}")
-          if [ "$(tag_commit "$LATEST_REFS" "$LATEST")" = "$TARGET_SHA" ]; then
-            echo "::notice::$LATEST already points to $TARGET_SHA; redeploying it without a new release"
-            echo "version=$LATEST" >> "$GITHUB_OUTPUT"
-            echo "create_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # Latest published release tag (e.g. v1.0.3); drafts never count
+          LATEST=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [ -z "$LATEST" ]; then
+            echo "No published release yet"
+            NEXT="v0.0.1"
+          else
+            echo "Latest release: $LATEST"
+            SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            if [[ ! "$LATEST" =~ $SEMVER ]]; then
+              echo "::error::Latest release tag '$LATEST' is not a canonical vMAJOR.MINOR.PATCH"
+              exit 1
+            fi
 
-          # Increment patch version
-          MAJOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f1)
-          MINOR=$(echo "$LATEST" | sed 's/v//' | cut -d. -f2)
-          PATCH=$(echo "$LATEST" | sed 's/v//' | cut -d. -f3)
-          NEXT="v${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
+            LATEST_REFS=$(git ls-remote --tags origin "refs/tags/${LATEST}" "refs/tags/${LATEST}^{}")
+            if [ "$(tag_commit "$LATEST_REFS" "$LATEST")" = "$TARGET_SHA" ]; then
+              echo "::notice::$LATEST already points to $TARGET_SHA; redeploying it without a new release"
+              echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+              echo "create_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Increment the patch in Python: its integers cannot overflow
+            NEXT=$(python3 -c 'import sys; v = sys.argv[1][1:].split("."); print(f"v{v[0]}.{v[1]}.{int(v[2]) + 1}")' "$LATEST")
+          fi
           echo "Next version: $NEXT"
 
           NEXT_REFS=$(git ls-remote --tags origin "refs/tags/${NEXT}" "refs/tags/${NEXT}^{}")
@@ -193,26 +195,47 @@ jobs:
         if: steps.current.outputs.deploy == 'true'
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
+          CREATE_RELEASE: ${{ steps.version.outputs.create_release }}
         run: |
-          BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          docker build \
-            --build-arg APP_VERSION="${APP_VERSION}" \
-            -t "${BUILD_IMAGE}" \
-            ./apps/bot
-          docker push "${BUILD_IMAGE}"
+          SHA_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          REPO_DIGEST="${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"
+          IMAGE_REF=""
+          REUSED=false
 
-          # Deploy the pushed digest; fall back to the run-unique tag.
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BUILD_IMAGE}" || true)
-          case "$DIGEST" in
-            "${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"*) IMAGE_REF="$DIGEST" ;;
-            *) IMAGE_REF="$BUILD_IMAGE" ;;
-          esac
+          # A released commit keeps its image: reuse the exact digest if it exists.
+          if [ "$CREATE_RELEASE" = "false" ] && docker pull "${SHA_IMAGE}"; then
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${SHA_IMAGE}" || true)
+            case "$DIGEST" in
+              "${REPO_DIGEST}"*)
+                BUILD_IMAGE="$SHA_IMAGE"
+                IMAGE_REF="$DIGEST"
+                REUSED=true
+                ;;
+            esac
+          fi
+
+          if [ "$REUSED" = false ]; then
+            BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker build \
+              --build-arg APP_VERSION="${APP_VERSION}" \
+              -t "${BUILD_IMAGE}" \
+              ./apps/bot
+            docker push "${BUILD_IMAGE}"
+
+            # Deploy the pushed digest; fall back to the run-unique tag.
+            DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BUILD_IMAGE}" || true)
+            case "$DIGEST" in
+              "${REPO_DIGEST}"*) IMAGE_REF="$DIGEST" ;;
+              *) IMAGE_REF="$BUILD_IMAGE" ;;
+            esac
+          fi
           if [ -z "$IMAGE_REF" ]; then
             echo "::error::Could not resolve the pushed image"
             exit 1
           fi
           echo "build=${BUILD_IMAGE}" >> "$GITHUB_OUTPUT"
           echo "ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "reused=${REUSED}" >> "$GITHUB_OUTPUT"
 
       - name: Re-check target is still current main
         id: pre_deploy_current
@@ -261,10 +284,14 @@ jobs:
           steps.pre_deploy_current.outputs.deploy == 'true'
         env:
           BUILD_IMAGE: ${{ steps.image.outputs.build }}
+          REUSED: ${{ steps.image.outputs.reused }}
         run: |
-          docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          # A reused image already is the commit tag; only move latest to it.
+          if [ "$REUSED" != "true" ]; then
+            docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+            docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
+          fi
           docker tag "${BUILD_IMAGE}" "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
-          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
           docker push "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
 
       - name: Create GitHub Release
@@ -276,7 +303,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # Publish the tag first. A non-force push never moves an existing tag,
+          # so a concurrent writer's tag must already point to this commit.
+          git tag "$VERSION" "$TARGET_SHA"
+          if ! git push origin "refs/tags/${VERSION}"; then
+            REFS=$(git ls-remote --tags origin "refs/tags/${VERSION}" "refs/tags/${VERSION}^{}")
+            PEELED=$(printf '%s\n' "$REFS" | awk -v ref="refs/tags/${VERSION}^{}" '$2 == ref { print $1 }')
+            DIRECT=$(printf '%s\n' "$REFS" | awk -v ref="refs/tags/${VERSION}" '$2 == ref { print $1 }')
+            REMOTE_SHA="${PEELED:-$DIRECT}"
+            if [ "$REMOTE_SHA" != "$TARGET_SHA" ]; then
+              echo "::error::Tag $VERSION points to ${REMOTE_SHA:-no readable commit}, not $TARGET_SHA"
+              exit 1
+            fi
+            echo "::notice::Tag $VERSION already points to $TARGET_SHA"
+          fi
+
           gh release create "$VERSION" \
-            --target "$TARGET_SHA" \
+            --verify-tag \
             --title "$VERSION" \
             --generate-notes
