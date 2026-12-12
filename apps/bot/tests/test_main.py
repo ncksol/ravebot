@@ -1,11 +1,20 @@
 import io
 import logging
+import sys
 
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 import datetime
-from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User
-from telegram.constants import ChatType, ParseMode
+from telegram import (
+    CallbackQuery,
+    Chat,
+    Message,
+    MessageEntity,
+    PhotoSize,
+    Update,
+    User,
+)
+from telegram.constants import ChatType
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, ContextTypes
 from main import (
@@ -24,11 +33,9 @@ from text import (
     admin_access_error_message,
     duplicate_event_question_message,
     event_creation_error_message,
-    kick_message,
     no_upcoming_events_message,
 )
 import utils
-from utils import get_mention
 
 
 class TestRemoveJobIfExists:
@@ -64,6 +71,16 @@ class TestRemoveJobIfExists:
         assert result is True
         mock_job1.schedule_removal.assert_called_once()
         mock_job2.schedule_removal.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "name", ["remove_job_if_exists", "should_ignore_command", "is_old_command"]
+)
+def test_main_shares_handler_utils(name):
+    import handler_utils
+    import main
+
+    assert getattr(main, name) is getattr(handler_utils, name)
 
 
 class TestConfiguredAnnouncementJob:
@@ -764,11 +781,12 @@ class TestCommandHandlers:
         import main
 
         handler = getattr(main, name)
+        owner = sys.modules[handler.__module__]
         update = _command_update(ChatType.PRIVATE, None, has_message=False)
         context = _command_context()
 
-        with patch(
-            "main.should_ignore_command", wraps=main.should_ignore_command
+        with patch.object(
+            owner, "should_ignore_command", wraps=owner.should_ignore_command
         ) as guard:
             await handler(update, context)
 
@@ -1108,28 +1126,6 @@ class TestCommandHandlers:
             in text
         )
 
-    @pytest.mark.asyncio
-    async def test_kick_sends_html_mention(self):
-        from main import kick_command
-
-        update = _command_update(ChatType.GROUP, ADMIN_ID)
-        update.effective_chat.id = GROUP_ID
-        update.effective_message.parse_entities.return_value = {MagicMock(): "@guest"}
-        context = _command_context()
-        context.chat_data = {"@guest": 7}
-        context.job_queue.get_jobs_by_name.return_value = [MagicMock()]
-        context.bot.ban_chat_member = AsyncMock()
-        context.bot.delete_message = AsyncMock()
-
-        with patch("main.BotConfiguration.admin_id", ADMIN_ID):
-            await kick_command(update, context)
-
-        context.bot.send_message.assert_awaited_once_with(
-            chat_id=GROUP_ID,
-            text=kick_message.format(name=get_mention(7, "@guest")),
-            parse_mode=ParseMode.HTML,
-        )
-
 
 def _status_chat(outcome, timestamp, event_count, announcement_id):
     from main import LAST_ANNOUNCEMENT_UPDATE_KEY
@@ -1183,13 +1179,20 @@ def _routing_app():
 def _routed_callbacks(application, update):
     return [
         handler.callback
-        for handlers in application.handlers.values()
-        for handler in handlers
+        for handler in application.handlers.get(0, [])
         if handler.check_update(update)
     ]
 
 
-def _routed_message(bot, chat_type, chat_id, text, user_id=MEMBER_ID, edited=False):
+def _routed_message(
+    bot,
+    chat_type,
+    chat_id,
+    text,
+    user_id=MEMBER_ID,
+    edited=False,
+    caption=False,
+):
     now = datetime.datetime.now(datetime.timezone.utc)
     entities = []
     if text.startswith("/"):
@@ -1201,6 +1204,14 @@ def _routed_message(bot, chat_type, chat_id, text, user_id=MEMBER_ID, edited=Fal
                 MessageEntity.URL, text.index(RA_EVENT_URL), len(RA_EVENT_URL)
             )
         )
+    content = (
+        dict(
+            caption=text,
+            photo=[PhotoSize(file_id="p", file_unique_id="u", width=1, height=1)],
+        )
+        if caption
+        else dict(text=text, entities=entities)
+    )
     message = Message(
         message_id=1,
         date=now,
@@ -1210,9 +1221,8 @@ def _routed_message(bot, chat_type, chat_id, text, user_id=MEMBER_ID, edited=Fal
             if user_id is None
             else User(id=user_id, first_name="Unit", is_bot=False)
         ),
-        text=text,
-        entities=entities,
         edit_date=now if edited else None,
+        **content,
     )
     message.set_bot(bot)
     return message
@@ -1236,6 +1246,18 @@ def _callback_update(bot, user_id, message=None):
     )
     query.set_bot(bot)
     return Update(update_id=1, callback_query=query)
+
+
+WHOIS_MATCHES = [
+    "#whois",
+    "hi #whois",
+    "Hi! #WHOIS,",
+    "(#whois)",
+    "#whois: Nick",
+    "#whois!",
+    "#whois\nhello",
+]
+WHOIS_NON_MATCHES = ["#whois_me", "foo#whois", "#whoisNick", "#whoisпривет"]
 
 
 class TestHandlerRouting:
@@ -1331,31 +1353,85 @@ class TestHandlerRouting:
 
         assert bot.send_message.await_count == int(is_admin)
 
+    @pytest.mark.parametrize("text", WHOIS_MATCHES + WHOIS_NON_MATCHES)
+    @pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
     @pytest.mark.parametrize(
         ("chat_type", "chat_id", "update_field", "user_id", "is_group"),
         [
             (ChatType.PRIVATE, MEMBER_ID, "message", MEMBER_ID, False),
             (ChatType.CHANNEL, GROUP_ID, "channel_post", None, False),
             (ChatType.GROUP, GROUP_ID, "message", MEMBER_ID, True),
+            (ChatType.SUPERGROUP, GROUP_ID, "message", MEMBER_ID, True),
             (ChatType.SUPERGROUP, GROUP_ID, "edited_message", MEMBER_ID, True),
         ],
     )
-    def test_whois_routing(self, chat_type, chat_id, update_field, user_id, is_group):
+    def test_whois_routing(
+        self, chat_type, chat_id, update_field, user_id, is_group, caption, text
+    ):
         import main
 
         message = _routed_message(
             _routing_bot(),
             chat_type,
             chat_id,
-            "hi #whois",
+            text,
             user_id=user_id,
             edited=update_field == "edited_message",
+            caption=caption,
         )
         update = Update(update_id=1, **{update_field: message})
 
         callbacks = _routed_callbacks(_routing_app(), update)
 
-        assert callbacks == ([main.whois_reply_command] if is_group else [])
+        matches = is_group and text in WHOIS_MATCHES
+        assert callbacks == ([main.whois_reply_command] if matches else [])
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("/rave #whois", "rave_command"),
+            ("/createevent #whois", "whois_reply_command"),
+            ("/kick #whois", "kick_command"),
+            ("/kick @spammer no #whois", "kick_command"),
+            ("/guestlist #whois", "guest_list_command"),
+        ],
+    )
+    def test_command_with_whois_routes_to_first_match(self, text, expected):
+        import main
+
+        message = _routed_message(_routing_bot(), ChatType.SUPERGROUP, GROUP_ID, text)
+        update = Update(update_id=1, message=message)
+
+        callbacks = _routed_callbacks(_routing_app(), update)
+
+        assert callbacks[0] is getattr(main, expected)
+
+    def test_onboarding_handlers_registered_once_in_place(self):
+        import main
+        import onboarding
+
+        application = _routing_app()
+
+        assert [handler.callback for handler in application.handlers[0]] == [
+            main.rave_command,
+            main.update_command,
+            main.help_command,
+            main.set_command,
+            main.unset_command,
+            onboarding.new_member_welcome_command,
+            onboarding.member_left_command,
+            onboarding.guest_list_command,
+            onboarding.kick_command,
+            onboarding.whois_reply_command,
+            main.create_event_command,
+            main.calendar_command,
+            main.status_command,
+            main.button_click_handler,
+        ]
+        assert [handler.callback for handler in application.handlers[1]] == [
+            onboarding.track_group_member
+        ]
+        assert sorted(application.handlers) == [0, 1]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("has_message", [False, True])

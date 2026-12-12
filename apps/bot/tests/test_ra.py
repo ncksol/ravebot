@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 from unittest.mock import patch, mock_open, MagicMock
 import json
@@ -106,6 +109,40 @@ class TestGetRaEvent:
 
 
 class TestProcessRaEvent:
+    @pytest.mark.asyncio
+    async def test_ra_getter_allows_heartbeat(self):
+        loop = asyncio.get_running_loop()
+        loop_id = threading.get_ident()
+        entered, release = asyncio.Event(), threading.Event()
+        ids, outcome = [], []
+
+        def getter(event_id):
+            ids.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            outcome.append(release.wait(timeout=2.0))
+            return VALID_RA_EVENT
+
+        async def heartbeat():
+            await asyncio.wait_for(entered.wait(), 3)
+            release.set()
+
+        try:
+            with patch("ra.get_ra_event", side_effect=getter):
+                event, _ = await asyncio.wait_for(
+                    asyncio.gather(process_ra_event(RA_URL), heartbeat()), 5
+                )
+        finally:
+            release.set()
+
+        assert outcome == [True]
+        assert ids[0] != loop_id
+        assert event.title == "Test Event"
+        assert event.description == "Test description"
+        assert event.url == RA_URL
+        assert event.location == "Test Venue"
+        assert event.start_time == "2024-01-15T20:00:00"
+        assert event.end_time == "2024-01-15T23:00:00"
+
     @pytest.mark.asyncio
     async def test_process_ra_event_valid_url(self):
         """Test processing RA event with valid URL"""
