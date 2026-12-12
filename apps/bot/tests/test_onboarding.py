@@ -881,6 +881,10 @@ class TestResolveTarget:
         assert self.resolve(by_reply, chat_data) == Resolved(7, "", None)
 
 
+def live(user, status=ChatMemberStatus.MEMBER, is_member=True):
+    return SimpleNamespace(user=user, status=status, is_member=is_member)
+
+
 def record_bot_calls(context):
     calls = []
 
@@ -891,6 +895,11 @@ def record_bot_calls(context):
 
         return side_effect
 
+    async def lookup(**kwargs):
+        calls.append(("lookup", kwargs))
+        return live(make_user(kwargs["user_id"]))
+
+    context.bot.get_chat_member = AsyncMock(side_effect=lookup)
     context.bot.ban_chat_member = AsyncMock(side_effect=recorder("ban", True))
     context.bot.unban_chat_member = AsyncMock(side_effect=recorder("unban", True))
     context.bot.send_message = AsyncMock(
@@ -904,14 +913,15 @@ def record_bot_calls(context):
 
 
 class TestRemovalPrimitives:
-    async def test_supergroup_ban_is_bounded_then_lifted(self):
+    async def test_supergroup_ban_expires_without_an_unban(self):
         context = make_context()
         calls = record_bot_calls(context)
 
         removed = await _remove_member(context, CHAT_ID, ChatType.SUPERGROUP, 7)
 
         assert removed is True
-        assert [name for name, _ in calls] == ["ban", "unban"]
+        assert [name for name, _ in calls] == ["ban"]
+        context.bot.unban_chat_member.assert_not_awaited()
         ban_kwargs = calls[0][1]
         assert ban_kwargs["chat_id"] == CHAT_ID
         assert ban_kwargs["user_id"] == 7
@@ -921,7 +931,6 @@ class TestRemovalPrimitives:
             until - datetime.datetime.now(datetime.timezone.utc)
         ).total_seconds()
         assert 110 <= seconds_ahead <= 130
-        assert calls[1][1] == {"chat_id": CHAT_ID, "user_id": 7, "only_if_banned": True}
 
     async def test_basic_group_ban_has_no_window_or_unban(self):
         context = make_context()
@@ -950,13 +959,6 @@ class TestRemovalPrimitives:
 
         assert await _remove_member(context, CHAT_ID, chat_type, 7) is False
         context.bot.unban_chat_member.assert_not_awaited()
-
-    async def test_unban_failure_still_counts_as_removal(self):
-        context = make_context()
-        record_bot_calls(context)
-        context.bot.unban_chat_member.side_effect = NetworkError("down")
-
-        assert await _remove_member(context, CHAT_ID, ChatType.SUPERGROUP, 7) is True
 
     async def test_notice_is_html_and_expires(self):
         context = make_context()
@@ -1071,7 +1073,11 @@ class TestIdleKick:
         assert context.user_data == {"new_member": True}
         assert KICK_RETRY_SECONDS == 60
 
-    async def test_supergroup_state_consumed_before_ban_then_ordered(self):
+    @pytest.mark.parametrize(
+        "status",
+        [ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED],
+    )
+    async def test_supergroup_state_consumed_before_ban_then_ordered(self, status):
         entry = make_entry(name="<Guest>", welcome=11, warn=12, joined=13)
         context = idle_context(
             entry,
@@ -1088,6 +1094,12 @@ class TestIdleKick:
         calls = record_bot_calls(context)
         seen = {}
 
+        async def lookup(**kwargs):
+            seen["claimed_during_lookup"] = (CHAT_ID, 7) in onboarding._active_removals
+            seen["pending_during_lookup"] = dict(context.chat_data[PENDING_KEY])
+            calls.append(("lookup", kwargs))
+            return live(GUEST, status)
+
         async def ban(**kwargs):
             seen["pending"] = dict(context.chat_data[PENDING_KEY])
             seen["keys"] = set(context.chat_data)
@@ -1097,11 +1109,14 @@ class TestIdleKick:
             calls.append(("ban", kwargs))
             return True
 
+        context.bot.get_chat_member.side_effect = lookup
         context.bot.ban_chat_member.side_effect = ban
 
         await kick_idle(context)
 
         assert seen == {
+            "claimed_during_lookup": True,
+            "pending_during_lookup": {7: entry},
             "pending": {},
             "keys": {PENDING_KEY, KNOWN_MEMBERS_KEY, "@other"},
             "known": {},
@@ -1109,19 +1124,20 @@ class TestIdleKick:
             "claimed": True,
         }
         assert [name for name, _ in calls] == [
+            "lookup",
             "ban",
-            "unban",
             "send",
             "schedule",
             "delete",
             "delete",
             "delete",
         ]
-        assert "until_date" in calls[0][1]
-        assert calls[1][1]["only_if_banned"] is True
+        assert calls[0][1] == {"chat_id": CHAT_ID, "user_id": 7}
+        assert "until_date" in calls[1][1]
         assert "&lt;Guest&gt;" in calls[2][1]["text"]
         assert calls[3][1]["name"] == f"kick_msg:{CHAT_ID}:7"
         assert deleted_ids(context) == [11, 12, 13]
+        context.bot.unban_chat_member.assert_not_awaited()
         assert onboarding._active_removals == set()
 
     async def test_basic_group_has_no_unban(self):
@@ -1130,8 +1146,14 @@ class TestIdleKick:
 
         await kick_idle(context)
 
-        assert [name for name, _ in calls] == ["ban", "send", "schedule", "delete"]
-        assert calls[0][1] == {"chat_id": CHAT_ID, "user_id": 7}
+        assert [name for name, _ in calls] == [
+            "lookup",
+            "ban",
+            "send",
+            "schedule",
+            "delete",
+        ]
+        assert calls[1][1] == {"chat_id": CHAT_ID, "user_id": 7}
         context.bot.unban_chat_member.assert_not_awaited()
 
     async def test_ban_failure_consumes_entry_without_notice_or_retry(self):
@@ -1141,21 +1163,118 @@ class TestIdleKick:
 
         await kick_idle(context)
 
-        assert calls == []
+        assert [name for name, _ in calls] == ["lookup"]
         assert context.chat_data[PENDING_KEY] == {}
         assert onboarding._active_removals == set()
         context.bot.send_message.assert_not_awaited()
         context.bot.delete_message.assert_not_awaited()
 
-    async def test_unban_failure_still_announces_and_cleans_up(self):
-        context = idle_context(make_entry(welcome=11, warn=12))
-        record_bot_calls(context)
-        context.bot.unban_chat_member.side_effect = NetworkError("down")
+    @pytest.mark.parametrize(
+        "status, is_member",
+        [
+            (ChatMemberStatus.LEFT, False),
+            (ChatMemberStatus.BANNED, False),
+            (ChatMemberStatus.RESTRICTED, False),
+        ],
+    )
+    async def test_member_already_gone_is_released_without_ban(self, status, is_member):
+        entry = make_entry(welcome=11, warn=12, joined=13)
+        context = idle_context(
+            entry,
+            **{
+                "welcome_7": 11,
+                "7": True,
+                "@guest": 7,
+                KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}},
+            },
+        )
+        context.user_data.update(new_member=True, event="keep")
+        calls = record_bot_calls(context)
+        context.bot.get_chat_member.side_effect = None
+        context.bot.get_chat_member.return_value = live(GUEST, status, is_member)
 
         await kick_idle(context)
 
-        context.bot.send_message.assert_awaited_once()
+        context.bot.ban_chat_member.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        assert [name for name, _ in calls] == ["delete", "delete"]
         assert deleted_ids(context) == [11, 12]
+        assert context.chat_data == {PENDING_KEY: {}, KNOWN_MEMBERS_KEY: {}}
+        assert context.user_data == {"event": "keep"}
+        assert onboarding._active_removals == set()
+
+    @pytest.mark.parametrize(
+        "status", [ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR]
+    )
+    async def test_promoted_member_completes_silently(self, status):
+        entry = make_entry(welcome=11, warn=12, joined=13)
+        known = {"guest": {"user_id": 7, "name": "G"}}
+        context = idle_context(
+            entry, **{"welcome_7": 11, "7": True, "@guest": 7, KNOWN_MEMBERS_KEY: known}
+        )
+        context.user_data.update(new_member=True, event="keep")
+        calls = record_bot_calls(context)
+        context.bot.get_chat_member.side_effect = None
+        context.bot.get_chat_member.return_value = live(GUEST, status)
+
+        await kick_idle(context)
+
+        assert calls == []
+        context.bot.ban_chat_member.assert_not_awaited()
+        context.bot.delete_message.assert_not_awaited()
+        assert context.chat_data == {
+            PENDING_KEY: {},
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "G"}},
+        }
+        assert context.user_data == {"event": "keep"}
+        assert onboarding._active_removals == set()
+
+    @pytest.mark.parametrize("error", [Forbidden("no rights"), TimedOut()])
+    async def test_failed_lookup_fails_closed(self, error):
+        entry = make_entry(welcome=11, warn=12)
+        context = idle_context(entry, **{"welcome_7": 11, "@guest": 7})
+        context.user_data["new_member"] = True
+        before = pickle.dumps(context.chat_data)
+        calls = record_bot_calls(context)
+        context.bot.get_chat_member.side_effect = error
+
+        await kick_idle(context)
+
+        assert calls == []
+        assert pickle.dumps(context.chat_data) == before
+        assert context.user_data == {"new_member": True}
+        context.bot.ban_chat_member.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        context.job_queue.run_once.assert_not_called()
+        assert onboarding._active_removals == set()
+
+    @pytest.mark.parametrize(
+        "during_lookup",
+        ["whois", "rejoin", "guestlist"],
+    )
+    async def test_generation_is_rechecked_after_lookup(self, during_lookup):
+        context = idle_context(make_entry(welcome=11, warn=12))
+        calls = record_bot_calls(context)
+        newer = make_entry("g2", welcome=61, joined=301)
+
+        async def lookup(**kwargs):
+            pending = context.chat_data[PENDING_KEY]
+            if during_lookup == "rejoin":
+                pending[7] = newer
+            else:
+                pending.pop(7)
+            return live(GUEST)
+
+        context.bot.get_chat_member.side_effect = lookup
+
+        await kick_idle(context)
+
+        assert calls == []
+        context.bot.ban_chat_member.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        expected = {7: newer} if during_lookup == "rejoin" else {}
+        assert context.chat_data[PENDING_KEY] == expected
+        assert onboarding._active_removals == set()
 
     async def test_notice_or_delete_failure_keeps_remaining_cleanup(self):
         context = idle_context(make_entry(welcome=11, warn=12, joined=13))
@@ -1466,7 +1585,6 @@ class TestEnrollment:
                 )
                 stale = make_context(context.chat_data)
                 stale_calls = record_bot_calls(stale)
-                stale.bot.get_chat_member = AsyncMock(return_value=live(SECOND))
                 stale.job = idle_job("old", user_id=8)
                 await kick_idle(stale)
                 stale_runs.append(stale_calls)
@@ -2084,10 +2202,6 @@ class TestGuestlist:
         assert context.chat_data == {}
 
 
-def live(user, status=ChatMemberStatus.MEMBER, is_member=True):
-    return SimpleNamespace(user=user, status=status, is_member=is_member)
-
-
 def kick_context(chat_data=None, members=None):
     context = make_context({} if chat_data is None else chat_data)
     calls = record_bot_calls(context)
@@ -2227,7 +2341,6 @@ class TestManualKick:
         assert names(calls) == [
             "lookup",
             "ban",
-            "unban",
             "send",
             "schedule",
             "delete",
@@ -2235,7 +2348,7 @@ class TestManualKick:
             "delete",
         ]
         assert calls[0][1] == {"chat_id": CHAT_ID, "user_id": 7}
-        assert calls[3][1] == {
+        assert calls[2][1] == {
             "chat_id": CHAT_ID,
             "text": kick_message.format(name=get_mention(7, "<Guest>")),
             "parse_mode": ParseMode.HTML,
@@ -2269,8 +2382,8 @@ class TestManualKick:
             context,
         )
 
-        assert names(calls) == ["lookup", "ban", "unban", "send", "schedule"]
-        assert calls[3][1]["text"] == kick_message.format(name=get_mention(8, "Second"))
+        assert names(calls) == ["lookup", "ban", "send", "schedule"]
+        assert calls[2][1]["text"] == kick_message.format(name=get_mention(8, "Second"))
         context.bot.delete_message.assert_not_awaited()
         assert context.chat_data == {
             "@guest": 7,
@@ -2284,8 +2397,8 @@ class TestManualKick:
 
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
-        assert names(calls) == ["lookup", "ban", "unban", "send", "schedule"]
-        assert calls[3][1] == {
+        assert names(calls) == ["lookup", "ban", "send", "schedule"]
+        assert calls[2][1] == {
             "chat_id": CHAT_ID,
             "text": kick_message.format(name=get_mention(7, "@guest")),
             "parse_mode": ParseMode.HTML,
@@ -2305,7 +2418,7 @@ class TestManualKick:
         await kick_command(admin_command("/kick @guest", mentions=["@guest"]), context)
 
         legacy.schedule_removal.assert_called_once()
-        assert calls[3][1]["text"] == kick_message.format(name=get_mention(7, "@guest"))
+        assert calls[2][1]["text"] == kick_message.format(name=get_mention(7, "@guest"))
         assert deleted_ids(context) == [11, 12]
         assert context.chat_data == {}
 
@@ -2557,6 +2670,8 @@ class TestManualKick:
         assert onboarding._active_removals == set()
         assert context.chat_data[PENDING_KEY] == {7: entry}
 
+        context.bot.get_chat_member.side_effect = None
+        context.bot.get_chat_member.return_value = live(GUEST)
         await replay(context, retry)
 
         assert names(calls).count("ban") == 1
@@ -2579,7 +2694,7 @@ class TestManualKick:
         try:
             await asyncio.wait_for(entered.wait(), 2)
             await kick_command(admin_command("/kick", reply=GUEST_POST), context)
-            context.bot.get_chat_member.assert_not_awaited()
+            assert names(calls).count("lookup") == 1
             replies.text.assert_not_awaited()
         finally:
             release.set()

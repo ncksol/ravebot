@@ -436,14 +436,8 @@ async def _remove_member(
     except TelegramError as e:
         logger.error(f"Failed to remove user {user_id} from chat {chat_id}: {e}")
         return False
-
-    if chat_type == ChatType.SUPERGROUP:
-        try:
-            await context.bot.unban_chat_member(
-                chat_id=chat_id, user_id=user_id, only_if_banned=True
-            )
-        except TelegramError as e:
-            logger.warning(f"Failed to unban user {user_id} in chat {chat_id}: {e}")
+    # Never unban: the bounded ban lapses by itself, so it cannot lift a ban
+    # that an admin or another bot placed meanwhile.
     return True
 
 
@@ -481,6 +475,17 @@ async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning(f"Failed to delete kick notice in chat {job.chat_id}: {e}")
 
 
+def _is_absent(member) -> bool:
+    status = member.status
+    return status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED) or (
+        status == ChatMemberStatus.RESTRICTED and not getattr(member, "is_member", True)
+    )
+
+
+def _is_privileged(member) -> bool:
+    return member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
+
+
 async def kick_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
     job = context.job
     chat_id, user_id = job.chat_id, job.user_id
@@ -501,22 +506,48 @@ async def kick_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    _pending_view(context.chat_data).pop(user_id, None)
-    ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=True)
-    _forget_member(context.chat_data, user_id)
-    context.user_data.pop("new_member", None)
     _active_removals.add(key)
     try:
-        removed = await _remove_member(
-            context, chat_id, job.data.get("chat_type"), user_id
-        )
-        if not removed:
-            logger.error(f"Idle user {user_id} was not removed from chat {chat_id}")
-            return
-        await _post_kick_notice(context, chat_id, user_id, entry.get("name"))
-        await _delete_ids(context, chat_id, ids)
+        await _kick_idle_after_live_check(context, job, chat_id, user_id)
     finally:
         _active_removals.discard(key)
+
+
+async def _kick_idle_after_live_check(
+    context: ContextTypes.DEFAULT_TYPE, job: Job, chat_id: int, user_id: int
+) -> None:
+    try:
+        member = await context.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+    except TelegramError as e:
+        logger.error(f"Failed to check idle user {user_id} in chat {chat_id}: {e}")
+        return
+
+    # #whois, /guestlist, a departure or a rejoin may have run during the lookup.
+    entry = _entry_matches(context.chat_data, user_id, job)
+    if entry is None:
+        return
+
+    _pending_view(context.chat_data).pop(user_id, None)
+    context.user_data.pop("new_member", None)
+    if _is_privileged(member):
+        logger.info(f"Idle user {user_id} in chat {chat_id} is now an admin")
+        _pop_legacy_keys(context.chat_data, user_id)
+        return
+    if _is_absent(member):
+        logger.info(f"Idle user {user_id} already left chat {chat_id}")
+        ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=False)
+        _forget_member(context.chat_data, user_id)
+        await _delete_ids(context, chat_id, ids)
+        return
+
+    ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=True)
+    _forget_member(context.chat_data, user_id)
+    removed = await _remove_member(context, chat_id, job.data.get("chat_type"), user_id)
+    if not removed:
+        logger.error(f"Idle user {user_id} was not removed from chat {chat_id}")
+        return
+    await _post_kick_notice(context, chat_id, user_id, entry.get("name"))
+    await _delete_ids(context, chat_id, ids)
 
 
 async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -748,13 +779,10 @@ async def _kick_after_live_check(
         await _reply_text(message, kick_failed_message)
         return
 
-    status = member.status
-    if status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED) or (
-        status == ChatMemberStatus.RESTRICTED and not member.is_member
-    ):
+    if _is_absent(member):
         await _reply_text(message, kick_not_member_message)
         return
-    if status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR):
+    if _is_privileged(member):
         await _reply_text(message, kick_forbidden_target_message)
         return
     live_username = (member.user.username or "").lower()
