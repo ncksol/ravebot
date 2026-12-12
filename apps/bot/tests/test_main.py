@@ -1,3 +1,4 @@
+import io
 import logging
 
 import pytest
@@ -26,6 +27,7 @@ from text import (
     kick_message,
     no_upcoming_events_message,
 )
+import utils
 from utils import get_mention
 
 
@@ -1447,4 +1449,34 @@ class TestCreateEventLogs:
         logged = _rendered(info) + "\n" + _rendered(error)
         assert f"unit (ID: {MEMBER_ID}): {RA_EVENT_URL}, domain: ra.co" in logged
         assert f"Event processing failed for URL: {RA_EVENT_URL}" in logged
+        assert "code=secret" not in logged and "frag" not in logged
+
+    @pytest.mark.parametrize(
+        "formatter",
+        [utils.LineSafeFormatter("%(levelname)s - %(message)s"), utils.JsonFormatter()],
+        ids=["plain", "json"],
+    )
+    @pytest.mark.asyncio
+    async def test_dice_url_reaches_scraper_but_not_logs(self, formatter):
+        url = "https://dice.fm/event/test?code=secret#frag"
+        update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+        update.effective_user.username = "unit"
+        update.effective_message.parse_entities.return_value = {object(): url}
+        context = _command_context()
+        response = MagicMock(status=200)
+        response.read.return_value = b"<html></html>"
+        handler = utils.logger.handlers[0]
+        stream = io.StringIO()
+
+        with (
+            patch("main.is_rate_limited", return_value=False),
+            patch("dice.urllib.request.urlopen", return_value=response) as urlopen,
+            patch.object(handler, "stream", stream),
+            patch.object(handler, "formatter", formatter),
+        ):
+            await create_event_command(update, context)
+
+        assert urlopen.call_args.args[0].full_url == url
+        logged = stream.getvalue()
+        assert "Retrieving the URL: https://dice.fm/event/test" in logged
         assert "code=secret" not in logged and "frag" not in logged

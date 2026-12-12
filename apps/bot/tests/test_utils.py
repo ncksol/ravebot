@@ -10,6 +10,7 @@ import utils
 from utils import cut_string, get_name, get_mention, format_event_date
 
 BOT_DIR = Path(__file__).resolve().parents[1]
+LINE_BREAKS = [chr(c) for c in range(0x10000) if len(f"a{chr(c)}b".splitlines()) > 1]
 
 
 class TestLogger:
@@ -62,6 +63,43 @@ class TestLogger:
         assert lines[0] == "ERROR - user a\\nb"
         assert lines[1] == "Traceback (most recent call last):"
         assert lines[-1] == "RuntimeError: boom"
+
+    @pytest.mark.parametrize("brk", LINE_BREAKS, ids=[hex(ord(c)) for c in LINE_BREAKS])
+    def test_plain_formatter_escapes_every_line_break(self, brk):
+        record = logging.LogRecord(
+            "utils", logging.INFO, "", 0, "user %s", (f"a{brk}b",), None
+        )
+
+        line = utils.LineSafeFormatter("%(message)s").format(record)
+
+        assert line.splitlines() == [line]
+        assert line == "user a" + brk.encode("unicode_escape").decode("ascii") + "b"
+
+    @pytest.mark.parametrize(
+        "formatter",
+        [utils.LineSafeFormatter("%(message)s"), utils.JsonFormatter()],
+        ids=["plain", "json"],
+    )
+    def test_formatters_strip_url_queries(self, formatter):
+        try:
+            raise RuntimeError("bad https://ra.co/e?code=secret3#frag3")
+        except RuntimeError:
+            exc_info = sys.exc_info()
+        record = logging.LogRecord(
+            "utils",
+            logging.ERROR,
+            "",
+            0,
+            "GET %s then %s",
+            ("https://dice.fm/event/x;p=1?code=secret1#frag1", "HTTP://A.b/y?secret2"),
+            exc_info,
+        )
+
+        output = formatter.format(record)
+
+        assert "https://dice.fm/event/x then http://A.b/y" in output
+        assert "RuntimeError: bad https://ra.co/e" in output
+        assert "secret" not in output and "frag" not in output and "p=1" not in output
 
 
 class TestRedactUrlForLog:

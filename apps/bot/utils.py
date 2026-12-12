@@ -1,8 +1,20 @@
 import logging, datetime, sys, json
 import html
+import re
 from urllib.parse import urlparse, urlunparse
 
 from settings import LoggingConfiguration
+
+_LOG_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_LINE_BREAKS = {
+    ord(c): c.encode("unicode_escape").decode("ascii")
+    for c in "\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+}
+
+
+def strip_log_urls(text: str) -> str:
+    """Drop parameters, queries and fragments from URLs in log text."""
+    return _LOG_URL.sub(lambda match: redact_url_for_log(match.group()), text)
 
 
 # Custom JSON formatter for structured logging
@@ -12,19 +24,25 @@ class JsonFormatter(logging.Formatter):
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": strip_log_urls(record.getMessage()),
         }
         if record.exc_info:
             log_data["exception"] = self.formatException(record.exc_info)
         return json.dumps(log_data)
+
+    def formatException(self, ei):
+        return strip_log_urls(super().formatException(ei))
 
 
 class LineSafeFormatter(logging.Formatter):
     """Plain-text formatter that keeps each record's message line on one line."""
 
     def formatMessage(self, record):
-        line = super().formatMessage(record)
-        return line.replace("\r", "\\r").replace("\n", "\\n")
+        line = strip_log_urls(super().formatMessage(record))
+        return line.translate(_LINE_BREAKS)
+
+    def formatException(self, ei):
+        return strip_log_urls(super().formatException(ei))
 
 
 # Set up the logger
