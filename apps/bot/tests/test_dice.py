@@ -367,6 +367,194 @@ class TestDiceTransport:
         response.raw.stream.assert_not_called()
 
 
+DROP = object()
+PAGE_URL = "https://www.dice.fm/event/slug;p?code=x#s"
+
+
+def _ld_html(*blocks):
+    scripts = "".join(
+        '<script type="application/ld+json">'
+        + (block if isinstance(block, str) else json.dumps(block))
+        + "</script>"
+        for block in blocks
+    )
+    return f"<html><head>{scripts}</head><body></body></html>"
+
+
+def _ld_event(**fields):
+    node = {
+        "@type": "MusicEvent",
+        "name": "Night",
+        "startDate": "2026-12-12T20:00:00",
+        "endDate": "2026-12-12T23:00:00",
+        "description": "Desc",
+        "location": {
+            "@type": "Place",
+            "name": "MOTH Club",
+            "address": {"streetAddress": "Valette St"},
+        },
+    }
+    node.update(fields)
+    return {key: value for key, value in node.items() if value is not DROP}
+
+
+def _parse(*blocks, url=PAGE_URL):
+    return dice.parse_dice_json_ld(_ld_html(*blocks), url)
+
+
+class TestParseDiceJsonLd:
+    @pytest.fixture(autouse=True)
+    def london(self):
+        with patch.object(dice.CalendarConfiguration, "timezone", "Europe/London"):
+            yield
+
+    def test_first_usable_event_fields(self):
+        event = _parse("{not json", [{"@type": "Organization"}, _ld_event()])
+
+        assert (
+            event.title,
+            event.description,
+            event.location,
+            event.start_time,
+            event.end_time,
+            event.url,
+            event.event_id,
+        ) == (
+            "Night",
+            "Desc",
+            "MOTH Club",
+            "2026-12-12T20:00:00",
+            "2026-12-12T23:00:00",
+            "https://www.dice.fm/event/slug",
+            None,
+        )
+
+    @pytest.mark.parametrize(
+        "event_type", ["Event", "MusicEvent", ["Thing", "MusicEvent"], ["Event"]]
+    )
+    def test_event_types(self, event_type):
+        assert _parse(_ld_event(**{"@type": event_type})).title == "Night"
+
+    @pytest.mark.parametrize(
+        "event_type", ["Organization", ["Thing"], "musicevent", 5, DROP]
+    )
+    def test_wrong_type_is_ignored(self, event_type):
+        assert _parse(_ld_event(**{"@type": event_type})) is None
+
+    def test_usable_parent_wins_over_graph_child(self):
+        parent = _ld_event(name="Parent", **{"@graph": [_ld_event(name="Child")]})
+
+        assert _parse(parent).title == "Parent"
+
+    def test_graph_child_wins_when_parent_unusable(self):
+        parent = _ld_event(name="", **{"@graph": [_ld_event(name="Child")]})
+
+        assert _parse(parent).title == "Child"
+
+    def test_graph_wrapper_without_type(self):
+        wrapper = {"@context": "https://schema.org", "@graph": [_ld_event()]}
+
+        assert _parse(wrapper).title == "Night"
+
+    def test_document_order_is_depth_first(self):
+        first = _ld_event(name="", **{"@graph": [[_ld_event(name="Nested")]]})
+
+        assert _parse([first, _ld_event(name="Sibling")]).title == "Nested"
+
+    def test_deeply_nested_json_is_skipped(self):
+        depth = 100_000
+        deep = "[" * depth + "]" * depth
+
+        assert _parse(deep, _ld_event(name="Later")).title == "Later"
+
+    @pytest.mark.parametrize("field", ["name", "startDate", "endDate"])
+    @pytest.mark.parametrize("value", ["", None, 5, ["x"], DROP])
+    def test_unusable_field_skips_to_later_candidate(self, field, value):
+        bad = _ld_event(**{field: value})
+
+        assert _parse(bad) is None
+        assert _parse(bad, _ld_event(name="Later")).title == "Later"
+
+    @pytest.mark.parametrize("field", ["startDate", "endDate"])
+    def test_impossible_date_skips_to_later_candidate(self, field):
+        bad = _ld_event(**{field: "2026-02-30T20:00:00"})
+
+        assert _parse(bad) is None
+        assert _parse([bad, _ld_event(name="Later")]).title == "Later"
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            "",
+            "<html></html>",
+            '<script type="application/ld+json"></script>',
+            '<script type="application/ld+json">{oops</script>',
+            '<script type="application/json">{"@type": "Event"}</script>',
+        ],
+    )
+    def test_no_event(self, html):
+        assert dice.parse_dice_json_ld(html, PAGE_URL) is None
+
+    @pytest.mark.parametrize(
+        ("location", "expected"),
+        [
+            ("Venue String", "Venue String"),
+            ({"name": "Hall", "address": {"streetAddress": "1 St"}}, "Hall"),
+            ({"name": "", "address": {"streetAddress": "1 St"}}, "1 St"),
+            ({"address": {"streetAddress": "1 St"}}, "1 St"),
+            ({"name": 5, "address": "2 Road"}, "2 Road"),
+            ({"name": 5, "address": {"streetAddress": 7}}, ""),
+            ({"name": None, "address": 5}, ""),
+            ({}, ""),
+            (5, ""),
+            (DROP, ""),
+        ],
+    )
+    def test_location(self, location, expected):
+        assert _parse(_ld_event(location=location)).location == expected
+
+    @pytest.mark.parametrize("description", [5, None, ["x"], DROP])
+    def test_non_string_description_is_blank(self, description):
+        assert _parse(_ld_event(description=description)).description == ""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("2026-12-12T23:00:00Z", "2026-12-12T23:00:00"),
+            ("2026-07-12T23:00:00+00:00", "2026-07-13T00:00:00"),
+            ("2026-07-12T23:00:00+0000", "2026-07-13T00:00:00"),
+            ("2026-07-12T22:00:00.123456Z", "2026-07-12T23:00:00"),
+            ("2026-07-12T23:00:00", "2026-07-12T23:00:00"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("field", "attribute"), [("startDate", "start_time"), ("endDate", "end_time")]
+    )
+    def test_dates_in_calendar_time(self, field, attribute, value, expected):
+        event = _parse(_ld_event(**{field: value}))
+
+        assert getattr(event, attribute) == expected
+
+    @pytest.mark.parametrize("zone", ["Not/AZone", "../etc", ""])
+    @pytest.mark.parametrize(
+        "start", ["2026-12-12T20:00:00", "2026-12-12T20:00:00+00:00"]
+    )
+    @patch("dice.logger.error")
+    def test_invalid_timezone(self, error, start, zone):
+        with patch.object(dice.CalendarConfiguration, "timezone", zone):
+            assert _parse(_ld_event(startDate=start)) is None
+
+        assert error.call_args.args[0] == "Invalid calendar timezone"
+
+    @pytest.mark.parametrize("field", ["startDate", "endDate"])
+    def test_conversion_overflow_skips_candidate(self, field):
+        overflow = _ld_event(**{field: "9999-12-31T23:59:59-12:00"})
+
+        with patch.object(dice.CalendarConfiguration, "timezone", "UTC"):
+            assert _parse(overflow) is None
+            assert _parse(overflow, _ld_event(name="Later")).title == "Later"
+
+
 class TestGetDiceEventId:
     @patch("dice.urllib.request.urlopen")
     def test_get_dice_event_id_success(self, mock_urlopen):

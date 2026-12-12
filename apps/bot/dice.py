@@ -1,13 +1,16 @@
 import asyncio
+import datetime
 import time
 import urllib.request
 import json
 from collections.abc import Iterator
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, urlunparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from bs4 import BeautifulSoup
 
+from settings import CalendarConfiguration
 from utils import (
     logger,
     format_event_date,
@@ -139,6 +142,100 @@ def fetch_dice_event_html(url: str) -> tuple[str, str] | None:
                 return None
 
     logger.error("Too many Dice redirects")
+    return None
+
+
+EVENT_TYPES = {"Event", "MusicEvent"}
+EVENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _json_ld_nodes(data) -> Iterator[dict]:
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(reversed(item))
+        elif isinstance(item, dict):
+            yield item
+            graph = item.get("@graph")
+            if isinstance(graph, list):
+                stack.append(graph)
+
+
+def _is_event_node(node: dict) -> bool:
+    event_type = node.get("@type")
+    if isinstance(event_type, str):
+        return event_type in EVENT_TYPES
+    if isinstance(event_type, list):
+        return any(isinstance(t, str) and t in EVENT_TYPES for t in event_type)
+    return False
+
+
+def _calendar_time(value: str, tz: ZoneInfo) -> str | None:
+    try:
+        dt = datetime.datetime.fromisoformat(value)
+        if dt.tzinfo is not None and dt.utcoffset() is not None:
+            dt = dt.astimezone(tz)
+    except (ValueError, OverflowError):
+        return None
+    return dt.strftime(EVENT_TIME_FORMAT)
+
+
+def _event_location(location) -> str:
+    if isinstance(location, str):
+        return location
+    if not isinstance(location, dict):
+        return ""
+    name = location.get("name")
+    if isinstance(name, str) and name:
+        return name
+    address = location.get("address")
+    if isinstance(address, dict):
+        street = address.get("streetAddress")
+        return street if isinstance(street, str) else ""
+    return address if isinstance(address, str) else ""
+
+
+def _event_from_node(node: dict, url: str, tz: ZoneInfo) -> Event | None:
+    name, start, end = (node.get(key) for key in ("name", "startDate", "endDate"))
+    if not all(isinstance(value, str) and value for value in (name, start, end)):
+        return None
+    start_time = _calendar_time(start, tz)
+    end_time = _calendar_time(end, tz)
+    if start_time is None or end_time is None:
+        return None
+    description = node.get("description")
+    return Event(
+        title=name,
+        start_time=start_time,
+        end_time=end_time,
+        location=_event_location(node.get("location")),
+        url=url,
+        description=description if isinstance(description, str) else "",
+    )
+
+
+def parse_dice_json_ld(html: str, url: str) -> Event | None:
+    try:
+        tz = ZoneInfo(CalendarConfiguration.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.error("Invalid calendar timezone")
+        return None
+
+    event_url = urlunparse(urlparse(url)._replace(params="", query="", fragment=""))
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(tag.string or tag.get_text())
+        except (ValueError, RecursionError):
+            continue
+        for node in _json_ld_nodes(data):
+            if not _is_event_node(node):
+                continue
+            event = _event_from_node(node, event_url, tz)
+            if event is not None:
+                return event
+    logger.error("No usable Dice JSON-LD event found")
     return None
 
 
