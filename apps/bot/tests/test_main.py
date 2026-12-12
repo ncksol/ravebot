@@ -35,6 +35,7 @@ from models import Cache, Event
 import dice
 from text import (
     admin_access_error_message,
+    calendar_unavailable_message,
     duplicate_event_question_message,
     event_creation_error_message,
     events_truncated_message,
@@ -380,7 +381,7 @@ class TestUpdateCache:
         context = MagicMock()
         context.chat_data = {}
 
-        await update_cache(context)
+        assert await update_cache(context) is True
 
         assert "cache" in context.chat_data
         assert context.chat_data["cache"].events == mock_events
@@ -401,15 +402,27 @@ class TestUpdateCache:
                 description="Existing description",
             )
         ]
-        existing_cache = Cache(datetime.datetime(2024, 1, 1), existing_events)
+        legacy_timestamp = datetime.datetime(2024, 1, 1)
+        existing_cache = Cache(legacy_timestamp, existing_events)
         mock_get_events.return_value = None
         context = MagicMock()
         context.chat_data = {"cache": existing_cache}
 
-        await update_cache(context)
+        assert await update_cache(context) is False
 
         assert context.chat_data["cache"] is existing_cache
         assert context.chat_data["cache"].events == existing_events
+        assert existing_cache.last_update is legacy_timestamp
+
+    @pytest.mark.asyncio
+    @patch("main.get_events", return_value=None)
+    async def test_update_cache_cold_failure_writes_nothing(self, mock_get_events):
+        context = MagicMock()
+        context.chat_data = {}
+
+        assert await update_cache(context) is False
+
+        assert context.chat_data == {}
 
     @pytest.mark.asyncio
     @patch("main.get_events")
@@ -429,11 +442,64 @@ class TestUpdateCache:
         context = MagicMock()
         context.chat_data = {"cache": existing_cache}
 
-        await update_cache(context)
+        assert await update_cache(context) is True
 
         assert context.chat_data["cache"] is existing_cache
         assert context.chat_data["cache"].events == []
         assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
+
+    @pytest.mark.asyncio
+    @patch("main.get_events")
+    async def test_update_cache_writes_explicit_empty_target(self, mock_get_events):
+        mock_get_events.return_value = [_event("Target")]
+        own_cache = Cache(datetime.datetime(2024, 1, 1), [_event("Own")])
+        context = MagicMock()
+        context.chat_data = {"cache": own_cache}
+        target = {}
+
+        assert await update_cache(context, chat_data=target) is True
+
+        assert [event.title for event in target["cache"].events] == ["Target"]
+        assert context.chat_data == {"cache": own_cache}
+        assert [event.title for event in own_cache.events] == ["Own"]
+
+    @pytest.mark.asyncio
+    async def test_older_fetch_cannot_replace_newer_cache(self):
+        context = MagicMock()
+        context.chat_data = {}
+        newer_stamp = datetime.datetime.now(datetime.timezone.utc) + (
+            datetime.timedelta(hours=1)
+        )
+        newer = Cache(newer_stamp, [_event("Newer")])
+
+        def slow_fetch():
+            # A newer write lands after this fetch started but before it returns.
+            context.chat_data["cache"] = newer
+            return [_event("Older")]
+
+        with patch("main.get_events", side_effect=slow_fetch):
+            assert await update_cache(context) is True
+
+        assert context.chat_data["cache"] is newer
+        assert newer.last_update is newer_stamp
+        assert [event.title for event in newer.events] == ["Newer"]
+
+    @pytest.mark.asyncio
+    async def test_naive_cache_written_during_fetch_is_replaced(self):
+        context = MagicMock()
+        legacy = Cache(datetime.datetime(2999, 1, 1), [_event("Legacy")])
+
+        def fetch():
+            context.chat_data["cache"] = legacy
+            return [_event("Fresh")]
+
+        context.chat_data = {}
+        with patch("main.get_events", side_effect=fetch):
+            assert await update_cache(context) is True
+
+        assert context.chat_data["cache"] is legacy
+        assert [event.title for event in legacy.events] == ["Fresh"]
+        assert legacy.last_update.tzinfo is datetime.timezone.utc
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -567,12 +633,41 @@ class TestGetRaveMessage:
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
     async def test_get_rave_message_refreshes_missing_cache(self, mock_update_cache):
+        mock_update_cache.return_value = False
         context = MagicMock()
         context.chat_data = {}
 
         message = await get_rave_message(context)
 
-        assert message is not None
+        assert message == upcoming_events_header + calendar_unavailable_message
+        assert calendar_unavailable_message in message
+        assert no_upcoming_events_message not in message
+        mock_update_cache.assert_awaited_once_with(context)
+
+    @pytest.mark.asyncio
+    async def test_cold_start_with_empty_calendar_says_no_events(self):
+        context = MagicMock()
+        context.chat_data = {}
+
+        with patch("main.get_events", return_value=[]):
+            message = await get_rave_message(context)
+
+        assert message == upcoming_events_header + no_upcoming_events_message
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock, return_value=False)
+    async def test_stale_cache_survives_failed_refresh(self, mock_update_cache):
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
+            [_event("Kept")],
+        )
+        context.chat_data = {"cache": cache}
+
+        message = await get_rave_message(context)
+
+        assert message == format_rave_message([_event("Kept")])
+        assert calendar_unavailable_message not in message
         mock_update_cache.assert_awaited_once_with(context)
 
     @pytest.mark.asyncio

@@ -63,6 +63,7 @@ from text import (
     admin_access_error_message,
     upcoming_events_header,
     no_upcoming_events_message,
+    calendar_unavailable_message,
     events_truncated_message,
     duplicate_event_message,
     duplicate_event_question_message,
@@ -636,10 +637,14 @@ async def clean_up_old_announcement(
         logger.warning(f"Failed to delete old announcement: {e.message}")
 
 
+def _is_aware(value: datetime.datetime) -> bool:
+    return value.tzinfo is not None and value.utcoffset() is not None
+
+
 def _cache_needs_refresh(cache: Cache | None) -> bool:
     if cache is None:
         return True
-    if cache.last_update.tzinfo is None or cache.last_update.utcoffset() is None:
+    if not _is_aware(cache.last_update):
         return True
     try:
         return get_calendar_date(cache.last_update) != get_calendar_date()
@@ -654,7 +659,7 @@ async def get_rave_message(context: ContextTypes.DEFAULT_TYPE):
         cache = context.chat_data.get("cache", cache)
 
     if cache is None:
-        return upcoming_events_header + no_upcoming_events_message
+        return upcoming_events_header + calendar_unavailable_message
     return format_rave_message(cache.events)
 
 
@@ -701,17 +706,29 @@ def format_rave_message(events: list[Event]) -> str:
     return upcoming_events_header + "".join(lines[:shown]) + footer(len(lines) - shown)
 
 
-async def update_cache(context: ContextTypes.DEFAULT_TYPE):
+async def update_cache(
+    context: ContextTypes.DEFAULT_TYPE, chat_data: dict | None = None
+) -> bool:
+    data = context.chat_data if chat_data is None else chat_data
+    started = datetime.datetime.now(datetime.timezone.utc)
     events = await asyncio.to_thread(get_events)
     if events is None:
         logger.warning("API failure, keeping existing cache")
-        return
-    cache = context.chat_data.get("cache")
+        return False
+    cache = data.get("cache")
+    if (
+        cache is not None
+        and _is_aware(cache.last_update)
+        and cache.last_update > started
+    ):
+        logger.info("Newer cache already stored; discarding older fetch")
+        return True
     if cache is None:
         cache = Cache(datetime.datetime.now(datetime.timezone.utc), [])
     cache.update(events)
-    context.chat_data["cache"] = cache
+    data["cache"] = cache
     logger.info(f"Cache updated with {len(events)} events")
+    return True
 
 
 def register_handlers(application: Application) -> None:
