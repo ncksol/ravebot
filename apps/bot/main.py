@@ -84,6 +84,9 @@ LAST_ANNOUNCEMENT_UPDATE_KEY = "last_announcement_update"
 # Telegram also caps raw message text at 32768 UTF-8 bytes; PTB has no constant.
 MAX_MESSAGE_HTML_BYTES = 32768
 
+# Per-loop, per-chat locks serializing announcement updates. Never persisted.
+_announcement_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
 RATE_LIMIT_MAX_REQUESTS = 3  # Max 3 requests per minute per user
@@ -513,9 +516,13 @@ def is_recoverable_announcement_edit_error(error_message: str) -> bool:
 
 
 def record_announcement_update_status(
-    context: ContextTypes.DEFAULT_TYPE, outcome: str, reason: str
+    context: ContextTypes.DEFAULT_TYPE,
+    outcome: str,
+    reason: str,
+    chat_data: dict | None = None,
 ):
-    context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
+    data = context.chat_data if chat_data is None else chat_data
+    data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S"
         ),
@@ -531,15 +538,46 @@ async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
     await update_announcement(context, job.chat_id)
 
 
-async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    old_announcement_id = None
-    if (
-        "announcement_id" in context.chat_data
-        and context.chat_data["announcement_id"] is not None
-    ):
-        old_announcement_id = int(context.chat_data["announcement_id"])
+def _announcement_lock(chat_id: int) -> asyncio.Lock:
+    key = (id(asyncio.get_running_loop()), chat_id)
+    return _announcement_locks.setdefault(key, asyncio.Lock())
 
-    message = await get_rave_message(context)
+
+async def update_announcement(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    force_refresh: bool = False,
+    chat_data: dict | None = None,
+):
+    data = context.chat_data if chat_data is None else chat_data
+    async with _announcement_lock(chat_id):
+        await _refresh_and_publish_announcement(context, chat_id, force_refresh, data)
+
+
+async def _refresh_and_publish_announcement(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, force_refresh: bool, data: dict
+):
+    """Runs only under the chat's announcement lock (see update_announcement)."""
+    old_announcement_id = None
+    if data.get("announcement_id") is not None:
+        old_announcement_id = int(data["announcement_id"])
+
+    cache = data.get("cache")
+    if force_refresh or _cache_needs_refresh(cache):
+        if not await update_cache(context, chat_data=data):
+            reason = (
+                "calendar fetch failed"
+                if cache is None
+                else "calendar fetch failed (kept cached events)"
+            )
+            logger.error(f"Announcement not updated: {reason}")
+            record_announcement_update_status(
+                context, "failure", reason, chat_data=data
+            )
+            return
+        cache = data.get("cache")
+
+    message = format_rave_message(cache.events)
     msg_object = None
     should_create_new_message = old_announcement_id is None
 
@@ -567,11 +605,14 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
                         f"Failed to pin unchanged announcement message: {pin_error.message}"
                     )
                     record_announcement_update_status(
-                        context, "failure", f"pin failed: {pin_error.message}"
+                        context,
+                        "failure",
+                        f"pin failed: {pin_error.message}",
+                        chat_data=data,
                     )
                     return
                 record_announcement_update_status(
-                    context, "success", "message not modified"
+                    context, "success", "message not modified", chat_data=data
                 )
                 return
             if is_recoverable_announcement_edit_error(e.message):
@@ -580,9 +621,15 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             else:
                 logger.error(f"Failed to edit announcement message: {e.message}")
                 record_announcement_update_status(
-                    context, "failure", f"edit failed: {e.message}"
+                    context, "failure", f"edit failed: {e.message}", chat_data=data
                 )
                 return
+        except TelegramError as e:
+            logger.error(f"Failed to edit announcement message: {e.message}")
+            record_announcement_update_status(
+                context, "failure", f"edit failed: {e.message}", chat_data=data
+            )
+            return
 
     if should_create_new_message:
         try:
@@ -596,11 +643,11 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         except TelegramError as e:
             logger.error(f"Failed to create announcement message: {e.message}")
             record_announcement_update_status(
-                context, "failure", f"create failed: {e.message}"
+                context, "failure", f"create failed: {e.message}", chat_data=data
             )
             return
         # Store the new ID now so the next run edits it even if pinning fails.
-        context.chat_data["announcement_id"] = msg_object.message_id
+        data["announcement_id"] = msg_object.message_id
 
     if msg_object is not None:
         # Pin defensively on every update: re-pins the message if an admin manually
@@ -610,12 +657,14 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         except TelegramError as e:
             logger.error(f"Failed to pin announcement message: {e.message}")
             record_announcement_update_status(
-                context, "failure", f"pin failed: {e.message}"
+                context, "failure", f"pin failed: {e.message}", chat_data=data
             )
             return
 
-        context.chat_data["announcement_id"] = msg_object.message_id
-        record_announcement_update_status(context, "success", "announcement updated")
+        data["announcement_id"] = msg_object.message_id
+        record_announcement_update_status(
+            context, "success", "announcement updated", chat_data=data
+        )
         if (
             old_announcement_id is not None
             and msg_object.message_id != old_announcement_id
@@ -629,11 +678,11 @@ async def clean_up_old_announcement(
     """Try to unpin and delete an old announcement message."""
     try:
         await context.bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
-    except BadRequest as e:
+    except TelegramError as e:
         logger.warning(f"Failed to unpin old announcement: {e.message}")
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except BadRequest as e:
+    except TelegramError as e:
         logger.warning(f"Failed to delete old announcement: {e.message}")
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import io
 import logging
 import sys
@@ -16,7 +17,7 @@ from telegram import (
     User,
 )
 from telegram.constants import ChatType
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, ContextTypes
 from main import (
     MAX_MESSAGE_HTML_BYTES,
@@ -33,6 +34,7 @@ from main import (
 )
 from models import Cache, Event
 import dice
+import main
 from text import (
     admin_access_error_message,
     calendar_unavailable_message,
@@ -43,6 +45,13 @@ from text import (
     upcoming_events_header,
 )
 import utils
+
+
+@pytest.fixture(autouse=True)
+def _fresh_announcement_locks():
+    main._announcement_locks.clear()
+    yield
+    main._announcement_locks.clear()
 
 
 class TestRemoveJobIfExists:
@@ -138,15 +147,65 @@ class TestConfiguredAnnouncementJob:
         )
 
 
+def _refreshing_update_cache(events=()):
+    async def refresh(context, chat_data=None):
+        data = context.chat_data if chat_data is None else chat_data
+        data["cache"] = _fresh_cache(events)
+        return True
+
+    return AsyncMock(side_effect=refresh)
+
+
+def _fresh_cache(events=()):
+    return Cache(datetime.datetime.now(datetime.timezone.utc), list(events))
+
+
+def _stale_cache(events=()):
+    return Cache(
+        datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc), list(events)
+    )
+
+
+def _pinnable(message_id):
+    message = MagicMock()
+    message.message_id = message_id
+    message.pin = AsyncMock()
+    return message
+
+
+def _announcement_context(chat_data):
+    context = MagicMock()
+    context.chat_data = chat_data
+    context.bot_data = {}
+    for method in (
+        "send_message",
+        "edit_message_text",
+        "pin_chat_message",
+        "unpin_chat_message",
+        "delete_message",
+    ):
+        setattr(context.bot, method, AsyncMock())
+    return context
+
+
+def _assert_nothing_published(context):
+    context.bot.send_message.assert_not_awaited()
+    context.bot.edit_message_text.assert_not_awaited()
+    context.bot.pin_chat_message.assert_not_awaited()
+    context.bot.unpin_chat_message.assert_not_awaited()
+    context.bot.delete_message.assert_not_awaited()
+
+
 class TestUpdateAnnouncement:
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_edits_existing_message(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         edited_message = MagicMock()
         edited_message.message_id = 111
         edited_message.pin = AsyncMock()
@@ -164,15 +223,18 @@ class TestUpdateAnnouncement:
         edited_message.pin.assert_called_once_with(disable_notification=True)
         assert context.chat_data["announcement_id"] == 111
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        mock_update_cache.assert_awaited_once_with(context, chat_data=context.chat_data)
+        mock_format.assert_called_once_with([])
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_treats_not_modified_as_success(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -197,13 +259,14 @@ class TestUpdateAnnouncement:
         )
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_when_unchanged_pin_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -221,13 +284,14 @@ class TestUpdateAnnouncement:
         assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_recovers_from_stale_message_id(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         new_message = MagicMock()
         new_message.message_id = 222
         new_message.pin = AsyncMock()
@@ -256,13 +320,14 @@ class TestUpdateAnnouncement:
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_does_not_create_new_message_for_bad_html(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Broken"
+        mock_format.return_value = "<b>Broken"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -278,13 +343,14 @@ class TestUpdateAnnouncement:
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_when_send_message_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -303,13 +369,14 @@ class TestUpdateAnnouncement:
         )
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_and_keeps_new_id_when_pin_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         new_message = MagicMock()
         new_message.message_id = 222
         new_message.pin = AsyncMock(side_effect=TelegramError("Can't pin"))
@@ -333,11 +400,14 @@ class TestUpdateAnnouncement:
         context.bot.delete_message.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
-    async def test_update_removes_only_legacy_status(self, mock_get_rave_message):
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
+    async def test_update_removes_only_legacy_status(
+        self, mock_format, mock_update_cache
+    ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         edited_message = MagicMock()
         edited_message.message_id = 111
         edited_message.pin = AsyncMock()
@@ -359,6 +429,254 @@ class TestUpdateAnnouncement:
         assert context.bot_data == {"update_timers": {-2: True}}
         assert context.chat_data[K]["outcome"] == "success"
         assert set(context.chat_data[K]) == {"timestamp", "outcome", "reason"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_refresh", [False, True])
+    async def test_cold_refresh_failure_publishes_nothing(self, force_refresh):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context({})
+        refresh = AsyncMock(return_value=False)
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID, force_refresh=force_refresh)
+
+        refresh.assert_awaited_once_with(context, chat_data=context.chat_data)
+        _assert_nothing_published(context)
+        assert set(context.chat_data) == {K}
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == "calendar fetch failed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cache_factory, force_refresh",
+        [(_stale_cache, False), (_fresh_cache, True)],
+    )
+    async def test_warm_refresh_failure_keeps_announcement(
+        self, cache_factory, force_refresh
+    ):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        cache = cache_factory([_event("Kept")])
+        context = _announcement_context({"announcement_id": 111, "cache": cache})
+
+        with patch("main.update_cache", AsyncMock(return_value=False)):
+            await update_announcement(context, GROUP_ID, force_refresh=force_refresh)
+
+        _assert_nothing_published(context)
+        assert context.chat_data["announcement_id"] == 111
+        assert context.chat_data["cache"] is cache
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert (
+            context.chat_data[K]["reason"]
+            == "calendar fetch failed (kept cached events)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_forced_refresh_fetches_even_with_fresh_cache(self):
+        from main import update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache([_event("Old")])}
+        )
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+        refresh = _refreshing_update_cache([_event("Forced")])
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID, force_refresh=True)
+
+        refresh.assert_awaited_once_with(context, chat_data=context.chat_data)
+        text = context.bot.edit_message_text.await_args.kwargs["text"]
+        assert "Forced" in text
+        assert "Old" not in text
+
+    @pytest.mark.asyncio
+    async def test_fresh_cache_without_force_does_not_fetch(self):
+        from main import update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache([_event("Cached")])}
+        )
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+        refresh = _refreshing_update_cache()
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID)
+
+        refresh.assert_not_awaited()
+        assert "Cached" in context.bot.edit_message_text.await_args.kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_explicit_empty_target_receives_all_writes(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        own_cache = _fresh_cache([_event("Own")])
+        context = _announcement_context({"announcement_id": 5, "cache": own_cache})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(77))
+        target = {}
+
+        with patch("main.update_cache", _refreshing_update_cache([_event("Target")])):
+            await update_announcement(context, GROUP_ID, chat_data=target)
+
+        context.bot.edit_message_text.assert_not_awaited()
+        assert "Target" in context.bot.send_message.await_args.kwargs["text"]
+        assert target["announcement_id"] == 77
+        assert target[K]["outcome"] == "success"
+        assert [event.title for event in target["cache"].events] == ["Target"]
+        assert context.chat_data == {"announcement_id": 5, "cache": own_cache}
+        assert [event.title for event in own_cache.events] == ["Own"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [Forbidden("Not enough rights"), TimedOut()],
+        ids=["forbidden", "timeout"],
+    )
+    async def test_other_edit_errors_are_recorded(self, error):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.bot.edit_message_text = AsyncMock(side_effect=error)
+
+        await update_announcement(context, GROUP_ID)
+
+        context.bot.send_message.assert_not_awaited()
+        context.bot.pin_chat_message.assert_not_awaited()
+        assert context.chat_data["announcement_id"] == 111
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == f"edit failed: {error.message}"
+
+    @pytest.mark.asyncio
+    async def test_cleanup_errors_do_not_undo_success(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.bot.edit_message_text = AsyncMock(
+            side_effect=BadRequest("Message to edit not found")
+        )
+        context.bot.send_message = AsyncMock(return_value=_pinnable(222))
+        context.bot.unpin_chat_message = AsyncMock(side_effect=Forbidden("No rights"))
+        context.bot.delete_message = AsyncMock(side_effect=Forbidden("No rights"))
+
+        with patch("main.logger") as log:
+            await update_announcement(context, GROUP_ID)
+
+        context.bot.unpin_chat_message.assert_awaited_once_with(
+            chat_id=GROUP_ID, message_id=111
+        )
+        context.bot.delete_message.assert_awaited_once_with(
+            chat_id=GROUP_ID, message_id=111
+        )
+        warnings = [call.args[0] for call in log.warning.call_args_list]
+        assert "Failed to unpin old announcement: No rights" in warnings
+        assert "Failed to delete old announcement: No rights" in warnings
+        log.error.assert_not_called()
+        assert context.chat_data["announcement_id"] == 222
+        assert context.chat_data[K]["outcome"] == "success"
+        assert context.chat_data[K]["reason"] == "announcement updated"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_cold_updates_send_once(self):
+        from main import update_announcement
+
+        context = _announcement_context({})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(77))
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(77))
+
+        async def slow_refresh(ctx, chat_data=None):
+            await asyncio.sleep(0)
+            chat_data["cache"] = _fresh_cache([_event("Cold")])
+            return True
+
+        refresh = AsyncMock(side_effect=slow_refresh)
+        with patch("main.update_cache", refresh):
+            await asyncio.wait_for(
+                asyncio.gather(
+                    update_announcement(context, GROUP_ID),
+                    update_announcement(context, GROUP_ID),
+                ),
+                5,
+            )
+
+        refresh.assert_awaited_once()
+        context.bot.send_message.assert_awaited_once()
+        context.bot.edit_message_text.assert_awaited_once()
+        assert context.chat_data["announcement_id"] == 77
+
+    def test_locks_are_bound_to_their_event_loop(self):
+        from main import _announcement_lock
+
+        async def grab():
+            lock = _announcement_lock(GROUP_ID)
+            assert _announcement_lock(GROUP_ID) is lock
+            assert _announcement_lock(GROUP_ID + 1) is not lock
+            return lock, asyncio.get_running_loop()
+
+        first_lock, first_loop = asyncio.run(grab())
+        second_lock, second_loop = asyncio.run(grab())
+
+        assert first_loop is not second_loop
+        assert first_lock is not second_lock
+
+    @pytest.mark.asyncio
+    async def test_two_forced_refreshes_share_one_pin(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context({})
+        weeks = iter([[_event("Week A")], [_event("Week B", day=16)]])
+        fetched = []
+
+        def fetch():
+            week = next(weeks)
+            fetched.append(week[0].title)
+            return week
+
+        send_entered = asyncio.Event()
+        release_send = asyncio.Event()
+        second_entered = asyncio.Event()
+
+        async def blocking_send(**kwargs):
+            send_entered.set()
+            await release_send.wait()
+            return _pinnable(77)
+
+        context.bot.send_message = AsyncMock(side_effect=blocking_send)
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(77))
+
+        async def second_update():
+            second_entered.set()
+            await update_announcement(context, GROUP_ID, force_refresh=True)
+
+        with patch("main.get_events", side_effect=fetch):
+            first = asyncio.create_task(
+                update_announcement(context, GROUP_ID, force_refresh=True)
+            )
+            await asyncio.wait_for(send_entered.wait(), 5)
+            second = asyncio.create_task(second_update())
+            await asyncio.wait_for(second_entered.wait(), 5)
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+            assert fetched == ["Week A"]
+            context.bot.send_message.assert_awaited_once()
+            context.bot.edit_message_text.assert_not_awaited()
+
+            release_send.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert fetched == ["Week A", "Week B"]
+        context.bot.send_message.assert_awaited_once()
+        assert "Week A" in context.bot.send_message.await_args.kwargs["text"]
+        context.bot.edit_message_text.assert_awaited_once()
+        edit = context.bot.edit_message_text.await_args.kwargs
+        assert edit["message_id"] == 77
+        assert "Week B" in edit["text"]
+        assert context.chat_data["announcement_id"] == 77
+        assert context.chat_data[K]["outcome"] == "success"
 
 
 class TestUpdateCache:
