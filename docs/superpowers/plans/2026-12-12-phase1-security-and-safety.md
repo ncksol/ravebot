@@ -66,15 +66,15 @@ Anchors below are **pre-change** lines of `main` at `9697bb945b67b86b1d4a1fdcf7d
 **Files:** Modify `.github/workflows/azure-deploy.yml:3-139`; reference `.github/workflows/test.yml:1-11`. The offline workflow contract below travels with the plan; no new CI tooling or package.
 
 **Interfaces:**
-- Consumes: `workflow_run.{conclusion,event,head_branch,head_repository.full_name,head_sha}` or dispatch `GITHUB_REF`/`GITHUB_SHA`; `steps.version.outputs.version: str`.
+- Consumes: `workflow_run.{conclusion,event,head_branch,head_repository.full_name,head_sha}` or dispatch `GITHUB_REF`/`GITHUB_SHA`; `steps.version.outputs.version: str`; `secrets.ACR_USERNAME`/`secrets.ACR_PASSWORD` for the registry API probe in `id: image`.
 - Produces: `jobs.resolve.outputs.sha: str` (40 lowercase hex), `deploy.env.TARGET_SHA: str`, `steps.current.outputs.deploy: "true" | "false"`, `steps.pre_deploy_current.outputs.deploy: "true" | "false"`, `steps.version.outputs.{version: str, create_release: "true" | "false"}`, `steps.image.outputs.{build: str, ref: str, reused: "true" | "false"}` (image to promote; deployed digest or run-unique tag; whether the commit's existing `:${TARGET_SHA}` image was reused), SHA image tag and release tag **pointing to** that SHA.
 
-- [ ] **Step 1: Define the failing workflow contract.** From repo root assign this here-string to `$deployChecks`. Use a host Python with an **already available** YAML parser (PyYAML is present on the authoring host) and Git Bash on PATH, independent of the bot venv. No dispatch, network call, or Azure login. This tests the actual shell fragments, not a second implementation of their decisions:
+- [ ] **Step 1: Define the failing workflow contract.** From repo root assign this here-string to `$deployChecks`. Use a host Python with an **already available** YAML parser (PyYAML is present on the authoring host) and Git Bash with its `openssl` on PATH, independent of the bot venv. No dispatch, Azure login, or network call beyond the loopback registry the contract starts. This tests the actual shell fragments, not a second implementation of their decisions:
 
 ```powershell
 $deployChecks = @'
 from pathlib import Path
-import os, re, subprocess, tempfile, yaml
+import base64, http.server, json, os, re, socket, ssl, subprocess, tempfile, threading, urllib.parse, yaml
 w = yaml.load(Path(".github/workflows/azure-deploy.yml").read_text(), Loader=yaml.BaseLoader)
 j = w["jobs"]
 r, d = j["resolve"], j["deploy"]
@@ -97,12 +97,14 @@ def test_eligibility_and_lock():
     assert r["outputs"]["sha"] == "${{ steps.target.outputs.sha }}"
     assert r["steps"][0]["env"]["RUN_HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
     assert d["env"]["TARGET_SHA"] == steps[0]["with"]["ref"] == "${{ needs.resolve.outputs.sha }}"
-def shell(script, **env):
+def run_shell(script, **env):
     with tempfile.TemporaryDirectory() as td:
         p = subprocess.run(["bash","-eu","-o","pipefail","-c",script], cwd=td,
             env={**os.environ, **env, "GITHUB_OUTPUT":"result"}, capture_output=True, text=True)
         out = Path(td,"result")
-        return p.returncode, out.read_text().strip() if out.exists() else ""
+        return p.returncode, out.read_text().strip() if out.exists() else "", p.stdout + p.stderr
+def shell(script, **env):
+    return run_shell(script, **env)[:2]
 def test_target_resolution():
     script = r["steps"][0]["run"]
     def run(kind, ref, head):
@@ -138,42 +140,61 @@ LS_REMOTE = ('ls-remote) [ -z "${GIT_FAIL:-}" ] || return 2; shift 3; local p; '
 fake_docker = ('docker() { case "$1" in inspect) case "$2" in *RepoDigests*) [ -n "$DIGEST" ] && printf "%s\\n" "$DIGEST" ;; '
     '*) printf "PATH=/usr/bin\\n%s\\n" "${IMAGE_ENV:-}" ;; esac ;; '
     '*) printf "docker %s\\n" "$*" >> "$GITHUB_OUTPUT"; case "$1" in '
-    'manifest) [ -z "${MANIFEST_ERR:-}" ] || { printf "%s\\n" "$MANIFEST_ERR" >&2; return 1; } ;; '
-    'pull) [ -z "${PULL_FAIL:-}" ] ;; esac ;; esac; }\n')
+    'build) [ -z "${BUILD_FAIL:-}" ] ;; pull) [ -z "${PULL_FAIL:-}" ] ;; esac ;; esac; }\n')
+USER, PASSWORD, WRONG, TOKEN = "probe-user-7f3a", "probe-pass-9c1e", "probe-wrong-5e0d", "probe-token-4b2d"
+BASIC = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+SECRETS = (USER, PASSWORD, WRONG, TOKEN, BASIC[6:])
+MEDIA = {"application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.oci.image.manifest.v1+json"}
+CERT_CONFIG = (b"[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = localhost\n"
+    b"[ext]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,digitalSignature,keyCertSign\n"
+    b"subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n")
+PLAN, SEEN = {}, []
+class Registry(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth, path = self.headers.get("Authorization", ""), self.path
+        SEEN.append((self.server.server_address[1], path, auth, self.headers.get("Accept", "")))
+        if path.startswith("/v2/"):
+            key = "bearer" if auth == "Bearer " + TOKEN else "anon"
+        else:
+            key = ("token" if auth == BASIC else "denied") if path.startswith("/token") else "other"
+        status, headers, body = PLAN[key]
+        self.send_response(status)
+        for name, value in {**headers, "Content-Length": str(len(body))}.items():
+            self.send_header(name, value)
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args): pass
+def serve(tls):
+    class Server(http.server.ThreadingHTTPServer):
+        def handle_error(self, *args): pass
+        def get_request(self):  # TLS and plain HTTP share the port, so a plain request is seen too
+            sock, addr = self.socket.accept(); sock.settimeout(10)
+            if sock.recv(1, socket.MSG_PEEK) == b"\x16":
+                sock = tls.wrap_socket(sock, server_side=True)
+            return sock, addr
+    server = Server(("127.0.0.1", 0), Registry)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 def test_immutable_image_ships_before_tags():
     image = by_id["image"]
     assert "docker" not in "\n".join(scripts[:steps.index(image)])
     assert gate(image) == CURRENT and "docker inspect --format='{{index .RepoDigests 0}}'" in image["run"]
+    assert image["env"]["ACR_USERNAME"] == "${{ secrets.ACR_USERNAME }}"
+    assert image["env"]["ACR_PASSWORD"] == "${{ secrets.ACR_PASSWORD }}"
+    assert "create_release" not in str(image).lower()
+    with tempfile.TemporaryDirectory() as td:
+        Path(td, "req.cnf").write_bytes(CERT_CONFIG)
+        subprocess.run(["bash", "-c", "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config req.cnf "
+            "-keyout key.pem -out cert.pem"], cwd=td, check=True, capture_output=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(str(Path(td, "cert.pem")), str(Path(td, "key.pem")))
+        servers = [serve(tls), serve(tls)]
+        try:
+            check_registry_probe(image, *(s.server_address[1] for s in servers), str(Path(td, "cert.pem")))
+        finally:
+            for s in servers:
+                s.shutdown(); s.server_close()
     tag, sha_tag, latest = f"acr.test/bot:build-{a}-9-2", f"acr.test/bot:{a}", "acr.test/bot:latest"
-    digest, foreign = "acr.test/bot@sha256:" + "d"*64, "other.test/bot@sha256:" + "d"*64
-    built = f"docker build --build-arg APP_VERSION=v1.0.4 -t {tag} ./apps/bot\ndocker push {tag}\n"
-    probed, pulled = f"docker manifest inspect {sha_tag}\n", f"docker pull {sha_tag}\n"
-    absent = ("Error response from daemon: manifest unknown", f"no such manifest: acr.test/bot:{a}",
-        "name unknown: The repository with name 'bot' does not exist in the registry")
-    errors = (f"Get https://acr.test/v2/bot/blobs/sha256:{'e'*64}: 404 Not Found",
-        'error fetching token: Get "https://acr.test/oauth2/token?scope=repository:bot:pull": 404 Not Found',
-        "bash: docker: command not found", "received unexpected HTTP status: 503 Service Unavailable",
-        "unauthorized: authentication required", "Get https://acr.test/v2/: net/http: TLS handshake timeout")
-    baked = "APP_VERSION=v1.0.4"
-    def run(create, manifest_err, out, env=baked, pull_fail=""):
-        return shell(fake_docker+image["run"], CREATE_RELEASE=create, MANIFEST_ERR=manifest_err, DIGEST=out,
-            IMAGE_ENV=env, PULL_FAIL=pull_fail, ACR_REGISTRY="acr.test", IMAGE_NAME="bot", TARGET_SHA=a,
-            GITHUB_RUN_ID="9", GITHUB_RUN_ATTEMPT="2", APP_VERSION="v1.0.4")
-    def fails(result, logged):
-        return result[0] != 0 and result[1] == logged.strip()
-    for create in ("true", "false"):
-        assert run(create, "", digest) == (0, probed + pulled + f"build={sha_tag}\nref={digest}\nreused=true")
-        for env in ("APP_VERSION=v1.0.3", "APP_VERSION=v1.0.40", "APP_VERSION=v1x0x4", "XAPP_VERSION=v1.0.4", ""):
-            assert fails(run(create, "", digest, env=env), probed + pulled)
-        assert fails(run(create, "", digest, pull_fail="1"), probed + pulled)
-        for other in ("", foreign):
-            assert fails(run(create, "", other), probed + pulled)
-        for err in absent:
-            assert run(create, err, digest) == (0, probed + built + f"build={tag}\nref={digest}\nreused=false")
-            for other in ("", foreign):
-                assert run(create, err, other) == (0, probed + built + f"build={tag}\nref={tag}\nreused=false")
-        for err in errors:
-            assert fails(run(create, err, digest), probed)
     ship = steps[ship_index()]
     assert ship["env"]["IMAGE_REF"] == "${{ steps.image.outputs.ref }}" and '--image "${IMAGE_REF}"' in ship["run"]
     assert ship["env"]["ANNOUNCEMENT_CHAT_ID"] == "${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}"
@@ -186,6 +207,84 @@ def test_immutable_image_ships_before_tags():
     assert promote_run(tag, "false") == (0, f"docker tag {tag} {sha_tag}\ndocker push {sha_tag}\n"
         f"docker tag {tag} {latest}\ndocker push {latest}")
     assert promote_run(sha_tag, "true") == (0, f"docker tag {sha_tag} {latest}\ndocker push {latest}")
+def check_registry_probe(image, port, other_port, cert):
+    reg = f"127.0.0.1:{port}"
+    tag, sha_tag, manifest_path = f"{reg}/bot:build-{a}-9-2", f"{reg}/bot:{a}", f"/v2/bot/manifests/{a}"
+    digest, foreign = f"{reg}/bot@sha256:" + "d"*64, "other.test/bot@sha256:" + "d"*64
+    built = f"docker build --build-arg APP_VERSION=v1.0.4 -t {tag} ./apps/bot\ndocker push {tag}\n"
+    pulled, baked = f"docker pull {sha_tag}\n", "APP_VERSION=v1.0.4"
+    reused = pulled + f"build={sha_tag}\nref={digest}\nreused=true"
+    rebuilt = built + f"build={tag}\nref={digest}\nreused=false"
+    def code(*codes):
+        return json.dumps({"errors": [{"code": c, "message": "m"} for c in codes]}).encode()
+    def challenge(realm, scheme="Bearer"):
+        params = f'realm="{realm}",service="{reg}",scope="repository:bot:pull"'
+        return 401, {"WWW-Authenticate": f"{scheme} {params}"}, code("UNAUTHORIZED")
+    bearer = challenge(f"https://{reg}/token")
+    manifest = (200, {"Content-Type": "application/vnd.oci.image.index.v1+json"}, b'{"schemaVersion":2}')
+    granted = (200, {}, json.dumps({"access_token": TOKEN}).encode())
+    def run(anon, then=(500, {}, b""), token=granted, out=digest, env=baked, prefix="", **extra):
+        PLAN.clear(); SEEN.clear()
+        PLAN.update(anon=anon, bearer=then, token=token, denied=(401, {}, code("UNAUTHORIZED")), other=manifest)
+        rc, result, logs = run_shell(prefix + fake_docker + image["run"], **{"ACR_REGISTRY": reg,
+            "IMAGE_NAME": "bot", "TARGET_SHA": a, "ACR_USERNAME": USER, "ACR_PASSWORD": PASSWORD,
+            "SSL_CERT_FILE": cert, "no_proxy": "*", "NO_PROXY": "*", "DIGEST": out, "IMAGE_ENV": env,
+            "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "2", "APP_VERSION": "v1.0.4", **extra})
+        assert not any(s in result + logs for s in SECRETS)
+        return rc, result
+    def fails(result, logged=""):
+        return result[0] != 0 and result[1] == logged.strip()
+    def requests():
+        return [(path, auth) for _, path, auth, _ in SEEN]
+    # The tag exists: 200, directly or after the bearer token exchange with the registry's own realm.
+    assert run(bearer, then=manifest) == (0, reused)
+    token_url = urllib.parse.urlsplit(SEEN[1][1])
+    assert requests() == [(manifest_path, ""), (SEEN[1][1], BASIC), (manifest_path, "Bearer " + TOKEN)]
+    assert {SEEN[1][0], token_url.path} == {port, "/token"} and urllib.parse.parse_qs(token_url.query) == {
+        "service": [reg], "scope": ["repository:bot:pull"]}
+    assert all({m.strip() for m in accept.split(",")} == MEDIA for _, p, _, accept in SEEN if p == manifest_path)
+    assert run(bearer, then=manifest, token=(200, {}, json.dumps({"token": TOKEN}).encode())) == (0, reused)
+    assert run(manifest) == (0, reused) and requests() == [(manifest_path, "")]
+    for env in ("APP_VERSION=v1.0.3", "APP_VERSION=v1.0.40", "APP_VERSION=v1x0x4", "XAPP_VERSION=v1.0.4", ""):
+        assert fails(run(manifest, env=env), pulled)
+    assert fails(run(manifest, PULL_FAIL="1"), pulled)
+    for other in ("", foreign):
+        assert fails(run(manifest, out=other), pulled)
+    # Confirmed absent: a 404 whose JSON errors name the manifest or the repository as unknown.
+    for body in (code("MANIFEST_UNKNOWN"), code("NAME_UNKNOWN"), code("BLOB_UNKNOWN", "MANIFEST_UNKNOWN")):
+        assert run((404, {}, body)) == (0, rebuilt) and run(bearer, then=(404, {}, body)) == (0, rebuilt)
+    for other in ("", foreign):
+        assert run((404, {}, code("NAME_UNKNOWN")), out=other) == (0, built + f"build={tag}\nref={tag}\nreused=false")
+    assert fails(run((404, {}, code("MANIFEST_UNKNOWN")), BUILD_FAIL="1"), built.splitlines()[0])
+    # Anything else stops the run before docker runs, and never prints a credential or token.
+    unproven = [(404, {}, body) for body in (b"<html>404 Not Found</html>", code("BLOB_UNKNOWN"), b'{"errors":[]}',
+        b'{"errors":{"code":"MANIFEST_UNKNOWN"}}', b'{"errors":["MANIFEST_UNKNOWN"]}', b'["MANIFEST_UNKNOWN"]',
+        code("manifest_unknown"), b"MANIFEST_UNKNOWN", b"")]
+    unproven += [(status, {}, code("MANIFEST_UNKNOWN")) for status in (400, 401, 403, 410, 429, 500, 503)]
+    for answer in unproven:
+        assert fails(run(answer)) and fails(run(bearer, then=answer))
+    moved = (302, {"Location": f"https://localhost:{port}/moved"}, b"")
+    for args in ((moved,), (bearer, moved)):
+        assert fails(run(*args)) and all(p != "/moved" for p, _ in requests())
+    for token in ((503, {}, b""), (200, {}, b"not json"), (200, {}, b'{"token":""}'), (200, {}, b"[]")):
+        assert fails(run(bearer, then=manifest, token=token))
+    assert fails(run(bearer, then=manifest, ACR_PASSWORD=WRONG))
+    for missing in ("ACR_USERNAME", "ACR_PASSWORD"):
+        assert fails(run(bearer, then=manifest, **{missing: ""}))
+        assert all(not p.startswith("/token") and not auth for p, auth in requests())
+    closed = socket.socket(); closed.bind(("127.0.0.1", 0)); closed_port = closed.getsockname()[1]; closed.close()
+    assert fails(run(manifest, ACR_REGISTRY=f"127.0.0.1:{closed_port}"))
+    assert fails(run(manifest, SSL_CERT_FILE=str(Path(cert).with_name("untrusted.pem")))) and SEEN == []
+    # Credentials go only to an https realm on the registry's own host and port.
+    for realm, scheme in ((f"http://{reg}/token", "Bearer"), (f"https://localhost:{port}/token", "Bearer"),
+            (f"https://127.0.0.1:{other_port}/token", "Bearer"), (f"https://{reg}/token", "Basic"), ("", "Bearer")):
+        assert fails(run(challenge(realm, scheme), then=manifest)) and requests() == [(manifest_path, "")]
+    # Exit 0 reuses, 44 builds, and any other probe exit stops the run.
+    stub = 'python3() { cat > /dev/null; return "$PROBE"; }\n'
+    assert run(None, prefix=stub, PROBE="0") == (0, reused)
+    assert run(None, prefix=stub, PROBE="44") == (0, rebuilt)
+    for rc in ("1", "2", "43", "45", "127"):
+        assert fails(run(None, prefix=stub, PROBE=rc))
 def ship_index():
     return [i for i,s in enumerate(scripts) if "az containerapp update" in s][0]
 def test_version_reuse_and_tag_guard():
@@ -246,7 +345,8 @@ print("deploy contract OK")
   **Review amendment (PR #41).** Supersedes the matching parts of Step 3 and spec §6A. No top-level `permissions`: `resolve` gets `permissions: {}`, `deploy` gets `permissions: { contents: write }`. `deploy.concurrency` is `group: azure-deploy-prod`, `cancel-in-progress: false`, `queue: max`, so an older rerun cannot evict a pending deploy of current `main`. `id: version` rejects a latest tag that is not `vMAJOR.MINOR.PATCH`; reads `refs/tags/<tag>` and `refs/tags/<tag>^{}` with `git ls-remote --tags origin`, preferring the peeled commit; reuses the latest tag with `create_release=false` when it already points to `TARGET_SHA`; otherwise fails when the next tag exists on another commit, and sets `create_release=true`. `id: image` builds and pushes only `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}`, deploys its pushed digest (or that tag when no digest for this repository is available), and outputs `build` and `ref`. `id: pre_deploy_current` repeats the `main` tip check immediately before `az containerapp update`. Deploy, tag promotion (`:${TARGET_SHA}` then `:latest`, both only after Azure accepts the image) and release are gated on both tip checks; release also needs `create_release == 'true'`.
   **Second review amendment (PR #41).** Supersedes the matching parts of the first amendment. `id: version` reads only published releases (`gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""'`). With none, the next version is `v0.0.1` and no existing tag is reused. A latest tag must match canonical `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`, and the patch is incremented in Python so it cannot overflow. When `create_release` is `false`, `id: image` first pulls `:${TARGET_SHA}`; if its digest belongs to this repository, it deploys that digest without rebuilding and outputs `reused=true`, otherwise it builds as before. Promotion skips re-pushing `:${TARGET_SHA}` for a reused image but always moves `:latest`. The release step creates the version tag at `TARGET_SHA` and pushes it without force. If the push fails, it reads the remote tag (peeled commit first) and stops unless the tag points to `TARGET_SHA`. It then runs `gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes`.
   **Third review amendment (PR #41).** Supersedes the image reuse in the second amendment. `id: image` always runs `docker pull "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"` first, whatever `create_release` is, and keeps its combined output. If the pull succeeds, it deploys that image's digest with `reused=true`, and stops when the digest is missing or belongs to another repository. If the pull fails with output that matches `grep -Eqi 'manifest unknown|not found|name unknown'`, it builds and pushes `build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` as before, with `reused=false`. Any other pull error is printed and stops the run, so a registry outage never rebuilds over a commit image that already shipped.
-  **Fourth review amendment (PR #41).** Supersedes the image lookup in the third amendment. `id: image` first runs `docker manifest inspect "${SHA_IMAGE}"` and keeps its combined output. When the manifest exists, it pulls the image and stops if the pull fails, if the digest is missing or belongs to another repository, or if the image's `.Config.Env` has no exact `APP_VERSION=${APP_VERSION}` line (`grep -Fxq`); otherwise it deploys that digest with `reused=true`. It builds only when the lookup output matches `grep -Eqi 'manifest unknown|no such manifest|name unknown'`. A bare `not found` no longer counts, so a blob or token-service 404 or `docker: command not found` stops the run like any other error. The contract above tests all four amendments: it fails one of its six tests against the third and second amendments, three against the first and five against the Step 3 workflow.
+  **Fourth review amendment (PR #41).** Supersedes the image lookup in the third amendment. `id: image` first runs `docker manifest inspect "${SHA_IMAGE}"` and keeps its combined output. When the manifest exists, it pulls the image and stops if the pull fails, if the digest is missing or belongs to another repository, or if the image's `.Config.Env` has no exact `APP_VERSION=${APP_VERSION}` line (`grep -Fxq`); otherwise it deploys that digest with `reused=true`. It builds only when the lookup output matches `grep -Eqi 'manifest unknown|no such manifest|name unknown'`. A bare `not found` no longer counts, so a blob or token-service 404 or `docker: command not found` stops the run like any other error.
+  **Fifth review amendment (PR #41).** Supersedes the image lookup in the fourth amendment. `docker manifest inspect` reports registry auth errors, unexpected HTTP answers and child-manifest 404s as a missing manifest, so it cannot prove that the tag is absent. `id: image` now takes `ACR_USERNAME` and `ACR_PASSWORD` from secrets and runs an inline standard-library `python3` probe: `GET https://${ACR_REGISTRY}/v2/${IMAGE_NAME}/manifests/${TARGET_SHA}`, accepting Docker v2 manifests and manifest lists and OCI manifests and indexes, without following redirects or child manifests. On a `401` Bearer challenge it sends Basic credentials only to an `https` realm on the registry's own host and port, with the challenge's `service` and `scope`, then retries the `GET` once with the token. HTTP `200` exits `0`: the step keeps the fourth amendment's pull, digest and `APP_VERSION` checks and sets `reused=true`. HTTP `404` whose JSON `errors` list holds a `MANIFEST_UNKNOWN` or `NAME_UNKNOWN` code exits `44`: the step builds as before with `reused=false`. Anything else, such as other statuses or 404 bodies, an untrusted realm, a failed token request, a network or TLS error or missing credentials, prints only the status or error class and exits `1`, and the step stops on any exit code other than `0` or `44`. The contract runs the real probe against a loopback TLS registry whose self-signed certificate it trusts through `SSL_CERT_FILE`, so the workflow has no test hook. The contract above tests all five amendments: it fails one of its six tests against the fourth, third and second amendments, three against the first and five against the Step 3 workflow.
 - [ ] **Step 4: Run green.** `$deployChecks | python -` → `deploy contract OK`. Inspect the version/build/push/`--image` arguments, fallback values and step order against §6A. The tip check is inside the lock, not an atomic lock on Git pushes. Dispatch from `main` remains a manual override; YAML does not secure repo-wide secrets against writers modifying other refs. Protected Environments and runtime health probes are **not** part of this PR.
 - [ ] **Step 5: Commit** `ci: deploy the resolved main revision before publishing latest and release`.
 

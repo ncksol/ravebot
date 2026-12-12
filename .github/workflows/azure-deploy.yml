@@ -195,15 +195,116 @@ jobs:
         if: steps.current.outputs.deploy == 'true'
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
           SHA_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
           REPO_DIGEST="${ACR_REGISTRY}/${IMAGE_NAME}@sha256:"
 
           # The commit tag is only pushed after a deploy, so an existing one is the
           # image that shipped: reuse its digest when it carries this version, and
-          # rebuild only when the registry reports the manifest or repository as
-          # missing. Any other lookup error stops the run.
-          if MANIFEST_OUT=$(docker manifest inspect "${SHA_IMAGE}" 2>&1); then
+          # rebuild only when the registry API reports the manifest or repository as
+          # unknown. docker manifest inspect reports auth and other failures as a
+          # missing manifest, so ask the registry for this tag directly: the probe
+          # exits 0 when the tag exists, 44 when it is confirmed absent and any
+          # other code when the answer proves neither.
+          PROBE_RC=0
+          python3 - <<'PY' || PROBE_RC=$?
+          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+
+          REGISTRY = os.environ["ACR_REGISTRY"]
+          URL = "https://{}/v2/{}/manifests/{}".format(
+              REGISTRY, os.environ["IMAGE_NAME"], os.environ["TARGET_SHA"]
+          )
+          ACCEPT = ", ".join(
+              (
+                  "application/vnd.docker.distribution.manifest.v2+json",
+                  "application/vnd.docker.distribution.manifest.list.v2+json",
+                  "application/vnd.oci.image.manifest.v1+json",
+                  "application/vnd.oci.image.index.v1+json",
+              )
+          )
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+
+          OPENER = urllib.request.build_opener(NoRedirect)
+
+
+          def get(url, headers):
+              try:
+                  request = urllib.request.Request(url, headers=headers)
+                  with OPENER.open(request, timeout=30) as response:
+                      return response.status, response.headers, response.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.headers, e.read()
+
+
+          def fail(reason):
+              # Never print credentials, tokens or response bodies.
+              print(f"Registry probe failed: {reason}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def probe():
+              user = os.environ.get("ACR_USERNAME", "")
+              password = os.environ.get("ACR_PASSWORD", "")
+              if not user or not password:
+                  fail("missing registry credentials")
+              status, headers, body = get(URL, {"Accept": ACCEPT})
+              if status == 401:
+                  scheme, _, params = headers.get("WWW-Authenticate", "").partition(" ")
+                  params = dict(re.findall(r'(\w+)="([^"]*)"', params))
+                  realm = urllib.parse.urlsplit(params.get("realm", ""))
+                  home = urllib.parse.urlsplit("https://" + REGISTRY)
+                  # Send the credentials only to an https realm on the registry itself.
+                  if (
+                      scheme.lower() != "bearer"
+                      or realm.scheme != "https"
+                      or realm.hostname != home.hostname
+                      or (realm.port or 443) != (home.port or 443)
+                  ):
+                      fail("untrusted token challenge")
+                  scope = {k: params[k] for k in ("service", "scope") if k in params}
+                  query = "&".join(filter(None, (realm.query, urllib.parse.urlencode(scope))))
+                  token_url = urllib.parse.urlunsplit(realm._replace(query=query, fragment=""))
+                  basic = base64.b64encode(f"{user}:{password}".encode()).decode()
+                  status, _, body = get(token_url, {"Authorization": "Basic " + basic})
+                  if status != 200:
+                      fail(f"token request HTTP {status}")
+                  data = json.loads(body)
+                  token = None
+                  if isinstance(data, dict):
+                      token = data.get("token") or data.get("access_token")
+                  if not token or not isinstance(token, str):
+                      fail("no token in the token response")
+                  bearer = {"Accept": ACCEPT, "Authorization": "Bearer " + token}
+                  status, _, body = get(URL, bearer)
+              if status == 200:
+                  sys.exit(0)
+              if status == 404:
+                  try:
+                      errors = json.loads(body).get("errors")
+                  except (ValueError, AttributeError):
+                      errors = None
+                  if isinstance(errors, list) and any(
+                      isinstance(e, dict)
+                      and e.get("code") in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")
+                      for e in errors
+                  ):
+                      sys.exit(44)
+              fail(f"HTTP {status}")
+
+
+          try:
+              probe()
+          except Exception as e:
+              fail(type(e).__name__)
+          PY
+          if [ "$PROBE_RC" -eq 0 ]; then
             if ! docker pull "${SHA_IMAGE}"; then
               echo "::error::Could not pull the existing ${SHA_IMAGE}"
               exit 1
@@ -224,7 +325,7 @@ jobs:
             BUILD_IMAGE="$SHA_IMAGE"
             IMAGE_REF="$DIGEST"
             REUSED=true
-          elif grep -Eqi 'manifest unknown|no such manifest|name unknown' <<< "$MANIFEST_OUT"; then
+          elif [ "$PROBE_RC" -eq 44 ]; then
             BUILD_IMAGE="${ACR_REGISTRY}/${IMAGE_NAME}:build-${TARGET_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             docker build \
               --build-arg APP_VERSION="${APP_VERSION}" \
@@ -240,8 +341,7 @@ jobs:
             esac
             REUSED=false
           else
-            printf '%s\n' "$MANIFEST_OUT"
-            echo "::error::Could not check the registry for ${SHA_IMAGE}"
+            echo "::error::Could not confirm whether ${SHA_IMAGE} exists"
             exit 1
           fi
           if [ -z "$IMAGE_REF" ]; then
