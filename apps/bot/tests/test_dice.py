@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 
+import bs4
 import pytest
 import requests
 from requests.structures import CaseInsensitiveDict
@@ -259,8 +260,14 @@ class TestDiceTransport:
                 "x-unknown",
                 "caf\u00e9 \ufffd",
             ),
+            (
+                b"caf\xc3\xa9 \xff",
+                "text/html; charset=idna",
+                "idna",
+                "caf\u00e9 \ufffd",
+            ),
         ],
-        ids=["declared", "absent-latin1-guess", "no-header", "unknown"],
+        ids=["declared", "absent-latin1-guess", "no-header", "unknown", "idna"],
     )
     def test_charset(self, body, content_type, encoding, expected):
         result, _ = _fetch([_page(body, content_type, encoding=encoding)])
@@ -658,7 +665,7 @@ class TestParseDiceJsonLd:
             "Europe/London",
         )
 
-    @pytest.mark.parametrize("zone", ["Not/AZone", "../etc", ""])
+    @pytest.mark.parametrize("zone", ["Not/AZone", "../etc", "", None])
     @pytest.mark.parametrize(
         "start", ["2026-12-12T20:00:00", "2026-12-12T20:00:00+00:00"]
     )
@@ -668,6 +675,16 @@ class TestParseDiceJsonLd:
             assert _parse(_ld_event(startDate=start)) is None
 
         assert error.call_args.args[0] == "Invalid calendar timezone"
+
+    @patch("dice.logger.error")
+    def test_rejected_markup_returns_none(self, error):
+        rejected = bs4.ParserRejectedMarkup("private-marker")
+
+        with patch("dice.BeautifulSoup", side_effect=rejected):
+            assert _parse(_ld_event()) is None
+
+        assert error.call_args.args[0] == "Dice page could not be parsed"
+        assert "private-marker" not in str(error.call_args_list)
 
     @pytest.mark.parametrize("field", ["startDate", "endDate"])
     def test_conversion_overflow_skips_candidate(self, field):

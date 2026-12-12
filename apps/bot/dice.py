@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, ParserRejectedMarkup
 from requests.adapters import HTTPAdapter
 
 from settings import CalendarConfiguration
@@ -146,7 +146,7 @@ def _decode_body(response, body: bytes) -> str:
     encoding = (response.encoding or charset) if charset else "utf-8"
     try:
         return body.decode(encoding, errors="replace")
-    except LookupError:
+    except (LookupError, UnicodeError):
         return body.decode("utf-8", errors="replace")
 
 
@@ -308,12 +308,16 @@ def _event_from_node(node: dict, url: str, tz: ZoneInfo) -> Event | None:
 def parse_dice_json_ld(html: str, url: str) -> Event | None:
     try:
         tz = ZoneInfo(CalendarConfiguration.timezone)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
         logger.error("Invalid calendar timezone")
         return None
 
     event_url = urlunparse(urlparse(url)._replace(params="", query="", fragment=""))
-    soup = BeautifulSoup(html, "html.parser")
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except ParserRejectedMarkup:
+        logger.error("Dice page could not be parsed")
+        return None
     for tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
         try:
             data = json.loads(tag.string or tag.get_text())
