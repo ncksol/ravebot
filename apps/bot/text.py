@@ -28,6 +28,21 @@ guest_list_success_message = "{name} провели через гест лист
 
 kick_message = "{name}, not today. Sorry!"
 
+kick_target_not_found_message = (
+    "Кого кикать? Ответь на сообщение участника или упомяни его."
+)
+
+kick_stale_username_message = (
+    "Не могу точно определить участника по нику (ник мог смениться). "
+    "Ответь на его сообщение."
+)
+
+kick_forbidden_target_message = "Себя, бота и админов кикать нельзя."
+
+kick_not_member_message = "Этого участника уже нет в группе."
+
+kick_failed_message = "Не получилось кикнуть. Проверь, что у бота есть права на бан."
+
 group_only_command_message = "Эта команда работает только в группе."
 
 upcoming_events_header = "<u>На этой неделе мы гуляем тут:</u>\n\n"

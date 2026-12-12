@@ -4,7 +4,7 @@ import uuid
 from typing import NamedTuple, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
-from telegram.constants import ChatType, ParseMode
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
@@ -14,7 +14,12 @@ from text import (
     admin_access_error_message,
     group_only_command_message,
     guest_list_success_message,
+    kick_failed_message,
+    kick_forbidden_target_message,
     kick_message,
+    kick_not_member_message,
+    kick_stale_username_message,
+    kick_target_not_found_message,
     queue_user_not_found_message,
     success_message,
     warn_message,
@@ -661,3 +666,89 @@ async def guest_list_command(
         )
     except TelegramError as e:
         logger.warning(f"Failed to welcome guestlisted user {user_id}: {e}")
+
+
+def _evict_known_alias(chat_data: dict, username: str, user_id: int) -> None:
+    known = chat_data.get(KNOWN_MEMBERS_KEY)
+    if not isinstance(known, dict):
+        return
+    record = known.get(username)
+    if isinstance(record, dict) and record.get("user_id") == user_id:
+        del known[username]
+
+
+async def _kick_after_live_check(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, target: Resolved
+) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user_id = target.user_id
+    try:
+        member = await context.bot.get_chat_member(chat_id=chat.id, user_id=user_id)
+    except TelegramError as e:
+        logger.error(f"Failed to check user {user_id} in chat {chat.id}: {e}")
+        await _reply_text(message, kick_failed_message)
+        return
+
+    status = member.status
+    if status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED) or (
+        status == ChatMemberStatus.RESTRICTED and not member.is_member
+    ):
+        await _reply_text(message, kick_not_member_message)
+        return
+    if status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR):
+        await _reply_text(message, kick_forbidden_target_message)
+        return
+    live_username = (member.user.username or "").lower()
+    if target.via_username is not None and live_username != target.via_username:
+        _evict_known_alias(context.chat_data, target.via_username, user_id)
+        await _reply_text(message, kick_stale_username_message)
+        return
+
+    if not await _remove_member(context, chat.id, chat.type, user_id):
+        await _reply_text(message, kick_failed_message)
+        return
+
+    pending = _pending_view(context.chat_data)
+    was_pending = user_id in pending or _has_live_job(context, chat.id, user_id)
+    entry = pending.pop(user_id, None)
+    _cancel_onboarding_jobs(context, chat.id, user_id)
+    ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=True)
+    _forget_member(context.chat_data, user_id)
+
+    name = entry.get("name") if isinstance(entry, dict) else target.name
+    await _post_kick_notice(context, chat.id, user_id, name)
+    if was_pending:
+        await _delete_ids(context, chat.id, ids)
+
+
+async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if should_ignore_command(update, context):
+        return
+    if not await _admin_in_group(update):
+        return
+
+    message = update.effective_message
+    chat_id = update.effective_chat.id
+    target = _resolve_target_user(update, context)
+    if target is Failure.AMBIGUOUS:
+        await _reply_text(message, kick_stale_username_message)
+        return
+    if not isinstance(target, Resolved):
+        await _reply_text(message, kick_target_not_found_message)
+        return
+    if target.user_id in (context.bot.id, update.effective_user.id):
+        await _reply_text(message, kick_forbidden_target_message)
+        return
+
+    key = (chat_id, target.user_id)
+    if key in _active_removals:
+        logger.info(
+            f"Removal of user {target.user_id} in chat {chat_id} already in progress"
+        )
+        return
+    _active_removals.add(key)
+    try:
+        await _kick_after_live_check(update, context, target)
+    finally:
+        _active_removals.discard(key)
