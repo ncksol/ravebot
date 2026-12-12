@@ -41,6 +41,7 @@ from onboarding import (  # noqa: F401
     whois_reply_command,
 )
 from events_calendar import (
+    EventSearchResult,
     get_calendar_date,
     get_calendar_link,
     get_events,
@@ -256,9 +257,15 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.effective_message.reply_text(event_creation_error_message)
         return
 
-    duplicate = await asyncio.to_thread(search_event, event)
-    if duplicate is not None:
-        message = duplicate_event_question_message + "\n\n" + duplicate
+    search = await asyncio.to_thread(search_event, event)
+    if search.status == "found" and not search.url:
+        search = EventSearchResult("error")
+    if search.status == "error":
+        logger.error("Duplicate check failed; event not created")
+        await update.effective_message.reply_text(event_creation_error_message)
+        return
+    if search.status == "found":
+        message = duplicate_event_question_message + "\n\n" + search.url
         await update.effective_message.reply_text(
             message,
             disable_web_page_preview=True,
@@ -279,6 +286,8 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         )
 
         context.user_data["event"] = event
+        return
+    if search.status != "not_found":
         return
 
     created = await asyncio.to_thread(create_calendar_event, event)

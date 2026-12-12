@@ -1,4 +1,6 @@
 import datetime
+from typing import Literal, NamedTuple
+
 import requests
 import urllib.parse
 from dateutil import parser
@@ -188,14 +190,27 @@ def get_events() -> "list[Event] | None":
     return events
 
 
-def search_event(event: Event) -> "str | None":
+class EventSearchResult(NamedTuple):
+    status: Literal["found", "not_found", "error"]
+    url: str | None = None
+
+
+def search_event(event: Event) -> EventSearchResult:
     api_key = CalendarConfiguration.api_key
     headers = {"TeamUp-Token": api_key, "Content-Type": "application/json"}
 
-    params = {
-        "startDate": datetime.datetime.strptime(
+    try:
+        start_date = datetime.datetime.strptime(
             event.start_time, "%Y-%m-%dT%H:%M:%S"
-        ).strftime("%Y-%m-%d"),
+        ).strftime("%Y-%m-%d")
+    except (TypeError, ValueError) as e:
+        logger.error(
+            f"Invalid event start time for duplicate search: {type(e).__name__}"
+        )
+        return EventSearchResult("error")
+
+    params = {
+        "startDate": start_date,
         "query": f'"{event.url}"',
     }
     encoded_params = urllib.parse.urlencode(params)
@@ -205,21 +220,26 @@ def search_event(event: Event) -> "str | None":
         r.raise_for_status()
     except (requests.exceptions.RequestException, ValueError) as e:
         logger.error(_request_failure("Failed to search event", e))
-        return None
+        return EventSearchResult("error")
     try:
         response_data = r.json()
     except ValueError as e:
         logger.error(_redact_secrets(f"Failed to parse JSON response: {e}"))
-        return None
+        return EventSearchResult("error")
 
     events = _parse_events_response(response_data)
     if events is None:
-        return None
+        return EventSearchResult("error")
     event_id = next((e.event_id for e in events if e.event_id), None)
-    if event_id is None:
-        logger.warning("No events found")
-        return None
-    return f"{CalendarConfiguration.reader_url}/events/{event_id}"
+    if event_id is not None:
+        return EventSearchResult(
+            "found", f"{CalendarConfiguration.reader_url}/events/{event_id}"
+        )
+    if response_data["events"]:
+        logger.error("Calendar search returned no valid events")
+        return EventSearchResult("error")
+    logger.warning("No events found")
+    return EventSearchResult("not_found")
 
 
 def create_calendar_event(event: Event) -> bool:

@@ -1502,6 +1502,88 @@ class TestHandlerRouting:
         update_cache.assert_awaited_once_with(context)
 
 
+def _scraped_event():
+    return Event(
+        title="Scraped",
+        start_time="2026-12-12T23:00:00",
+        end_time="2026-12-13T05:00:00",
+        location="Venue",
+        url=RA_EVENT_URL,
+        description="",
+    )
+
+
+async def _run_create_event(search_result, created=True):
+    from events_calendar import EventSearchResult
+
+    update = _command_update(ChatType.SUPERGROUP, MEMBER_ID)
+    update.effective_chat.id = GROUP_ID
+    update.effective_user.username = "unit"
+    update.effective_message.parse_entities.return_value = {object(): RA_EVENT_URL}
+    context = _command_context()
+    context.chat_data = {}
+    context.user_data = {}
+    event = _scraped_event()
+    with (
+        patch("main.is_rate_limited", return_value=False),
+        patch("main.process_ra_event", new_callable=AsyncMock, return_value=event),
+        patch(
+            "main.search_event", return_value=EventSearchResult(*search_result)
+        ) as search,
+        patch("main.create_calendar_event", return_value=created) as create,
+        patch("main.update_cache", new_callable=AsyncMock) as refresh,
+        patch("main.logger.error") as error,
+    ):
+        await create_event_command(update, context)
+    search.assert_called_once_with(event)
+    return update, context, event, create, refresh, error
+
+
+class TestCreateEventSearch:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "search_result", [("error",), ("found", None), ("found", "")]
+    )
+    async def test_lookup_failure_never_creates(self, search_result):
+        update, context, _, create, refresh, error = await _run_create_event(
+            search_result
+        )
+
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_creation_error_message
+        )
+        assert "Duplicate check failed; event not created" in _rendered(error)
+
+    @pytest.mark.asyncio
+    async def test_found_prompts_with_known_url(self):
+        known = "https://teamup.com/public/events/7"
+
+        update, _, _, create, refresh, _ = await _run_create_event(("found", known))
+
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        reply = update.effective_message.reply_text.await_args
+        assert reply.args[0].startswith(duplicate_event_question_message)
+        assert reply.args[0].endswith("\n\n" + known)
+        assert reply.kwargs["reply_markup"] is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("created", [True, False])
+    async def test_not_found_creates_once(self, created):
+        from text import event_created_message
+
+        update, _, event, create, _, _ = await _run_create_event(
+            ("not_found",), created=created
+        )
+
+        create.assert_called_once_with(event)
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_created_message if created else event_creation_error_message
+        )
+
+
 class TestCreateEventLogs:
     @pytest.mark.asyncio
     async def test_logs_omit_query_and_fragment(self):
