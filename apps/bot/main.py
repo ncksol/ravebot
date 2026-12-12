@@ -1,13 +1,19 @@
 import asyncio
 import datetime
 import html
+import itertools
+import math
 import os
+import re
+import secrets
+import time
+import weakref
 from collections import defaultdict
 from collections.abc import Mapping
 import threading
 from zoneinfo import ZoneInfoNotFoundError
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CallbackQuery, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
@@ -18,12 +24,12 @@ from telegram.ext import (
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ChatType, ParseMode
+from telegram.constants import ChatType, MessageLimit, ParseMode
 from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
 from dice import process_dice_event
-from models import Cache
+from models import Cache, Event
 from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration
 from handler_utils import is_old_command, remove_job_if_exists, should_ignore_command
 from onboarding import (  # noqa: F401
@@ -41,6 +47,10 @@ from onboarding import (  # noqa: F401
     whois_reply_command,
 )
 from events_calendar import (
+    MAX_DESCRIPTION_LENGTH,
+    MAX_LOCATION_LENGTH,
+    MAX_TITLE_LENGTH,
+    EventSearchResult,
     get_calendar_date,
     get_calendar_link,
     get_events,
@@ -48,6 +58,7 @@ from events_calendar import (
     search_event,
 )
 from utils import (
+    cut_string,
     logger,
     redact_url_for_log,
     validate_and_sanitize_url,
@@ -61,10 +72,16 @@ from text import (
     admin_access_error_message,
     upcoming_events_header,
     no_upcoming_events_message,
+    calendar_unavailable_message,
+    events_truncated_message,
+    events_truncated_unlinked_message,
     duplicate_event_message,
     duplicate_event_question_message,
+    duplicate_event_sent_as_chat_message,
     duplicate_event_create_button_text,
     duplicate_event_skip_button_text,
+    duplicate_event_expired_message,
+    duplicate_event_not_owner_message,
     invalid_url_scheme_message,
     malformed_url_message,
     configured_announcement_set_message,
@@ -76,6 +93,36 @@ bot_start_time = datetime.datetime.now(datetime.timezone.utc)
 
 # Announcement update tracking key
 LAST_ANNOUNCEMENT_UPDATE_KEY = "last_announcement_update"
+
+# Telegram also caps raw message text at 32768 UTF-8 bytes; PTB has no constant.
+MAX_MESSAGE_HTML_BYTES = 32768
+
+# Per-loop, per-chat locks serializing announcement updates. Never persisted.
+# Loop -> chat id -> lock, weak at both levels: a lock lives only while an update
+# holds or awaits it, so neither a finished loop nor its locks are kept alive.
+_announcement_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+# Fetch-start order of the calendar data applied to each Cache, so a slow older
+# fetch never replaces a newer one whatever order they finish in. Never persisted.
+_cache_fetch_sequence = itertools.count(1)
+_cache_generations: "weakref.WeakKeyDictionary[Cache, int]" = (
+    weakref.WeakKeyDictionary()
+)
+
+# Duplicate-confirmation prompts, stored per chat as plain pickle-safe dicts.
+PENDING_DUPLICATES_KEY = "pending_duplicate_events"
+PENDING_DUPLICATE_TTL = 900.0
+MAX_PENDING_DUPLICATES = 50
+EVENT_FIELDS = ("title", "start_time", "end_time", "location", "url", "description")
+DUP_CALLBACK_RE = re.compile(r"^dup:(create|skip):([A-Za-z0-9_-]{1,32})$")
+LEGACY_DUP_CALLBACKS = {"duplicate_event_create", "duplicate_event_skip"}
+# Telegram's stand-in users for anonymous group admins and channel posts.
+STAND_IN_SENDER_IDS = frozenset({1087968824, 136817688})
+PENDING_TEXT_LIMITS = {
+    "title": MAX_TITLE_LENGTH,
+    "location": MAX_LOCATION_LENGTH,
+    "description": MAX_DESCRIPTION_LENGTH,
+}
 
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
@@ -101,8 +148,7 @@ async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if should_ignore_command(update, context):
         return
-    await update_cache(context)
-    await update_announcement(context, update.effective_chat.id)
+    await update_announcement(context, update.effective_chat.id, force_refresh=True)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -192,6 +238,119 @@ def is_rate_limited(user_id: int) -> bool:
         return False
 
 
+def _pending_duplicates(chat_data: dict) -> dict:
+    pending = chat_data.get(PENDING_DUPLICATES_KEY)
+    if not isinstance(pending, dict):
+        pending = {}
+        chat_data[PENDING_DUPLICATES_KEY] = pending
+    return pending
+
+
+def _valid_pending_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    for key in ("owner_user_id", "message_id"):
+        value = entry.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return False
+    if not isinstance(entry.get("created_at"), (int, float)):
+        return False
+    event = entry.get("event")
+    return isinstance(event, dict) and all(
+        isinstance(event.get(field), str) for field in EVENT_FIELDS
+    )
+
+
+def _pending_expired(entry: dict, now: float) -> bool:
+    try:
+        age = now - float(entry["created_at"])
+    except (OverflowError, TypeError, ValueError):
+        return True
+    return not (math.isfinite(age) and 0 <= age < PENDING_DUPLICATE_TTL)
+
+
+def _prune_pending_duplicates(
+    pending: dict, now: float, keep: str | None = None
+) -> None:
+    for token in list(pending):
+        if token == keep:
+            continue
+        entry = pending[token]
+        if not _valid_pending_entry(entry) or _pending_expired(entry, now):
+            del pending[token]
+    while len(pending) > MAX_PENDING_DUPLICATES:
+        evictable = [token for token in pending if token != keep]
+        if not evictable:
+            break
+        oldest = min(evictable, key=lambda token: pending[token]["created_at"])
+        del pending[oldest]
+
+
+def _new_pending_token(chat_data: dict) -> str:
+    """Pick an unused token without touching chat_data."""
+    pending = chat_data.get(PENDING_DUPLICATES_KEY)
+    taken = pending if isinstance(pending, dict) else {}
+    token = secrets.token_urlsafe(8)
+    while token in taken:
+        token = secrets.token_urlsafe(8)
+    return token
+
+
+def _store_pending_duplicate(
+    chat_data: dict,
+    token: str,
+    message_id: int,
+    owner_user_id: int,
+    event: Event,
+    now: float,
+) -> bool:
+    """Record a prompt Telegram has accepted; never replace another prompt's entry."""
+    pending = _pending_duplicates(chat_data)
+    if token in pending:
+        return False
+    pending[token] = {
+        "owner_user_id": owner_user_id,
+        "message_id": message_id,
+        "created_at": now,
+        "event": _pending_event_fields(event),
+    }
+    _prune_pending_duplicates(pending, now, keep=token)
+    return True
+
+
+def _pending_event_fields(event: Event) -> dict:
+    """Plain event fields, clipped the way the Teamup POST clips them."""
+    fields = {}
+    for field in EVENT_FIELDS:
+        value = str(getattr(event, field) or "")
+        limit = PENDING_TEXT_LIMITS.get(field)
+        fields[field] = value if limit is None else cut_string(value, limit)
+    return fields
+
+
+def _sent_as_chat(update: Update) -> bool:
+    """True when the command was posted anonymously or on behalf of a chat.
+
+    The button click would then come from a real user id that can never match
+    the stand-in owner, so such senders get no confirmation buttons.
+    """
+    if update.effective_message.sender_chat is not None:
+        return True
+    user = update.effective_user
+    return user is not None and user.id in STAND_IN_SENDER_IDS
+
+
+def _event_from_pending(ev: dict) -> Event:
+    return Event(
+        title=ev["title"],
+        start_time=ev["start_time"],
+        end_time=ev["end_time"],
+        location=ev["location"],
+        url=ev["url"],
+        description=ev["description"],
+    )
+
+
 async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if should_ignore_command(update, context):
         return
@@ -256,29 +415,57 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.effective_message.reply_text(event_creation_error_message)
         return
 
-    duplicate = await asyncio.to_thread(search_event, event)
-    if duplicate is not None:
-        message = duplicate_event_question_message + "\n\n" + duplicate
-        await update.effective_message.reply_text(
-            message,
-            disable_web_page_preview=True,
-            reply_markup=InlineKeyboardMarkup(
-                [
+    search = await asyncio.to_thread(search_event, event)
+    if search.status == "found" and not search.url:
+        search = EventSearchResult("error")
+    if search.status == "error":
+        logger.error("Duplicate check failed; event not created")
+        await update.effective_message.reply_text(event_creation_error_message)
+        return
+    if search.status == "found" and _sent_as_chat(update):
+        try:
+            await update.effective_message.reply_text(
+                duplicate_event_sent_as_chat_message + "\n\n" + search.url,
+                disable_web_page_preview=True,
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send duplicate notice: {e.message}")
+        return
+    if search.status == "found":
+        token = _new_pending_token(context.chat_data)
+        message = duplicate_event_question_message + "\n\n" + search.url
+        try:
+            sent = await update.effective_message.reply_text(
+                message,
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(
                     [
-                        InlineKeyboardButton(
-                            duplicate_event_create_button_text,
-                            callback_data="duplicate_event_create",
-                        ),
-                        InlineKeyboardButton(
-                            duplicate_event_skip_button_text,
-                            callback_data="duplicate_event_skip",
-                        ),
+                        [
+                            InlineKeyboardButton(
+                                duplicate_event_create_button_text,
+                                callback_data=f"dup:create:{token}",
+                            ),
+                            InlineKeyboardButton(
+                                duplicate_event_skip_button_text,
+                                callback_data=f"dup:skip:{token}",
+                            ),
+                        ]
                     ]
-                ]
-            ),
-        )
-
-        context.user_data["event"] = event
+                ),
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send duplicate prompt: {e.message}")
+            return
+        message_id = getattr(sent, "message_id", None)
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            logger.error("Duplicate prompt sent without a message id; not stored")
+            return
+        if not _store_pending_duplicate(
+            context.chat_data, token, message_id, user_id, event, time.time()
+        ):
+            logger.error("Duplicate prompt token already in use; not stored")
+        return
+    if search.status != "not_found":
         return
 
     created = await asyncio.to_thread(create_calendar_event, event)
@@ -286,42 +473,108 @@ async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYP
         logger.info(
             f"Event created successfully by user {username} (ID: {user_id}): {event.title}"
         )
-        await update.effective_message.reply_text(event_created_message)
-        await update_cache(context)
+        try:
+            await update.effective_message.reply_text(event_created_message)
+        except TelegramError as e:
+            logger.error(f"Failed to send event-created reply: {e.message}")
+        await refresh_after_event_created(context, update.effective_chat.id)
     else:
         logger.error(f"Event creation failed for user {username} (ID: {user_id})")
         await update.effective_message.reply_text(event_creation_error_message)
+
+
+async def _safe_answer(
+    query: CallbackQuery, text: str | None = None, show_alert: bool | None = None
+) -> None:
+    try:
+        await query.answer(text=text, show_alert=show_alert)
+    except TelegramError as e:
+        logger.warning(f"Failed to answer callback query: {e.message}")
+
+
+async def _safe_edit(query: CallbackQuery, text: str) -> None:
+    try:
+        await query.edit_message_text(text=text, disable_web_page_preview=True)
+    except TelegramError as e:
+        logger.warning(f"Failed to edit duplicate prompt: {e.message}")
 
 
 async def button_click_handler(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     query = update.callback_query
-    await query.answer()
     if query.message is None:
+        await _safe_answer(query)
+        return
+    if query.from_user is None:
+        await _safe_answer(query)
         return
     if (
         query.message.chat.type == ChatType.PRIVATE
         and query.from_user.id != BotConfiguration.admin_id
     ):
+        await _safe_answer(query)
         return
-    if query.data == "duplicate_event_skip":
-        message = query.message.text.replace(
-            duplicate_event_question_message, duplicate_event_message
-        )
-        await query.edit_message_text(text=message, disable_web_page_preview=True)
-    elif query.data == "duplicate_event_create":
-        event = context.user_data.pop("event", None)
-        if event is None:
-            await query.edit_message_text(text=event_creation_error_message)
-            return
+    if not isinstance(query.data, str):
+        await _safe_answer(query)
+        return
+    if query.data in LEGACY_DUP_CALLBACKS:
+        # The prompt may belong to someone else, so never edit it here.
+        context.user_data.pop("event", None)
+        await _safe_answer(query, duplicate_event_expired_message)
+        return
+    match = DUP_CALLBACK_RE.fullmatch(query.data)
+    if match is None:
+        await _safe_answer(query)
+        return
+    action, token = match.groups()
 
-        created = await asyncio.to_thread(create_calendar_event, event)
-        if created:
-            await query.edit_message_text(text=event_created_message)
-            await update_cache(context)
+    pending = _pending_duplicates(context.chat_data)
+    if token not in pending:
+        # Already consumed, evicted or never issued: the prompt may show a result.
+        await _safe_answer(query, duplicate_event_expired_message)
+        return
+    entry = pending[token]
+    valid = _valid_pending_entry(entry)
+    # Only the message a token was issued on may act on it or be edited.
+    bound = valid and entry["message_id"] == query.message.message_id
+    if not valid or _pending_expired(entry, time.time()):
+        pending.pop(token, None)
+        await _safe_answer(query, duplicate_event_expired_message)
+        if bound:
+            await _safe_edit(query, duplicate_event_expired_message)
+        return
+    if not bound:
+        await _safe_answer(query, duplicate_event_expired_message)
+        return
+    if query.from_user.id not in {entry["owner_user_id"], BotConfiguration.admin_id}:
+        await _safe_answer(query, duplicate_event_not_owner_message, show_alert=True)
+        return
+
+    # Consume before the first await so a replayed click can't act twice.
+    pending.pop(token)
+    _prune_pending_duplicates(pending, time.time())
+    await _safe_answer(query)
+
+    if action == "skip":
+        text = query.message.text
+        if isinstance(text, str) and duplicate_event_question_message in text:
+            message = text.replace(
+                duplicate_event_question_message, duplicate_event_message
+            )
         else:
-            await query.edit_message_text(text=event_creation_error_message)
+            message = duplicate_event_message
+        await _safe_edit(query, message)
+        return
+
+    created = await asyncio.to_thread(
+        create_calendar_event, _event_from_pending(entry["event"])
+    )
+    if created:
+        await _safe_edit(query, event_created_message)
+        await refresh_after_event_created(context, query.message.chat_id)
+    else:
+        await _safe_edit(query, event_creation_error_message)
 
 
 async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -498,9 +751,13 @@ def is_recoverable_announcement_edit_error(error_message: str) -> bool:
 
 
 def record_announcement_update_status(
-    context: ContextTypes.DEFAULT_TYPE, outcome: str, reason: str
+    context: ContextTypes.DEFAULT_TYPE,
+    outcome: str,
+    reason: str,
+    chat_data: dict | None = None,
 ):
-    context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
+    data = context.chat_data if chat_data is None else chat_data
+    data[LAST_ANNOUNCEMENT_UPDATE_KEY] = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S"
         ),
@@ -513,18 +770,88 @@ def record_announcement_update_status(
 async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
     logger.info("Running scheduled announcement update...")
     job = context.job
-    await update_announcement(context, job.chat_id)
+    await update_announcement(context, job.chat_id, force_refresh=True)
 
 
-async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+def _announcement_lock(chat_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _announcement_locks.get(loop)
+    if locks is None:
+        locks = _announcement_locks[loop] = weakref.WeakValueDictionary()
+    lock = locks.get(chat_id)
+    if lock is None:
+        lock = locks[chat_id] = asyncio.Lock()
+    return lock
+
+
+async def update_announcement(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    force_refresh: bool = False,
+    chat_data: dict | None = None,
+):
+    data = context.chat_data if chat_data is None else chat_data
+    async with _announcement_lock(chat_id):
+        await _refresh_and_publish_announcement(context, chat_id, force_refresh, data)
+
+
+async def refresh_after_event_created(
+    context: ContextTypes.DEFAULT_TYPE, invoking_chat_id: int
+) -> None:
+    targets = []
+    if AnnouncementConfiguration.chat_id is not None:
+        targets.append(AnnouncementConfiguration.chat_id)
+    invoking = context.application.chat_data.get(invoking_chat_id) or {}
+    if invoking.get("announcement_id") is not None and invoking_chat_id not in targets:
+        targets.append(invoking_chat_id)
+    for target in targets:
+        try:
+            # Index rather than .get(): PTB's chat_data mapping returns the live
+            # per-chat dict, creating it for a chat seen for the first time.
+            data = (
+                context.chat_data
+                if target == invoking_chat_id
+                else context.application.chat_data[target]
+            )
+            await update_announcement(
+                context, target, force_refresh=True, chat_data=data
+            )
+        except Exception as e:  # never undo the user's successful creation
+            logger.error(f"Post-create announcement refresh failed: {type(e).__name__}")
+        finally:
+            # PTB only auto-marks the invoking chat for persistence.
+            context.application.mark_data_for_update_persistence(chat_ids={target})
+    if invoking_chat_id not in targets:
+        try:
+            await update_cache(context)
+        except Exception as e:
+            logger.error(f"Post-create cache refresh failed: {type(e).__name__}")
+
+
+async def _refresh_and_publish_announcement(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, force_refresh: bool, data: dict
+):
+    """Runs only under the chat's announcement lock (see update_announcement)."""
     old_announcement_id = None
-    if (
-        "announcement_id" in context.chat_data
-        and context.chat_data["announcement_id"] is not None
-    ):
-        old_announcement_id = int(context.chat_data["announcement_id"])
+    if data.get("announcement_id") is not None:
+        old_announcement_id = int(data["announcement_id"])
 
-    message = await get_rave_message(context)
+    cache = data.get("cache")
+    if force_refresh or _cache_needs_refresh(cache):
+        if not await update_cache(context, chat_data=data):
+            reason = (
+                "calendar fetch failed"
+                if cache is None
+                else "calendar fetch failed (kept cached events)"
+            )
+            logger.error(f"Announcement not updated: {reason}")
+            record_announcement_update_status(
+                context, "failure", reason, chat_data=data
+            )
+            return
+        cache = data.get("cache")
+
+    message = format_rave_message(cache.events)
     msg_object = None
     should_create_new_message = old_announcement_id is None
 
@@ -552,11 +879,14 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
                         f"Failed to pin unchanged announcement message: {pin_error.message}"
                     )
                     record_announcement_update_status(
-                        context, "failure", f"pin failed: {pin_error.message}"
+                        context,
+                        "failure",
+                        f"pin failed: {pin_error.message}",
+                        chat_data=data,
                     )
                     return
                 record_announcement_update_status(
-                    context, "success", "message not modified"
+                    context, "success", "message not modified", chat_data=data
                 )
                 return
             if is_recoverable_announcement_edit_error(e.message):
@@ -565,9 +895,15 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             else:
                 logger.error(f"Failed to edit announcement message: {e.message}")
                 record_announcement_update_status(
-                    context, "failure", f"edit failed: {e.message}"
+                    context, "failure", f"edit failed: {e.message}", chat_data=data
                 )
                 return
+        except TelegramError as e:
+            logger.error(f"Failed to edit announcement message: {e.message}")
+            record_announcement_update_status(
+                context, "failure", f"edit failed: {e.message}", chat_data=data
+            )
+            return
 
     if should_create_new_message:
         try:
@@ -581,11 +917,11 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         except TelegramError as e:
             logger.error(f"Failed to create announcement message: {e.message}")
             record_announcement_update_status(
-                context, "failure", f"create failed: {e.message}"
+                context, "failure", f"create failed: {e.message}", chat_data=data
             )
             return
         # Store the new ID now so the next run edits it even if pinning fails.
-        context.chat_data["announcement_id"] = msg_object.message_id
+        data["announcement_id"] = msg_object.message_id
 
     if msg_object is not None:
         # Pin defensively on every update: re-pins the message if an admin manually
@@ -595,12 +931,14 @@ async def update_announcement(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         except TelegramError as e:
             logger.error(f"Failed to pin announcement message: {e.message}")
             record_announcement_update_status(
-                context, "failure", f"pin failed: {e.message}"
+                context, "failure", f"pin failed: {e.message}", chat_data=data
             )
             return
 
-        context.chat_data["announcement_id"] = msg_object.message_id
-        record_announcement_update_status(context, "success", "announcement updated")
+        data["announcement_id"] = msg_object.message_id
+        record_announcement_update_status(
+            context, "success", "announcement updated", chat_data=data
+        )
         if (
             old_announcement_id is not None
             and msg_object.message_id != old_announcement_id
@@ -614,18 +952,22 @@ async def clean_up_old_announcement(
     """Try to unpin and delete an old announcement message."""
     try:
         await context.bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
-    except BadRequest as e:
+    except TelegramError as e:
         logger.warning(f"Failed to unpin old announcement: {e.message}")
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except BadRequest as e:
+    except TelegramError as e:
         logger.warning(f"Failed to delete old announcement: {e.message}")
+
+
+def _is_aware(value: datetime.datetime) -> bool:
+    return value.tzinfo is not None and value.utcoffset() is not None
 
 
 def _cache_needs_refresh(cache: Cache | None) -> bool:
     if cache is None:
         return True
-    if cache.last_update.tzinfo is None or cache.last_update.utcoffset() is None:
+    if not _is_aware(cache.last_update):
         return True
     try:
         return get_calendar_date(cache.last_update) != get_calendar_date()
@@ -639,27 +981,84 @@ async def get_rave_message(context: ContextTypes.DEFAULT_TYPE):
         await update_cache(context)
         cache = context.chat_data.get("cache", cache)
 
-    message = upcoming_events_header
-    if cache is None or not cache.events:
-        message += no_upcoming_events_message
+    if cache is None:
+        return upcoming_events_header + calendar_unavailable_message
+    return format_rave_message(cache.events)
+
+
+def _visible_text(html_text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", html_text))
+
+
+def _message_size(html_text: str) -> tuple[int, int]:
+    return len(_visible_text(html_text)), len(html_text.encode("utf-8"))
+
+
+def _fits_telegram(html_text: str) -> bool:
+    visible, raw = _message_size(html_text)
+    return visible <= MessageLimit.MAX_TEXT_LENGTH and raw <= MAX_MESSAGE_HTML_BYTES
+
+
+def format_rave_message(events: list[Event]) -> str:
+    if not events:
+        return upcoming_events_header + no_upcoming_events_message
+    lines = [str(event) + "\n" for event in events]
+    full = upcoming_events_header + "".join(lines)
+    if _fits_telegram(full):
+        return full
+
+    link = html.escape(get_calendar_link(), quote=True)
+
+    def linked_footer(remaining: int) -> str:
+        return events_truncated_message.format(count=remaining, url=link)
+
+    def unlinked_footer(remaining: int) -> str:
+        return events_truncated_unlinked_message.format(count=remaining)
+
+    # The longest footer counts every event; if even that cannot fit after the
+    # header, the configured link is too big to send at all.
+    if _fits_telegram(upcoming_events_header + linked_footer(len(lines))):
+        footer = linked_footer
     else:
-        for event in cache.events:
-            message += str(event) + "\n"
+        footer = unlinked_footer
 
-    return message
+    # Tags and entities never span lines, so sizes add up piece by piece.
+    visible, raw = _message_size(upcoming_events_header)
+    shown = 0
+    for line in lines:
+        line_visible, line_raw = _message_size(line)
+        tail_visible, tail_raw = _message_size(footer(len(lines) - shown - 1))
+        if (
+            visible + line_visible + tail_visible > MessageLimit.MAX_TEXT_LENGTH
+            or raw + line_raw + tail_raw > MAX_MESSAGE_HTML_BYTES
+        ):
+            break
+        visible += line_visible
+        raw += line_raw
+        shown += 1
+    return upcoming_events_header + "".join(lines[:shown]) + footer(len(lines) - shown)
 
 
-async def update_cache(context: ContextTypes.DEFAULT_TYPE):
+async def update_cache(
+    context: ContextTypes.DEFAULT_TYPE, chat_data: dict | None = None
+) -> bool:
+    data = context.chat_data if chat_data is None else chat_data
+    generation = next(_cache_fetch_sequence)
     events = await asyncio.to_thread(get_events)
     if events is None:
         logger.warning("API failure, keeping existing cache")
-        return
-    cache = context.chat_data.get("cache")
+        return False
+    cache = data.get("cache")
+    if cache is not None and _cache_generations.get(cache, 0) > generation:
+        logger.info("Newer cache already stored; discarding older fetch")
+        return True
     if cache is None:
         cache = Cache(datetime.datetime.now(datetime.timezone.utc), [])
     cache.update(events)
-    context.chat_data["cache"] = cache
+    data["cache"] = cache
+    _cache_generations[cache] = generation
     logger.info(f"Cache updated with {len(events)} events")
+    return True
 
 
 def register_handlers(application: Application) -> None:

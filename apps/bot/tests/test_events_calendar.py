@@ -5,6 +5,7 @@ import requests
 from unittest.mock import patch, MagicMock
 import datetime
 from events_calendar import (
+    EventSearchResult,
     _get_current_week_range,
     _parse_event,
     _redact_secrets,
@@ -156,6 +157,7 @@ def _create():
 FETCH_FAILED = "Failed to fetch events from calendar API"
 SEARCH_FAILED = "Failed to search event"
 CREATE_FAILED = "Failed to create event (network error)"
+SEARCH_ERROR = EventSearchResult("error")
 
 
 class TestRequestFailureLogs:
@@ -173,7 +175,7 @@ class TestRequestFailureLogs:
         ("call", "failed", "operation"),
         [
             pytest.param(get_events, None, FETCH_FAILED, id="get_events"),
-            pytest.param(_search, None, SEARCH_FAILED, id="search"),
+            pytest.param(_search, SEARCH_ERROR, SEARCH_FAILED, id="search"),
             pytest.param(_create, False, CREATE_FAILED, id="create"),
         ],
     )
@@ -194,19 +196,22 @@ class TestRequestFailureLogs:
         mock_get.side_effect = error
         mock_post.side_effect = error
 
-        assert call() is failed
+        result = call()
+        assert result == failed and type(result) is type(failed)
         assert _rendered(mock_error) == f"{operation}: {type(error).__name__}"
 
     @pytest.mark.parametrize(
-        ("call", "operation"),
+        ("call", "failed", "operation"),
         [
-            pytest.param(get_events, FETCH_FAILED, id="get_events"),
-            pytest.param(_search, SEARCH_FAILED, id="search"),
+            pytest.param(get_events, None, FETCH_FAILED, id="get_events"),
+            pytest.param(_search, SEARCH_ERROR, SEARCH_FAILED, id="search"),
         ],
     )
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
-    def test_http_error_logs_status_only(self, mock_get, mock_error, call, operation):
+    def test_http_error_logs_status_only(
+        self, mock_get, mock_error, call, failed, operation
+    ):
         mock_get.return_value.raise_for_status.side_effect = (
             requests.exceptions.HTTPError(
                 "404 Client Error: Not Found for url: "
@@ -220,21 +225,23 @@ class TestRequestFailureLogs:
             calendar_key="key with$space",
             api_key="api-secret",
         ):
-            assert call() is None
+            assert call() == failed
 
         assert _rendered(mock_error) == f"{operation}: HTTPError (HTTP 404)"
 
     @pytest.mark.parametrize(
-        ("call", "message"),
+        ("call", "failed", "message"),
         [
             pytest.param(
                 get_events,
+                None,
                 "Failed to parse JSON response from calendar API: "
                 "Expecting value: line 1 column 1 (char 0)",
                 id="get_events",
             ),
             pytest.param(
                 _search,
+                SEARCH_ERROR,
                 "Failed to parse JSON response: "
                 "Expecting value: line 1 column 1 (char 0)",
                 id="search",
@@ -243,13 +250,44 @@ class TestRequestFailureLogs:
     )
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
-    def test_json_error_is_a_parse_failure(self, mock_get, mock_error, call, message):
+    def test_json_error_is_a_parse_failure(
+        self, mock_get, mock_error, call, failed, message
+    ):
         mock_get.return_value.json.side_effect = requests.exceptions.JSONDecodeError(
             "Expecting value", "", 0
         )
 
-        assert call() is None
+        assert call() == failed
         assert _rendered(mock_error) == message
+
+    @pytest.mark.parametrize(
+        ("call", "failed", "prefix"),
+        [
+            pytest.param(
+                get_events,
+                None,
+                "Failed to parse JSON response from calendar API: ",
+                id="get_events",
+            ),
+            pytest.param(
+                _search, SEARCH_ERROR, "Failed to parse JSON response: ", id="search"
+            ),
+        ],
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_deeply_nested_json_is_a_parse_failure(
+        self, mock_get, mock_error, call, failed, prefix
+    ):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"events": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+        mock_get.return_value = response
+
+        assert call() == failed
+        logged = _rendered(mock_error)
+        assert logged.startswith(prefix)
+        assert "[" not in logged and len(logged) < 200
 
 
 class TestParseEvent:
@@ -538,7 +576,7 @@ class TestGetEvents:
 
         assert get_events() is None
         mock_error.assert_called()
-        assert search_event(_sample_event()) is None
+        assert search_event(_sample_event()) == SEARCH_ERROR
 
     @patch("events_calendar.logger.warning")
     @patch("events_calendar.requests.get")
@@ -590,13 +628,18 @@ class TestSearchEvent:
         }
         mock_get.return_value = mock_response
 
-        result = search_event(event)
+        with patch(
+            "events_calendar.CalendarConfiguration.reader_url",
+            "https://teamup.com/public",
+        ):
+            result = search_event(event)
 
-        assert result is not None
-        assert "123" in result
+        assert result == ("found", "https://teamup.com/public/events/123")
+        assert type(result) is EventSearchResult
 
+    @patch("events_calendar.logger.warning")
     @patch("events_calendar.requests.get")
-    def test_search_event_not_found(self, mock_get):
+    def test_search_event_not_found(self, mock_get, mock_warning):
         """Test searching for an event that doesn't exist"""
         event = Event(
             title="Test Event",
@@ -614,7 +657,8 @@ class TestSearchEvent:
 
         result = search_event(event)
 
-        assert result is None
+        assert result == ("not_found", None)
+        assert _rendered(mock_warning) == "No events found"
 
     @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
@@ -629,13 +673,14 @@ class TestSearchEvent:
 
         result = search_event(_sample_event())
 
-        assert result is None
+        assert result.status == "error" and result.url is None
         mock_response.json.assert_not_called()
         assert _rendered(mock_error) == f"{SEARCH_FAILED}: HTTPError (HTTP 500)"
 
     @pytest.mark.parametrize("has_good_row", [False, True])
+    @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
-    def test_search_skips_idless_matches(self, mock_get, has_good_row):
+    def test_search_skips_idless_matches(self, mock_get, mock_error, has_good_row):
         rows = [_row(id=MISSING)] + ([ROW] if has_good_row else [])
         mock_get.return_value.json.return_value = {"events": rows}
 
@@ -646,7 +691,57 @@ class TestSearchEvent:
             result = search_event(_sample_event())
 
         assert result == (
-            "https://teamup.com/public/events/7" if has_good_row else None
+            ("found", "https://teamup.com/public/events/7")
+            if has_good_row
+            else EventSearchResult("error")
+        )
+        assert (
+            "Calendar search returned no valid events" in _rendered(mock_error)
+        ) is not has_good_row
+
+    @pytest.mark.parametrize(
+        "rows", [[None], [{"start_dt": "bad"}], [None, _row(end_dt="invalid")]]
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_all_malformed_matches_are_an_error(self, mock_get, mock_error, rows):
+        mock_get.return_value.json.return_value = {"events": rows}
+
+        assert search_event(_sample_event()) == SEARCH_ERROR
+        assert "Calendar search returned no valid events" in _rendered(mock_error)
+
+    @pytest.mark.parametrize(
+        ("start_time", "date"),
+        [
+            ("2024-01-15T20:00:00", "2024-01-15"),
+            ("2026-10-25T01:45:00+01:00", "2026-10-25"),
+            ("2026-10-25T23:30:00-05:00", "2026-10-25"),
+            ("2026-10-25T00:30:00+00:00", "2026-10-25"),
+        ],
+    )
+    @patch("events_calendar.requests.get")
+    def test_searches_from_the_local_start_date(self, mock_get, start_time, date):
+        event = _sample_event()
+        event.start_time = start_time
+        mock_get.return_value.json.return_value = {"events": []}
+
+        assert search_event(event).status == "not_found"
+        assert f"startDate={date}&" in mock_get.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        "start_time", ["bad", None, "2026-10-25", "2026-10-25T01:45:00+01:00 x"]
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_invalid_start_time_is_an_error(self, mock_get, mock_error, start_time):
+        event = _sample_event()
+        event.start_time = start_time
+
+        assert search_event(event) == SEARCH_ERROR
+        mock_get.assert_not_called()
+        expected = "TypeError" if start_time is None else "ValueError"
+        assert _rendered(mock_error) == (
+            f"Invalid event start time for duplicate search: {expected}"
         )
 
 
@@ -667,10 +762,13 @@ class TestCreateCalendarEvent:
         mock_response.status_code = 201
         mock_post.return_value = mock_response
 
-        result = create_calendar_event(event)
+        with patch("events_calendar.CalendarConfiguration.subcalendar_id", 12345):
+            result = create_calendar_event(event)
 
         assert result is True
         assert mock_post.called
+        subcalendar_ids = mock_post.call_args.kwargs["json"]["subcalendar_ids"]
+        assert subcalendar_ids == [12345] and type(subcalendar_ids[0]) is int
 
     @patch("events_calendar.requests.post")
     def test_create_calendar_event_failure(self, mock_post):

@@ -49,13 +49,30 @@ upcoming_events_header = "<u>На этой неделе мы гуляем тут
 
 no_upcoming_events_message = "А нигде мы не гуляем! Дома сидим."
 
+calendar_unavailable_message = "Календарь сейчас недоступен. Попробуй чуть позже."
+
+events_truncated_message = '…и ещё {count}. Все ивенты в <a href="{url}">календаре</a>.'
+
+events_truncated_unlinked_message = "…и ещё {count}. Все ивенты в календаре."
+
 duplicate_event_question_message = "Кажется такой ивент у нас уже есть. Оно?"
 
 duplicate_event_message = "А такой ивент у нас уже есть."
 
+duplicate_event_sent_as_chat_message = (
+    "Кажется такой ивент у нас уже есть. Если всё равно хочешь его добавить, "
+    "отправь /createevent ещё раз от своего имени, а не анонимно или от имени канала."
+)
+
 duplicate_event_create_button_text = "Создать ивент"
 
 duplicate_event_skip_button_text = "Не создавать ивент"
+
+duplicate_event_expired_message = (
+    "Эта кнопка уже не работает. Отправь /createevent ещё раз."
+)
+
+duplicate_event_not_owner_message = "Эти кнопки только для того, кто добавлял ивент."
 
 configured_announcement_set_message = (
     "Автообновление закрепленного анонса управляется настройками деплоя и уже включено."

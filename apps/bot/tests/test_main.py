@@ -1,9 +1,22 @@
+import asyncio
+import contextlib
+import copy
+import gc
 import io
 import logging
+import pickle
+import re
 import sys
+import threading
+import time
+import types
+import weakref
+from collections import defaultdict
+from html.parser import HTMLParser
+from types import MappingProxyType
 
 import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import MagicMock, AsyncMock, call, patch
 import datetime
 from telegram import (
     CallbackQuery,
@@ -15,10 +28,12 @@ from telegram import (
     User,
 )
 from telegram.constants import ChatType
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, ContextTypes
 from main import (
+    MAX_MESSAGE_HTML_BYTES,
     create_event_command,
+    format_rave_message,
     get_configured_announcement_job_name,
     register_configured_announcement_job,
     remove_job_if_exists,
@@ -29,13 +44,31 @@ from main import (
     update_announcement_timer,
 )
 from models import Cache, Event
+import dice
+import main
 from text import (
     admin_access_error_message,
+    calendar_unavailable_message,
+    duplicate_event_expired_message,
+    duplicate_event_message,
+    duplicate_event_not_owner_message,
     duplicate_event_question_message,
+    duplicate_event_sent_as_chat_message,
+    event_created_message,
     event_creation_error_message,
+    events_truncated_message,
+    events_truncated_unlinked_message,
     no_upcoming_events_message,
+    upcoming_events_header,
 )
 import utils
+
+
+@pytest.fixture(autouse=True)
+def _fresh_announcement_locks():
+    main._announcement_locks.clear()
+    yield
+    main._announcement_locks.clear()
 
 
 class TestRemoveJobIfExists:
@@ -131,15 +164,65 @@ class TestConfiguredAnnouncementJob:
         )
 
 
+def _refreshing_update_cache(events=()):
+    async def refresh(context, chat_data=None):
+        data = context.chat_data if chat_data is None else chat_data
+        data["cache"] = _fresh_cache(events)
+        return True
+
+    return AsyncMock(side_effect=refresh)
+
+
+def _fresh_cache(events=()):
+    return Cache(datetime.datetime.now(datetime.timezone.utc), list(events))
+
+
+def _stale_cache(events=()):
+    return Cache(
+        datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc), list(events)
+    )
+
+
+def _pinnable(message_id):
+    message = MagicMock()
+    message.message_id = message_id
+    message.pin = AsyncMock()
+    return message
+
+
+def _announcement_context(chat_data):
+    context = MagicMock()
+    context.chat_data = chat_data
+    context.bot_data = {}
+    for method in (
+        "send_message",
+        "edit_message_text",
+        "pin_chat_message",
+        "unpin_chat_message",
+        "delete_message",
+    ):
+        setattr(context.bot, method, AsyncMock())
+    return context
+
+
+def _assert_nothing_published(context):
+    context.bot.send_message.assert_not_awaited()
+    context.bot.edit_message_text.assert_not_awaited()
+    context.bot.pin_chat_message.assert_not_awaited()
+    context.bot.unpin_chat_message.assert_not_awaited()
+    context.bot.delete_message.assert_not_awaited()
+
+
 class TestUpdateAnnouncement:
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_edits_existing_message(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         edited_message = MagicMock()
         edited_message.message_id = 111
         edited_message.pin = AsyncMock()
@@ -157,15 +240,18 @@ class TestUpdateAnnouncement:
         edited_message.pin.assert_called_once_with(disable_notification=True)
         assert context.chat_data["announcement_id"] == 111
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        mock_update_cache.assert_awaited_once_with(context, chat_data=context.chat_data)
+        mock_format.assert_called_once_with([])
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_treats_not_modified_as_success(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -190,13 +276,14 @@ class TestUpdateAnnouncement:
         )
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_when_unchanged_pin_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -214,13 +301,14 @@ class TestUpdateAnnouncement:
         assert "pin failed" in context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["reason"]
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_recovers_from_stale_message_id(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         new_message = MagicMock()
         new_message.message_id = 222
         new_message.pin = AsyncMock()
@@ -249,13 +337,14 @@ class TestUpdateAnnouncement:
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_does_not_create_new_message_for_bad_html(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Broken"
+        mock_format.return_value = "<b>Broken"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -271,13 +360,14 @@ class TestUpdateAnnouncement:
         assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "failure"
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_when_send_message_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         context = MagicMock()
         context.chat_data = {"announcement_id": 111}
         context.bot_data = {}
@@ -296,13 +386,14 @@ class TestUpdateAnnouncement:
         )
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
     async def test_update_announcement_records_failure_and_keeps_new_id_when_pin_raises(
-        self, mock_get_rave_message
+        self, mock_format, mock_update_cache
     ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         new_message = MagicMock()
         new_message.message_id = 222
         new_message.pin = AsyncMock(side_effect=TelegramError("Can't pin"))
@@ -326,11 +417,14 @@ class TestUpdateAnnouncement:
         context.bot.delete_message.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("main.get_rave_message", new_callable=AsyncMock)
-    async def test_update_removes_only_legacy_status(self, mock_get_rave_message):
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
+    async def test_update_removes_only_legacy_status(
+        self, mock_format, mock_update_cache
+    ):
         from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
 
-        mock_get_rave_message.return_value = "<b>Upcoming events</b>"
+        mock_format.return_value = "<b>Upcoming events</b>"
         edited_message = MagicMock()
         edited_message.message_id = 111
         edited_message.pin = AsyncMock()
@@ -353,6 +447,296 @@ class TestUpdateAnnouncement:
         assert context.chat_data[K]["outcome"] == "success"
         assert set(context.chat_data[K]) == {"timestamp", "outcome", "reason"}
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_refresh", [False, True])
+    async def test_cold_refresh_failure_publishes_nothing(self, force_refresh):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context({})
+        refresh = AsyncMock(return_value=False)
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID, force_refresh=force_refresh)
+
+        refresh.assert_awaited_once_with(context, chat_data=context.chat_data)
+        _assert_nothing_published(context)
+        assert set(context.chat_data) == {K}
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == "calendar fetch failed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cache_factory, force_refresh",
+        [(_stale_cache, False), (_fresh_cache, True)],
+    )
+    async def test_warm_refresh_failure_keeps_announcement(
+        self, cache_factory, force_refresh
+    ):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        cache = cache_factory([_event("Kept")])
+        context = _announcement_context({"announcement_id": 111, "cache": cache})
+
+        with patch("main.update_cache", AsyncMock(return_value=False)):
+            await update_announcement(context, GROUP_ID, force_refresh=force_refresh)
+
+        _assert_nothing_published(context)
+        assert context.chat_data["announcement_id"] == 111
+        assert context.chat_data["cache"] is cache
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert (
+            context.chat_data[K]["reason"]
+            == "calendar fetch failed (kept cached events)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_forced_refresh_fetches_even_with_fresh_cache(self):
+        from main import update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache([_event("Old")])}
+        )
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+        refresh = _refreshing_update_cache([_event("Forced")])
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID, force_refresh=True)
+
+        refresh.assert_awaited_once_with(context, chat_data=context.chat_data)
+        text = context.bot.edit_message_text.await_args.kwargs["text"]
+        assert "Forced" in text
+        assert "Old" not in text
+
+    @pytest.mark.asyncio
+    async def test_fresh_cache_without_force_does_not_fetch(self):
+        from main import update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache([_event("Cached")])}
+        )
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+        refresh = _refreshing_update_cache()
+
+        with patch("main.update_cache", refresh):
+            await update_announcement(context, GROUP_ID)
+
+        refresh.assert_not_awaited()
+        assert "Cached" in context.bot.edit_message_text.await_args.kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_explicit_empty_target_receives_all_writes(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        own_cache = _fresh_cache([_event("Own")])
+        context = _announcement_context({"announcement_id": 5, "cache": own_cache})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(77))
+        target = {}
+
+        with patch("main.update_cache", _refreshing_update_cache([_event("Target")])):
+            await update_announcement(context, GROUP_ID, chat_data=target)
+
+        context.bot.edit_message_text.assert_not_awaited()
+        assert "Target" in context.bot.send_message.await_args.kwargs["text"]
+        assert target["announcement_id"] == 77
+        assert target[K]["outcome"] == "success"
+        assert [event.title for event in target["cache"].events] == ["Target"]
+        assert context.chat_data == {"announcement_id": 5, "cache": own_cache}
+        assert [event.title for event in own_cache.events] == ["Own"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [Forbidden("Not enough rights"), TimedOut()],
+        ids=["forbidden", "timeout"],
+    )
+    async def test_other_edit_errors_are_recorded(self, error):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.bot.edit_message_text = AsyncMock(side_effect=error)
+
+        await update_announcement(context, GROUP_ID)
+
+        context.bot.send_message.assert_not_awaited()
+        context.bot.pin_chat_message.assert_not_awaited()
+        assert context.chat_data["announcement_id"] == 111
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == f"edit failed: {error.message}"
+
+    @pytest.mark.asyncio
+    async def test_cleanup_errors_do_not_undo_success(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.bot.edit_message_text = AsyncMock(
+            side_effect=BadRequest("Message to edit not found")
+        )
+        context.bot.send_message = AsyncMock(return_value=_pinnable(222))
+        context.bot.unpin_chat_message = AsyncMock(side_effect=Forbidden("No rights"))
+        context.bot.delete_message = AsyncMock(side_effect=Forbidden("No rights"))
+
+        with patch("main.logger") as log:
+            await update_announcement(context, GROUP_ID)
+
+        context.bot.unpin_chat_message.assert_awaited_once_with(
+            chat_id=GROUP_ID, message_id=111
+        )
+        context.bot.delete_message.assert_awaited_once_with(
+            chat_id=GROUP_ID, message_id=111
+        )
+        warnings = [call.args[0] for call in log.warning.call_args_list]
+        assert "Failed to unpin old announcement: No rights" in warnings
+        assert "Failed to delete old announcement: No rights" in warnings
+        log.error.assert_not_called()
+        assert context.chat_data["announcement_id"] == 222
+        assert context.chat_data[K]["outcome"] == "success"
+        assert context.chat_data[K]["reason"] == "announcement updated"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_cold_updates_send_once(self):
+        from main import update_announcement
+
+        context = _announcement_context({})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(77))
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(77))
+
+        async def slow_refresh(ctx, chat_data=None):
+            await asyncio.sleep(0)
+            chat_data["cache"] = _fresh_cache([_event("Cold")])
+            return True
+
+        refresh = AsyncMock(side_effect=slow_refresh)
+        with patch("main.update_cache", refresh):
+            await asyncio.wait_for(
+                asyncio.gather(
+                    update_announcement(context, GROUP_ID),
+                    update_announcement(context, GROUP_ID),
+                ),
+                5,
+            )
+
+        refresh.assert_awaited_once()
+        context.bot.send_message.assert_awaited_once()
+        context.bot.edit_message_text.assert_awaited_once()
+        assert context.chat_data["announcement_id"] == 77
+
+    def test_locks_are_bound_to_their_event_loop(self):
+        from main import _announcement_lock
+
+        async def grab():
+            lock = _announcement_lock(GROUP_ID)
+            assert _announcement_lock(GROUP_ID) is lock
+            assert _announcement_lock(GROUP_ID + 1) is not lock
+            return lock, asyncio.get_running_loop()
+
+        first_lock, first_loop = asyncio.run(grab())
+        second_lock, second_loop = asyncio.run(grab())
+
+        assert first_loop is not second_loop
+        assert first_lock is not second_lock
+
+    def test_finished_loops_are_not_kept_alive(self):
+        from main import _announcement_lock
+
+        async def contend():
+            lock = _announcement_lock(GROUP_ID)
+            assert asyncio.get_running_loop() in main._announcement_locks
+            async with lock:
+                waiter = asyncio.ensure_future(lock.acquire())
+                await asyncio.sleep(0)
+                assert _announcement_lock(GROUP_ID) is lock
+            await waiter
+            lock.release()
+            return weakref.ref(asyncio.get_running_loop())
+
+        loop_refs = [asyncio.run(contend()) for _ in range(3)]
+        gc.collect()
+
+        assert [ref() for ref in loop_refs] == [None] * 3
+
+    @pytest.mark.asyncio
+    async def test_two_forced_refreshes_share_one_pin(self):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K, update_announcement
+
+        context = _announcement_context({})
+        weeks = iter([[_event("Week A")], [_event("Week B", day=16)]])
+        fetched = []
+
+        def fetch():
+            week = next(weeks)
+            fetched.append(week[0].title)
+            return week
+
+        send_entered = asyncio.Event()
+        release_send = asyncio.Event()
+        second_entered = asyncio.Event()
+
+        async def blocking_send(**kwargs):
+            send_entered.set()
+            await release_send.wait()
+            return _pinnable(77)
+
+        context.bot.send_message = AsyncMock(side_effect=blocking_send)
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(77))
+
+        async def second_update():
+            second_entered.set()
+            await update_announcement(context, GROUP_ID, force_refresh=True)
+
+        with patch("main.get_events", side_effect=fetch):
+            first = asyncio.create_task(
+                update_announcement(context, GROUP_ID, force_refresh=True)
+            )
+            await asyncio.wait_for(send_entered.wait(), 5)
+            second = asyncio.create_task(second_update())
+            await asyncio.wait_for(second_entered.wait(), 5)
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+            assert fetched == ["Week A"]
+            context.bot.send_message.assert_awaited_once()
+            context.bot.edit_message_text.assert_not_awaited()
+
+            release_send.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+        assert fetched == ["Week A", "Week B"]
+        context.bot.send_message.assert_awaited_once()
+        assert "Week A" in context.bot.send_message.await_args.kwargs["text"]
+        context.bot.edit_message_text.assert_awaited_once()
+        edit = context.bot.edit_message_text.await_args.kwargs
+        assert edit["message_id"] == 77
+        assert "Week B" in edit["text"]
+        assert context.chat_data["announcement_id"] == 77
+        assert context.chat_data[K]["outcome"] == "success"
+
+
+class _GatedFetches:
+    """A get_events stand-in whose concurrent calls finish in a chosen order."""
+
+    def __init__(self, *results):
+        self._results = results
+        self._calls = 0
+        self._lock = threading.Lock()
+        self.started = [threading.Event() for _ in results]
+        self.release = [threading.Event() for _ in results]
+
+    def __call__(self):
+        with self._lock:
+            index, self._calls = self._calls, self._calls + 1
+        self.started[index].set()
+        assert self.release[index].wait(5)
+        return self._results[index]
+
+    async def start(self, coro, index):
+        task = asyncio.create_task(coro)
+        assert await asyncio.to_thread(self.started[index].wait, 5)
+        return task
+
 
 class TestUpdateCache:
     @pytest.mark.asyncio
@@ -374,7 +758,7 @@ class TestUpdateCache:
         context = MagicMock()
         context.chat_data = {}
 
-        await update_cache(context)
+        assert await update_cache(context) is True
 
         assert "cache" in context.chat_data
         assert context.chat_data["cache"].events == mock_events
@@ -395,15 +779,27 @@ class TestUpdateCache:
                 description="Existing description",
             )
         ]
-        existing_cache = Cache(datetime.datetime(2024, 1, 1), existing_events)
+        legacy_timestamp = datetime.datetime(2024, 1, 1)
+        existing_cache = Cache(legacy_timestamp, existing_events)
         mock_get_events.return_value = None
         context = MagicMock()
         context.chat_data = {"cache": existing_cache}
 
-        await update_cache(context)
+        assert await update_cache(context) is False
 
         assert context.chat_data["cache"] is existing_cache
         assert context.chat_data["cache"].events == existing_events
+        assert existing_cache.last_update is legacy_timestamp
+
+    @pytest.mark.asyncio
+    @patch("main.get_events", return_value=None)
+    async def test_update_cache_cold_failure_writes_nothing(self, mock_get_events):
+        context = MagicMock()
+        context.chat_data = {}
+
+        assert await update_cache(context) is False
+
+        assert context.chat_data == {}
 
     @pytest.mark.asyncio
     @patch("main.get_events")
@@ -423,11 +819,89 @@ class TestUpdateCache:
         context = MagicMock()
         context.chat_data = {"cache": existing_cache}
 
-        await update_cache(context)
+        assert await update_cache(context) is True
 
         assert context.chat_data["cache"] is existing_cache
         assert context.chat_data["cache"].events == []
         assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
+
+    @pytest.mark.asyncio
+    @patch("main.get_events")
+    async def test_update_cache_writes_explicit_empty_target(self, mock_get_events):
+        mock_get_events.return_value = [_event("Target")]
+        own_cache = Cache(datetime.datetime(2024, 1, 1), [_event("Own")])
+        context = MagicMock()
+        context.chat_data = {"cache": own_cache}
+        target = {}
+
+        assert await update_cache(context, chat_data=target) is True
+
+        assert [event.title for event in target["cache"].events] == ["Target"]
+        assert context.chat_data == {"cache": own_cache}
+        assert [event.title for event in own_cache.events] == ["Own"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_order", ["older-first", "newer-first"])
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+    async def test_fetch_started_later_always_wins(self, finish_order, warm):
+        context = MagicMock()
+        stale = Cache(datetime.datetime.now(datetime.timezone.utc), [_event("Stale")])
+        context.chat_data = {"cache": stale} if warm else {}
+        gate = _GatedFetches([_event("A")], [_event("B")])
+
+        with patch("main.get_events", side_effect=gate):
+            fetch_a = await gate.start(update_cache(context), 0)
+            fetch_b = await gate.start(update_cache(context), 1)
+            for index in (0, 1) if finish_order == "older-first" else (1, 0):
+                gate.release[index].set()
+                assert await (fetch_a, fetch_b)[index] is True
+
+        cache = context.chat_data["cache"]
+        assert [event.title for event in cache.events] == ["B"]
+        assert cache is stale or not warm
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_order", ["older-first", "newer-first"])
+    async def test_hourly_refresh_publishes_its_newer_fetch(self, finish_order):
+        chat_data = {}
+        context = _announcement_context(chat_data)
+        context.bot.send_message.return_value = _pinnable(77)
+        gate = _GatedFetches([_event("Older night")], [_event("Newer night")])
+
+        with patch("main.get_events", side_effect=gate):
+            rave = await gate.start(get_rave_message(context), 0)
+            hourly = await gate.start(
+                main.update_announcement(context, GROUP_ID, force_refresh=True), 1
+            )
+            for index in (0, 1) if finish_order == "older-first" else (1, 0):
+                gate.release[index].set()
+                await (rave, hourly)[index]
+
+        context.bot.send_message.assert_awaited_once()
+        published = context.bot.send_message.await_args.kwargs["text"]
+        assert "Newer night" in published
+        assert "Older night" not in published
+        assert chat_data[main.LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+        assert [event.title for event in chat_data["cache"].events] == ["Newer night"]
+        if finish_order == "newer-first":
+            assert "Newer night" in rave.result()
+
+    @pytest.mark.asyncio
+    async def test_naive_cache_written_during_fetch_is_replaced(self):
+        context = MagicMock()
+        legacy = Cache(datetime.datetime(2999, 1, 1), [_event("Legacy")])
+
+        def fetch():
+            context.chat_data["cache"] = legacy
+            return [_event("Fresh")]
+
+        context.chat_data = {}
+        with patch("main.get_events", side_effect=fetch):
+            assert await update_cache(context) is True
+
+        assert context.chat_data["cache"] is legacy
+        assert [event.title for event in legacy.events] == ["Fresh"]
+        assert legacy.last_update.tzinfo is datetime.timezone.utc
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -561,12 +1035,41 @@ class TestGetRaveMessage:
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
     async def test_get_rave_message_refreshes_missing_cache(self, mock_update_cache):
+        mock_update_cache.return_value = False
         context = MagicMock()
         context.chat_data = {}
 
         message = await get_rave_message(context)
 
-        assert message is not None
+        assert message == upcoming_events_header + calendar_unavailable_message
+        assert calendar_unavailable_message in message
+        assert no_upcoming_events_message not in message
+        mock_update_cache.assert_awaited_once_with(context)
+
+    @pytest.mark.asyncio
+    async def test_cold_start_with_empty_calendar_says_no_events(self):
+        context = MagicMock()
+        context.chat_data = {}
+
+        with patch("main.get_events", return_value=[]):
+            message = await get_rave_message(context)
+
+        assert message == upcoming_events_header + no_upcoming_events_message
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock, return_value=False)
+    async def test_stale_cache_survives_failed_refresh(self, mock_update_cache):
+        context = MagicMock()
+        cache = Cache(
+            datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
+            [_event("Kept")],
+        )
+        context.chat_data = {"cache": cache}
+
+        message = await get_rave_message(context)
+
+        assert message == format_rave_message([_event("Kept")])
+        assert calendar_unavailable_message not in message
         mock_update_cache.assert_awaited_once_with(context)
 
     @pytest.mark.asyncio
@@ -657,6 +1160,221 @@ class TestGetRaveMessage:
         mock_update_cache.assert_awaited_once_with(context)
 
 
+class _VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def _visible_len(text):
+    parser = _VisibleText()
+    parser.feed(text)
+    parser.close()
+    return len("".join(parser.parts))
+
+
+def _raw_len(text):
+    return len(text.encode("utf-8"))
+
+
+def _fits(text):
+    return _visible_len(text) <= 4096 and _raw_len(text) <= MAX_MESSAGE_HTML_BYTES
+
+
+def _event(title, url="https://ra.co/events/1", day=15):
+    return Event(
+        title=title,
+        start_time=f"2026-12-{day:02d}T20:00:00",
+        end_time=f"2026-12-{day:02d}T23:00:00",
+        location="Venue",
+        url=url,
+        description="",
+    )
+
+
+CALENDAR_LINK = 'https://teamup.com/ks?a=1&b="2"'
+ESCAPED_LINK = "https://teamup.com/ks?a=1&amp;b=&quot;2&quot;"
+
+
+def _footer(count):
+    return events_truncated_message.format(count=count, url=ESCAPED_LINK)
+
+
+class TestFormatRaveMessage:
+    @pytest.fixture(autouse=True)
+    def calendar_link(self):
+        with patch("main.get_calendar_link", return_value=CALENDAR_LINK):
+            yield
+
+    def test_no_events(self):
+        assert (
+            format_rave_message([])
+            == upcoming_events_header + no_upcoming_events_message
+        )
+
+    @pytest.mark.parametrize("extra", [0, 1])
+    def test_exact_visible_limit(self, extra):
+        first = _event("First & <b>", day=15)
+        base = [first, _event("&<b>", day=16)]
+        lines = [str(event) + "\n" for event in base]
+        pad = 4096 - _visible_len(upcoming_events_header + "".join(lines)) + extra
+        second = _event("&<b>" + "\U0001f389" * pad, day=16)
+        lines = [str(first) + "\n", str(second) + "\n"]
+        full = upcoming_events_header + "".join(lines)
+        assert _visible_len(full) == 4096 + extra
+        assert _raw_len(full) < MAX_MESSAGE_HTML_BYTES
+
+        result = format_rave_message([first, second])
+
+        if extra:
+            assert result == upcoming_events_header + lines[0] + _footer(1)
+        else:
+            assert result == full
+
+    def test_many_events_keep_longest_fitting_prefix(self):
+        events = [
+            _event(f"Event {i:03d} " + "x" * 40, f"https://ra.co/events/{i}")
+            for i in range(300)
+        ]
+        lines = [str(event) + "\n" for event in events]
+        expected = next(
+            candidate
+            for shown in range(len(lines), -1, -1)
+            for candidate in [
+                upcoming_events_header
+                + "".join(lines[:shown])
+                + _footer(len(lines) - shown)
+            ]
+            if _fits(candidate)
+        )
+
+        result = format_rave_message(events)
+
+        assert result == expected
+        assert _fits(result)
+        shown = sum(1 for line in lines if line in result)
+        assert 0 < shown < 300
+        assert result.endswith(_footer(300 - shown))
+        assert f'href="{ESCAPED_LINK}"' in result
+
+    def test_oversized_first_line_counts_all_events(self):
+        events = [_event("x" * 5000), _event("small", day=16)]
+
+        result = format_rave_message(events)
+
+        assert result == upcoming_events_header + _footer(2)
+
+    def test_raw_limit_exact_and_plus_one(self):
+        first = _event("A", "https://ra.co/events/1", day=15)
+        base_url = "https://ra.co/events/2?q="
+        baseline = upcoming_events_header + "".join(
+            str(event) + "\n" for event in [first, _event("B", base_url, day=16)]
+        )
+        ampersands = (MAX_MESSAGE_HTML_BYTES - _raw_len(baseline)) // 10
+        url = base_url + "&" * ampersands
+        probe = upcoming_events_header + "".join(
+            str(event) + "\n" for event in [first, _event("B", url, day=16)]
+        )
+        title = "B" + "y" * (MAX_MESSAGE_HTML_BYTES - _raw_len(probe))
+        second = _event(title, url, day=16)
+        lines = [str(first) + "\n", str(second) + "\n"]
+        full = upcoming_events_header + "".join(lines)
+        assert _raw_len(full) == MAX_MESSAGE_HTML_BYTES
+        assert _visible_len(full) < 4096
+
+        assert format_rave_message([first, second]) == full
+
+        longer = _event(title + "x", url, day=16)
+        over = upcoming_events_header + lines[0] + str(longer) + "\n"
+        assert _raw_len(over) == MAX_MESSAGE_HTML_BYTES + 1
+        assert _visible_len(over) < 4096
+
+        assert format_rave_message([first, longer]) == (
+            upcoming_events_header + lines[0] + _footer(1)
+        )
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://teamup.com/" + "a" * MAX_MESSAGE_HTML_BYTES,
+            "https://teamup.com/?" + "&" * (MAX_MESSAGE_HTML_BYTES // 5),
+        ],
+        ids=["long", "escapes-long"],
+    )
+    @pytest.mark.parametrize("many", [False, True], ids=["first-too-big", "many"])
+    def test_oversized_reader_link_drops_the_link(self, link, many):
+        if many:
+            events = [
+                _event(f"Event {i:03d} " + "x" * 40, f"https://ra.co/events/{i}")
+                for i in range(300)
+            ]
+        else:
+            events = [_event("x" * 5000), _event("small", day=16)]
+        lines = [str(event) + "\n" for event in events]
+
+        def unlinked(count):
+            return events_truncated_unlinked_message.format(count=count)
+
+        expected = next(
+            candidate
+            for shown in range(len(lines), -1, -1)
+            for candidate in [
+                upcoming_events_header
+                + "".join(lines[:shown])
+                + unlinked(len(lines) - shown)
+            ]
+            if _fits(candidate)
+        )
+
+        with patch("main.get_calendar_link", return_value=link):
+            result = format_rave_message(events)
+
+        assert result == expected
+        assert _fits(result)
+        assert "teamup.com" not in result
+        assert result.endswith(
+            unlinked(len(lines) - sum(line in result for line in lines))
+        )
+        if many:
+            assert 0 < sum(line in result for line in lines) < len(lines)
+        else:
+            assert result == upcoming_events_header + unlinked(2)
+
+    def test_link_that_fits_alone_keeps_the_link(self):
+        link = "https://teamup.com/" + "a" * 30000
+        events = [_event("x" * 5000), _event("small", day=16)]
+        footer = events_truncated_message.format(count=2, url=link)
+        assert _fits(upcoming_events_header + footer)
+
+        with patch("main.get_calendar_link", return_value=link):
+            result = format_rave_message(events)
+
+        assert result == upcoming_events_header + footer
+
+    @pytest.mark.asyncio
+    async def test_get_rave_message_uses_formatter(self):
+        context = MagicMock()
+        events = [_event("x" * 5000), _event("small", day=16)]
+        context.chat_data = {
+            "cache": Cache(
+                datetime.datetime(2026, 8, 9, 12, tzinfo=datetime.timezone.utc),
+                events,
+            )
+        }
+
+        with (
+            patch("main._cache_needs_refresh", return_value=False),
+            patch("main.update_cache", new_callable=AsyncMock) as refresh,
+        ):
+            message = await get_rave_message(context)
+
+        assert message == upcoming_events_header + _footer(2)
+        refresh.assert_not_awaited()
+
+
 class TestIsOldCommand:
     def test_is_old_command_no_message(self):
         update = MagicMock()
@@ -728,6 +1446,7 @@ def _command_update(chat_type, user_id, age_seconds=0, has_message=True):
     update.effective_chat.type = chat_type
     update.effective_chat.id = 42
     update.effective_user = None if user_id is None else MagicMock(id=user_id)
+    update.effective_message.sender_chat = None
     update.effective_message.reply_text = AsyncMock()
     update.effective_message.reply_html = AsyncMock()
     return update
@@ -1156,6 +1875,9 @@ async def _status_text(update, context, configured_chat_id=GROUP_ID):
 
 
 RA_EVENT_URL = "https://ra.co/events/7"
+DUP_URL = "https://teamup.com/public/events/7"
+DUP_PROMPT = duplicate_event_question_message + "\n\n" + DUP_URL
+OTHER_MEMBER_ID = 8
 
 
 def _routing_bot():
@@ -1231,21 +1953,296 @@ def _routed_message(
 def _routing_context(bot, pending=None):
     context = MagicMock()
     context.bot = bot
+    context.chat_data = {}
     context.user_data = {} if pending is None else {"event": pending}
     return context
 
 
-def _callback_update(bot, user_id, message=None):
+def _callback_update(
+    bot, user_id, message=None, data="duplicate_event_create", query_id="callback-1"
+):
     query = CallbackQuery(
-        id="callback-1",
+        id=query_id,
         from_user=User(id=user_id, first_name="Unit", is_bot=False),
         chat_instance="instance-1",
         message=message,
         inline_message_id="inline-1" if message is None else None,
-        data="duplicate_event_create",
+        data=data,
     )
     query.set_bot(bot)
     return Update(update_id=1, callback_query=query)
+
+
+def _pending_fields(**overrides):
+    fields = {field: f"{field}-value" for field in main.EVENT_FIELDS}
+    fields.update(overrides)
+    return fields
+
+
+DUP_MESSAGE_ID = 50
+
+
+def _pending_entry(owner=7, created_at=1000.0, message_id=DUP_MESSAGE_ID, **overrides):
+    return {
+        "owner_user_id": owner,
+        "message_id": message_id,
+        "created_at": created_at,
+        "event": _pending_fields(**overrides),
+    }
+
+
+def _issue(chat_data, owner, event, now, message_id=DUP_MESSAGE_ID):
+    token = main._new_pending_token(chat_data)
+    assert main._store_pending_duplicate(
+        chat_data, token, message_id, owner, event, now
+    )
+    return token
+
+
+def _without(mapping, key):
+    return {k: v for k, v in mapping.items() if k != key}
+
+
+def _is_primitive(value):
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str) and _is_primitive(item) for key, item in value.items()
+        )
+    return type(value) in (str, int, float)
+
+
+class TestPendingDuplicates:
+    @pytest.mark.parametrize(
+        "stored", [None, "junk", ["junk"]], ids=["missing", "string", "list"]
+    )
+    def test_bad_container_is_replaced_in_place(self, stored):
+        chat_data = {"unrelated": {"keep": 1}}
+        if stored is not None:
+            chat_data[main.PENDING_DUPLICATES_KEY] = stored
+
+        pending = main._pending_duplicates(chat_data)
+
+        assert pending == {}
+        assert chat_data[main.PENDING_DUPLICATES_KEY] is pending
+        assert chat_data["unrelated"] == {"keep": 1}
+
+    def test_existing_container_is_returned_by_identity(self):
+        existing = {"tok": _pending_entry()}
+        chat_data = {main.PENDING_DUPLICATES_KEY: existing}
+
+        assert main._pending_duplicates(chat_data) is existing
+        assert existing == {"tok": _pending_entry()}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "not-a-dict",
+            {**_pending_entry(), "owner_user_id": "7"},
+            {**_pending_entry(), "owner_user_id": True},
+            _without(_pending_entry(), "owner_user_id"),
+            {**_pending_entry(), "created_at": "1000"},
+            _without(_pending_entry(), "created_at"),
+            {**_pending_entry(), "message_id": "50"},
+            {**_pending_entry(), "message_id": True},
+            _without(_pending_entry(), "message_id"),
+            {**_pending_entry(), "event": "not-a-dict"},
+            {**_pending_entry(), "event": _without(_pending_fields(), "url")},
+            _pending_entry(description=None),
+            _pending_entry(title=5),
+        ],
+        ids=[
+            "not-dict",
+            "owner-str",
+            "owner-bool",
+            "owner-missing",
+            "created-str",
+            "created-missing",
+            "message-str",
+            "message-bool",
+            "message-missing",
+            "event-not-dict",
+            "field-missing",
+            "field-none",
+            "field-int",
+        ],
+    )
+    def test_invalid_entries_are_rejected_and_pruned(self, entry):
+        pending = {"bad": entry, "good": _pending_entry()}
+
+        assert not main._valid_pending_entry(entry)
+        main._prune_pending_duplicates(pending, 1000.0)
+
+        assert list(pending) == ["good"]
+
+    def test_extra_keys_are_ignored(self):
+        entry = {**_pending_entry(event_id="9", extra="x"), "note": "x"}
+
+        assert main._valid_pending_entry(entry)
+        assert main._valid_pending_entry(_pending_entry(created_at=1000))
+
+    @pytest.mark.parametrize(
+        "age, expired",
+        [(0.0, False), (899.9, False), (900.0, True), (-0.1, True)],
+    )
+    def test_expiry_boundaries(self, age, expired):
+        entry = _pending_entry(created_at=1000.0)
+
+        assert main._pending_expired(entry, 1000.0 + age) is expired
+
+    @pytest.mark.parametrize(
+        "created_at",
+        [10**400, -(10**400), float("nan"), float("inf"), float("-inf")],
+        ids=["overflow", "neg-overflow", "nan", "inf", "neg-inf"],
+    )
+    def test_corrupt_timestamps_expire_without_crashing(self, created_at):
+        entry = _pending_entry(created_at=created_at)
+        pending = {"corrupt": entry, "none": None, "live": _pending_entry()}
+
+        assert main._pending_expired(entry, 1000.0) is True
+        main._prune_pending_duplicates(pending, 1000.0)
+
+        assert list(pending) == ["live"]
+
+    def test_prune_retains_the_addressed_entry(self):
+        pending = {
+            "expired": _pending_entry(created_at=0.0),
+            "addressed": _pending_entry(created_at=0.0),
+            "invalid-addressed": "junk",
+            "live": _pending_entry(created_at=1000.0),
+        }
+
+        main._prune_pending_duplicates(pending, 1000.0, keep="addressed")
+
+        assert sorted(pending) == ["addressed", "live"]
+
+    def test_store_caps_at_fifty_evicting_the_oldest(self):
+        chat_data, other_chat = {}, {}
+        other = _issue(other_chat, 7, _scraped_event(), 1000.0)
+
+        tokens = [_issue(chat_data, 7, _scraped_event(), 1000.0 + i) for i in range(51)]
+
+        pending = chat_data[main.PENDING_DUPLICATES_KEY]
+        assert len(pending) == main.MAX_PENDING_DUPLICATES == 50
+        assert tokens[0] not in pending
+        assert set(pending) == set(tokens[1:])
+        assert list(other_chat[main.PENDING_DUPLICATES_KEY]) == [other]
+
+    def test_store_prunes_expired_entries_first(self):
+        chat_data = {
+            main.PENDING_DUPLICATES_KEY: {"old": _pending_entry(created_at=0.0)}
+        }
+
+        token = _issue(chat_data, 7, _scraped_event(), 1000.0)
+
+        assert list(chat_data[main.PENDING_DUPLICATES_KEY]) == [token]
+
+    @pytest.mark.parametrize(
+        "stored", [None, "junk", ["junk"]], ids=["missing", "string", "list"]
+    )
+    def test_new_token_never_touches_chat_data(self, stored):
+        chat_data = {} if stored is None else {main.PENDING_DUPLICATES_KEY: stored}
+        before = copy.deepcopy(chat_data)
+
+        token = main._new_pending_token(chat_data)
+
+        assert re.fullmatch(r"[A-Za-z0-9_-]{11}", token)
+        assert chat_data == before
+
+    def test_store_never_replaces_an_issued_token(self):
+        chat_data = {}
+        token = _issue(chat_data, 7, _scraped_event(), 1000.0, message_id=50)
+        original = copy.deepcopy(chat_data)
+
+        stored = main._store_pending_duplicate(
+            chat_data, token, 51, 8, _scraped_event(), 1001.0
+        )
+
+        assert stored is False
+        assert chat_data == original
+
+    def test_token_collision_is_regenerated(self):
+        chat_data = {}
+        with patch(
+            "main.secrets.token_urlsafe", side_effect=["tok-A", "tok-A", "tok-B"]
+        ) as token_urlsafe:
+            first = _issue(chat_data, 7, _scraped_event(), 1000.0)
+            original = copy.deepcopy(chat_data[main.PENDING_DUPLICATES_KEY]["tok-A"])
+            second = _issue(chat_data, 8, _scraped_event(), 1001.0)
+
+        pending = chat_data[main.PENDING_DUPLICATES_KEY]
+        assert (first, second) == ("tok-A", "tok-B")
+        assert token_urlsafe.call_args_list == [call(8)] * 3
+        assert pending["tok-A"] == original
+        assert pending["tok-B"]["owner_user_id"] == 8
+
+    def test_stored_entry_is_primitive_and_pickles(self):
+        event = Event(
+            title="Night",
+            start_time="2026-12-12T23:00:00",
+            end_time="2026-12-13T05:00:00",
+            location=None,
+            url="https://ra.co/events/7",
+            description=None,
+            event_id="ignored",
+        )
+        chat_data = {"unrelated": 1}
+
+        token = _issue(chat_data, 7, event, 1234.5, message_id=77)
+
+        assert chat_data[main.PENDING_DUPLICATES_KEY][token] == {
+            "owner_user_id": 7,
+            "message_id": 77,
+            "created_at": 1234.5,
+            "event": {
+                "title": "Night",
+                "start_time": "2026-12-12T23:00:00",
+                "end_time": "2026-12-13T05:00:00",
+                "location": "",
+                "url": "https://ra.co/events/7",
+                "description": "",
+            },
+        }
+        assert _is_primitive(chat_data)
+        assert pickle.loads(pickle.dumps(chat_data)) == chat_data
+
+    def test_stored_text_is_clipped_to_teamup_limits(self):
+        event = _scraped_event()
+        event.title, event.location = "t" * 1000, "l" * 1000
+        event.description = "d" * 1_000_000
+        chat_data = {}
+
+        token = _issue(chat_data, 7, event, 1000.0)
+
+        stored = chat_data[main.PENDING_DUPLICATES_KEY][token]["event"]
+        assert (
+            [len(stored[f]) for f in ("title", "location", "description")]
+            == [
+                main.MAX_TITLE_LENGTH,
+                main.MAX_LOCATION_LENGTH,
+                main.MAX_DESCRIPTION_LENGTH,
+            ]
+            == [255, 255, 65535]
+        )
+        assert stored["description"].endswith("d...")
+        assert {f: stored[f] for f in ("start_time", "end_time", "url")} == {
+            f: getattr(event, f) for f in ("start_time", "end_time", "url")
+        }
+        with patch("events_calendar.requests.post") as post:
+            post.return_value.status_code = 201
+            main.create_calendar_event(event)
+            main.create_calendar_event(main._event_from_pending(stored))
+        direct, restored = (c.kwargs["json"] for c in post.call_args_list)
+        assert restored == direct
+
+    def test_event_is_rebuilt_from_named_fields_only(self):
+        fields = _pending_fields()
+
+        rebuilt = main._event_from_pending({**fields, "event_id": "999", "extra": "x"})
+
+        assert isinstance(rebuilt, Event)
+        assert {f: getattr(rebuilt, f) for f in main.EVENT_FIELDS} == fields
+        assert rebuilt.event_id is None
+        assert not hasattr(rebuilt, "extra")
 
 
 WHOIS_MATCHES = [
@@ -1258,6 +2255,95 @@ WHOIS_MATCHES = [
     "#whois\nhello",
 ]
 WHOIS_NON_MATCHES = ["#whois_me", "foo#whois", "#whoisNick", "#whoisпривет"]
+
+
+def _teamup_response(events):
+    response = MagicMock()
+    response.json.return_value = {"events": events}
+    return response
+
+
+class TestAnnouncementRefreshTriggers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job_name",
+        [get_configured_announcement_job_name(GROUP_ID), f"update_{GROUP_ID}"],
+    )
+    async def test_timer_forces_announcement_refresh(self, job_name):
+        context = MagicMock()
+        context.job.chat_id = GROUP_ID
+        context.job.name = job_name
+
+        with patch("main.update_announcement", new_callable=AsyncMock) as announce:
+            await update_announcement_timer(context)
+
+        announce.assert_awaited_once_with(context, GROUP_ID, force_refresh=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job_name",
+        [get_configured_announcement_job_name(GROUP_ID), f"update_{GROUP_ID}"],
+    )
+    async def test_every_tick_fetches_teamup_once(self, job_name):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.job.chat_id = GROUP_ID
+        context.job.name = job_name
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+
+        with patch(
+            "events_calendar.requests.get", return_value=_teamup_response([])
+        ) as teamup:
+            await update_announcement_timer(context)
+            await update_announcement_timer(context)
+
+        assert teamup.call_count == 2
+        assert context.bot.edit_message_text.await_count == 2
+        assert context.chat_data[K]["outcome"] == "success"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chat_data, reason",
+        [
+            ({}, "calendar fetch failed"),
+            (
+                {"announcement_id": 111, "cache": _stale_cache()},
+                "calendar fetch failed (kept cached events)",
+            ),
+        ],
+        ids=["cold", "stale"],
+    )
+    async def test_update_command_fetches_once(self, chat_data, reason):
+        import requests
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        application = _routing_app()
+        bot = _routing_bot()
+        bot.pin_chat_message = AsyncMock()
+        update = Update(
+            update_id=1,
+            message=_routed_message(bot, ChatType.SUPERGROUP, GROUP_ID, "/update"),
+        )
+        context = _routing_context(bot)
+        context.chat_data = chat_data
+        context.bot_data = {}
+        [callback] = _routed_callbacks(application, update)
+
+        with patch(
+            "events_calendar.requests.get",
+            side_effect=requests.exceptions.ConnectionError("down"),
+        ) as teamup:
+            await callback(update, context)
+
+        assert teamup.call_count == 1
+        bot.send_message.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
+        bot.pin_chat_message.assert_not_awaited()
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == reason
 
 
 class TestHandlerRouting:
@@ -1310,8 +2396,10 @@ class TestHandlerRouting:
             ) as update_announcement,
         ):
             await callback(update, context)
-        update_cache.assert_awaited_once_with(context)
-        update_announcement.assert_awaited_once_with(context, GROUP_ID)
+        update_cache.assert_not_awaited()
+        update_announcement.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True
+        )
 
         bot = _routing_bot()
         update = Update(
@@ -1456,15 +2544,20 @@ class TestHandlerRouting:
             patch("main.BotConfiguration.admin_id", ADMIN_ID),
             patch("main.create_calendar_event") as create_calendar_event,
             patch("main.update_cache", new_callable=AsyncMock) as update_cache,
+            patch(
+                "main.refresh_after_event_created", new_callable=AsyncMock
+            ) as refresh_after,
         ):
             await callbacks[0](update, context)
 
         bot.answer_callback_query.assert_awaited_once()
+        assert _answers(bot) == [(None, None)]
         bot.edit_message_text.assert_not_awaited()
         bot.send_message.assert_not_awaited()
         create_calendar_event.assert_not_called()
         update_cache.assert_not_awaited()
-        assert context.user_data["event"] is pending
+        refresh_after.assert_not_awaited()
+        assert context.user_data == {"event": pending}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1477,29 +2570,972 @@ class TestHandlerRouting:
     async def test_allowed_callback(self, chat_type, chat_id, user_id):
         import main
 
+        trace = []
         bot = _routing_bot()
-        message = _routed_message(
-            bot, chat_type, chat_id, duplicate_event_question_message, user_id=user_id
+        bot.answer_callback_query.side_effect = lambda *a, **k: trace.append("answer")
+        bot.edit_message_text.side_effect = lambda *a, **k: trace.append("edit")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        message = _routed_message(bot, chat_type, chat_id, DUP_PROMPT, user_id=user_id)
+        token = _issue(
+            context.chat_data,
+            user_id,
+            event,
+            time.time(),
+            message_id=message.message_id,
         )
-        update = _callback_update(bot, user_id, message)
-        pending = object()
-        context = _routing_context(bot, pending)
+        update = _callback_update(bot, user_id, message, data=f"dup:create:{token}")
 
         callbacks = _routed_callbacks(_routing_app(), update)
         assert callbacks == [main.button_click_handler]
-        with (
-            patch("main.BotConfiguration.admin_id", ADMIN_ID),
-            patch(
-                "main.create_calendar_event", return_value=True
-            ) as create_calendar_event,
-            patch("main.update_cache", new_callable=AsyncMock) as update_cache,
-        ):
+        with _dup_mocks(trace=trace) as mocks:
             await callbacks[0](update, context)
 
-        create_calendar_event.assert_called_once_with(pending)
+        assert trace == ["answer", "post", "edit", "refresh"]
+        assert mocks.posted == [_stored_fields(event)]
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, chat_id)
+        assert token not in context.chat_data[main.PENDING_DUPLICATES_KEY]
+
+
+def _scraped_event():
+    return Event(
+        title="Scraped",
+        start_time="2026-12-12T23:00:00",
+        end_time="2026-12-13T05:00:00",
+        location="Venue",
+        url=RA_EVENT_URL,
+        description="",
+    )
+
+
+async def _run_create_event(
+    search_result,
+    created=True,
+    reply_error=None,
+    chat_data=None,
+    sent=types.SimpleNamespace(message_id=DUP_MESSAGE_ID),
+    user_id=MEMBER_ID,
+    sender_chat=None,
+):
+    from events_calendar import EventSearchResult
+
+    trace = []
+
+    async def reply(*args, **kwargs):
+        trace.append("reply")
+        if reply_error is not None:
+            raise reply_error
+        return sent
+
+    def post(event):
+        trace.append("post")
+        return created
+
+    async def refresh_after(context, chat_id):
+        trace.append("refresh")
+
+    update = _command_update(ChatType.SUPERGROUP, user_id)
+    update.effective_message.sender_chat = sender_chat
+    update.effective_chat.id = GROUP_ID
+    update.effective_user.username = "unit"
+    update.effective_message.parse_entities.return_value = {object(): RA_EVENT_URL}
+    update.effective_message.reply_text = AsyncMock(side_effect=reply)
+    context = _command_context()
+    context.chat_data = {} if chat_data is None else chat_data
+    context.user_data = {"unrelated": "keep"}
+    event = _scraped_event()
+    with (
+        patch("main.is_rate_limited", return_value=False),
+        patch("main.process_ra_event", new_callable=AsyncMock, return_value=event),
+        patch(
+            "main.search_event", return_value=EventSearchResult(*search_result)
+        ) as search,
+        patch("main.create_calendar_event", side_effect=post) as create,
+        patch(
+            "main.refresh_after_event_created",
+            new_callable=AsyncMock,
+            side_effect=refresh_after,
+        ) as refresh,
+        patch("main.update_cache", new_callable=AsyncMock) as cache,
+        patch("main.logger.error") as error,
+    ):
+        await create_event_command(update, context)
+    search.assert_called_once_with(event)
+    cache.assert_not_awaited()
+    return update, context, event, create, refresh, error, trace
+
+
+class TestCreateEventSearch:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "search_result", [("error",), ("found", None), ("found", "")]
+    )
+    async def test_lookup_failure_never_creates(self, search_result):
+        update, context, _, create, refresh, error, _ = await _run_create_event(
+            search_result
+        )
+
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_creation_error_message
+        )
+        assert "Duplicate check failed; event not created" in _rendered(error)
+
+    @pytest.mark.asyncio
+    async def test_found_prompts_with_known_url(self):
+        known = "https://teamup.com/public/events/7"
+
+        before = time.time()
+
+        update, context, event, create, refresh, _, _ = await _run_create_event(
+            ("found", known)
+        )
+
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        reply = update.effective_message.reply_text.await_args
+        assert reply.args[0].startswith(duplicate_event_question_message)
+        assert reply.args[0].endswith("\n\n" + known)
+        [buttons] = reply.kwargs["reply_markup"].inline_keyboard
+        create_data, skip_data = (button.callback_data for button in buttons)
+        wire = r"dup:(create|skip):([A-Za-z0-9_-]{11})"
+        create_match = re.fullmatch(wire, create_data)
+        skip_match = re.fullmatch(wire, skip_data)
+        assert create_match.group(1) == "create"
+        assert skip_match.group(1) == "skip"
+        token = create_match.group(2)
+        assert skip_match.group(2) == token
+        assert all(len(data.encode("utf-8")) <= 64 for data in (create_data, skip_data))
+        entry = context.chat_data[main.PENDING_DUPLICATES_KEY][token]
+        assert entry["owner_user_id"] == MEMBER_ID
+        assert entry["message_id"] == DUP_MESSAGE_ID
+        assert before <= entry["created_at"] <= time.time()
+        assert entry["event"] == _stored_fields(event)
+        assert context.user_data == {"unrelated": "keep"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_id, sender_chat",
+        [
+            (MEMBER_ID, Chat(id=-100777, type=ChatType.CHANNEL)),
+            (MEMBER_ID, Chat(id=GROUP_ID, type=ChatType.SUPERGROUP)),
+            (1087968824, None),
+            (136817688, None),
+        ],
+        ids=["as-channel", "as-group", "anonymous-admin", "channel-bot"],
+    )
+    async def test_sender_posting_as_a_chat_gets_no_buttons(self, user_id, sender_chat):
+        known = "https://teamup.com/public/events/7"
+
+        update, context, _, create, refresh, _, trace = await _run_create_event(
+            ("found", known), user_id=user_id, sender_chat=sender_chat
+        )
+
+        update.effective_message.reply_text.assert_awaited_once_with(
+            duplicate_event_sent_as_chat_message + "\n\n" + known,
+            disable_web_page_preview=True,
+        )
+        assert trace == ["reply"]
+        assert main.PENDING_DUPLICATES_KEY not in context.chat_data
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply_error, sent",
+        [
+            (TelegramError("reply-down"), None),
+            (None, None),
+            (None, types.SimpleNamespace(message_id="50")),
+            (None, types.SimpleNamespace(message_id=True)),
+        ],
+        ids=["reply-error", "no-message", "id-str", "id-bool"],
+    )
+    async def test_unsent_prompt_at_cap_keeps_every_entry(self, reply_error, sent):
+        now = time.time()
+        pending = {
+            f"live{i:02d}": _pending_entry(owner=MEMBER_ID, created_at=now - 50 + i)
+            for i in range(main.MAX_PENDING_DUPLICATES)
+        }
+        chat_data = {main.PENDING_DUPLICATES_KEY: pending}
+        before = copy.deepcopy(chat_data)
+
+        update, context, _, create, refresh, error, trace = await _run_create_event(
+            ("found", "https://teamup.com/public/events/7"),
+            reply_error=reply_error,
+            chat_data=chat_data,
+            sent=sent,
+        )
+
+        assert trace == ["reply"]
+        assert context.chat_data == before
+        create.assert_not_called()
+        refresh.assert_not_awaited()
+        if reply_error is not None:
+            assert "Failed to send duplicate prompt: reply-down" in _rendered(error)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reply_error", [None, TelegramError("reply-down")], ids=["sent", "unsent"]
+    )
+    async def test_created_event_refreshes_after_reply(self, reply_error):
+        from text import event_created_message
+
+        update, context, event, create, refresh, error, trace = await _run_create_event(
+            ("not_found",), reply_error=reply_error
+        )
+
+        create.assert_called_once_with(event)
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_created_message
+        )
+        refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert trace == ["post", "reply", "refresh"]
+        if reply_error is not None:
+            assert "Failed to send event-created reply: reply-down" in _rendered(error)
+
+    @pytest.mark.asyncio
+    async def test_failed_post_never_refreshes(self):
+        update, _, event, create, refresh, _, trace = await _run_create_event(
+            ("not_found",), created=False
+        )
+
+        create.assert_called_once_with(event)
+        update.effective_message.reply_text.assert_awaited_once_with(
+            event_creation_error_message
+        )
+        refresh.assert_not_awaited()
+        assert trace == ["post", "reply"]
+
+
+def _stored_fields(event):
+    return {field: str(getattr(event, field) or "") for field in main.EVENT_FIELDS}
+
+
+def _answers(bot, query_id=None):
+    return [
+        (call_.kwargs.get("text"), call_.kwargs.get("show_alert"))
+        for call_ in bot.answer_callback_query.await_args_list
+        if query_id is None or call_.kwargs.get("callback_query_id") == query_id
+    ]
+
+
+def _edits(bot):
+    return [call_.kwargs["text"] for call_ in bot.edit_message_text.await_args_list]
+
+
+def _dup_prompt(bot, text=DUP_PROMPT, chat_type=ChatType.SUPERGROUP, chat_id=GROUP_ID):
+    message = Message(
+        message_id=DUP_MESSAGE_ID,
+        date=datetime.datetime.now(datetime.timezone.utc),
+        chat=Chat(id=chat_id, type=chat_type),
+        text=text,
+    )
+    message.set_bot(bot)
+    return message
+
+
+def _dup_update(bot, data, user_id=MEMBER_ID, text=DUP_PROMPT, query_id="callback-1"):
+    return _callback_update(
+        bot, user_id, _dup_prompt(bot, text), data=data, query_id=query_id
+    )
+
+
+def _store_dup(
+    context, owner=MEMBER_ID, event=None, created_at=None, message_id=DUP_MESSAGE_ID
+):
+    return _issue(
+        context.chat_data,
+        owner,
+        _scraped_event() if event is None else event,
+        time.time() if created_at is None else created_at,
+        message_id=message_id,
+    )
+
+
+@contextlib.contextmanager
+def _dup_mocks(created=True, trace=None):
+    trace = [] if trace is None else trace
+    posted = []
+
+    def post(event):
+        trace.append("post")
+        posted.append({field: getattr(event, field) for field in main.EVENT_FIELDS})
+        return created
+
+    async def refresh_after(context, chat_id):
+        trace.append("refresh")
+
+    with (
+        patch("main.BotConfiguration.admin_id", ADMIN_ID),
+        patch("main.create_calendar_event", side_effect=post) as create,
+        patch(
+            "main.refresh_after_event_created",
+            new_callable=AsyncMock,
+            side_effect=refresh_after,
+        ) as refresh,
+        patch("main.search_event") as search,
+        patch("main.update_cache", new_callable=AsyncMock) as cache,
+    ):
+        yield types.SimpleNamespace(
+            create=create, refresh=refresh, posted=posted, trace=trace
+        )
+    search.assert_not_called()
+    cache.assert_not_awaited()
+
+
+def _pending(context):
+    return context.chat_data[main.PENDING_DUPLICATES_KEY]
+
+
+class TestDuplicateCallback:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "data",
+        [
+            None,
+            "dup:create:",
+            "dup:delete:tok",
+            "dup:create:bad token",
+            "dup:create:" + "a" * 33,
+            "dup:create:tok:extra",
+            "dup:create:tok\n",
+            "something-else",
+        ],
+        ids=[
+            "none",
+            "empty-token",
+            "bad-action",
+            "bad-char",
+            "too-long",
+            "extra-part",
+            "trailing-newline",
+            "unrelated",
+        ],
+    )
+    async def test_unusable_data_answers_plainly(self, data):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(_dup_update(bot, data), context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_inline_click_without_message_answers_plainly(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        update = _callback_update(bot, MEMBER_ID, None, data=f"dup:create:{token}")
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chat_type", [ChatType.SUPERGROUP, ChatType.PRIVATE])
+    async def test_click_without_user_answers_before_reading_id(self, chat_type):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        query = MagicMock()
+        query.from_user = None
+        query.data = f"dup:create:{token}"
+        query.message = _dup_prompt(bot, chat_type=chat_type)
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        assert query.answer.await_args.kwargs.get("text") is None
+        query.edit_message_text.assert_not_awaited()
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_private_non_admin_click_is_ignored(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+        message = _dup_prompt(bot, chat_type=ChatType.PRIVATE, chat_id=MEMBER_ID)
+        update = _callback_update(bot, MEMBER_ID, message, data=f"dup:create:{token}")
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("data", ["duplicate_event_create", "duplicate_event_skip"])
+    async def test_legacy_click_in_group_expires_without_edit(self, data):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        context.user_data = {"event": object(), "unrelated": 1}
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(_dup_update(bot, data), context)
+
+        assert context.user_data == {"unrelated": 1}
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert token in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    async def test_non_owner_is_refused_and_entry_kept(self, action):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context, owner=MEMBER_ID)
+        before = copy.deepcopy(_pending(context))
+        update = _dup_update(bot, f"dup:{action}:{token}", user_id=OTHER_MEMBER_ID)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(duplicate_event_not_owner_message, True)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert _pending(context) == before
+
+    @pytest.mark.asyncio
+    async def test_admin_may_confirm_another_owners_entry(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, owner=MEMBER_ID, event=event)
+        update = _dup_update(bot, f"dup:create:{token}", user_id=ADMIN_ID)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert mocks.posted == [_stored_fields(event)]
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    async def test_unknown_token_toasts_without_edit(self, action):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        live = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:{action}:neverIssued"), context
+            )
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert list(_pending(context)) == [live]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kind, edits_prompt",
+        [
+            ("expired", True),
+            ("future", True),
+            ("corrupt-time", True),
+            ("expired-elsewhere", False),
+            ("invalid", False),
+            ("unbound", False),
+            ("none", False),
+        ],
+    )
+    async def test_dead_entry_is_removed_and_its_prompt_expired(
+        self, kind, edits_prompt
+    ):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        live = _store_dup(context)
+        now = time.time()
+        _pending(context)["deadToken"] = {
+            "expired": _pending_entry(owner=MEMBER_ID, created_at=now - 900.0),
+            "future": _pending_entry(owner=MEMBER_ID, created_at=now + 60.0),
+            "corrupt-time": _pending_entry(owner=MEMBER_ID, created_at=10**400),
+            "expired-elsewhere": _pending_entry(
+                owner=MEMBER_ID, created_at=now - 900.0, message_id=99
+            ),
+            "invalid": {**_pending_entry(owner=MEMBER_ID), "owner_user_id": "7"},
+            "unbound": _without(_pending_entry(owner=MEMBER_ID), "message_id"),
+            "none": None,
+        }[kind]
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, "dup:create:deadToken"), context
+            )
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        expected = [duplicate_event_expired_message] if edits_prompt else []
+        assert _edits(bot) == expected
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert list(_pending(context)) == [live]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "skip"])
+    @pytest.mark.parametrize("user_id", [MEMBER_ID, ADMIN_ID], ids=["owner", "admin"])
+    async def test_token_on_another_message_changes_nothing(self, action, user_id):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context, owner=MEMBER_ID, message_id=DUP_MESSAGE_ID + 1)
+        before = copy.deepcopy(_pending(context))
+        update = _dup_update(bot, f"dup:{action}:{token}", user_id=user_id)
+        assert update.callback_query.message.message_id == DUP_MESSAGE_ID
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(update, context)
+
+        assert _answers(bot) == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == []
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert _pending(context) == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            (DUP_PROMPT, duplicate_event_message + "\n\n" + DUP_URL),
+            ("unrelated text", duplicate_event_message),
+            (None, duplicate_event_message),
+        ],
+        ids=["question", "unrelated", "none"],
+    )
+    async def test_skip_replaces_only_the_question(self, text, expected):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        token = _store_dup(context)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:skip:{token}", text=text), context
+            )
+
+        assert _answers(bot) == [(None, None)]
+        assert _edits(bot) == [expected]
+        mocks.create.assert_not_called()
+        mocks.refresh.assert_not_awaited()
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("created", [True, False])
+    async def test_create_answers_before_post_and_edits_once(self, created):
+        trace = []
+        bot = _routing_bot()
+        bot.answer_callback_query.side_effect = lambda *a, **k: trace.append("answer")
+        bot.edit_message_text.side_effect = lambda *a, **k: trace.append("edit")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks(created=created, trace=trace) as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
+        assert mocks.posted == [_stored_fields(event)]
+        assert token not in _pending(context)
+        if created:
+            assert trace == ["answer", "post", "edit", "refresh"]
+            assert _edits(bot) == [event_created_message]
+            mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        else:
+            assert trace == ["answer", "post", "edit"]
+            assert _edits(bot) == [event_creation_error_message]
+            mocks.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_stale_answer_still_consumes_and_creates(self):
+        bot = _routing_bot()
+        bot.answer_callback_query.side_effect = BadRequest(
+            "Query is too old and response timeout expired or query id is invalid"
+        )
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
         bot.answer_callback_query.assert_awaited_once()
+        assert mocks.posted == [_stored_fields(event)]
+        assert _edits(bot) == [event_created_message]
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_edit_failure_after_success_still_refreshes(self):
+        bot = _routing_bot()
+        bot.edit_message_text.side_effect = TelegramError("edit-down")
+        context = _routing_context(bot)
+        event = _scraped_event()
+        token = _store_dup(context, event=event)
+
+        with _dup_mocks() as mocks:
+            await main.button_click_handler(
+                _dup_update(bot, f"dup:create:{token}"), context
+            )
+
+        assert mocks.posted == [_stored_fields(event)]
         bot.edit_message_text.assert_awaited_once()
-        update_cache.assert_awaited_once_with(context)
+        mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+        assert token not in _pending(context)
+
+    @pytest.mark.asyncio
+    async def test_inflight_replay_preserves_other_prompt(self):
+        bot = _routing_bot()
+        context = _routing_context(bot)
+        older, newer = _scraped_event(), _scraped_event()
+        newer.title = "Newer"
+        now = time.time()
+        token_a = _store_dup(context, event=older, created_at=now - 10)
+        token_b = _store_dup(context, event=newer, created_at=now - 5)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def answer(*args, **kwargs):
+            if kwargs.get("callback_query_id") == "first":
+                entered.set()
+                await release.wait()
+
+        bot.answer_callback_query.side_effect = answer
+        data = f"dup:create:{token_a}"
+
+        with _dup_mocks() as mocks:
+            first = asyncio.create_task(
+                main.button_click_handler(
+                    _dup_update(bot, data, query_id="first"), context
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert token_a not in _pending(context)
+            assert token_b in _pending(context)
+
+            await main.button_click_handler(
+                _dup_update(bot, data, query_id="replay"), context
+            )
+            assert _answers(bot, "replay") == [(duplicate_event_expired_message, None)]
+            assert _edits(bot) == []
+
+            release.set()
+            await asyncio.wait_for(first, timeout=5)
+            assert mocks.posted == [_stored_fields(older)]
+            assert _edits(bot) == [event_created_message]
+            mocks.refresh.assert_awaited_once_with(context, GROUP_ID)
+
+            await main.button_click_handler(
+                _dup_update(bot, data, query_id="late"), context
+            )
+
+        assert _answers(bot, "late") == [(duplicate_event_expired_message, None)]
+        assert _edits(bot) == [event_created_message]
+        assert mocks.posted == [_stored_fields(older)]
+        assert list(_pending(context)) == [token_b]
+
+
+CFG_ID = -1009876543210
+DM_ID = ADMIN_ID
+
+
+def _post_create_context(invoking_chat_id, chats=None):
+    store = defaultdict(dict)
+    for chat_id, data in (chats or {}).items():
+        store[chat_id] = data
+    context = _announcement_context(store[invoking_chat_id])
+    context.application.chat_data = MappingProxyType(store)
+    trace = []
+    context.application.mark_data_for_update_persistence = MagicMock(
+        side_effect=lambda chat_ids=None, user_ids=None: trace.append(
+            ("mark", *sorted(chat_ids))
+        )
+    )
+    return context, store, trace
+
+
+@contextlib.contextmanager
+def _post_create_mocks(trace, on_refresh=None):
+    async def record_refresh(context, chat_id, force_refresh=False, chat_data=None):
+        trace.append(("refresh", chat_id))
+        if on_refresh is not None:
+            on_refresh(chat_id, chat_data)
+
+    async def record_cache(context, chat_data=None):
+        trace.append(("cache",))
+        return True
+
+    with (
+        patch(
+            "main.update_announcement",
+            new_callable=AsyncMock,
+            side_effect=record_refresh,
+        ) as announce,
+        patch(
+            "main.update_cache", new_callable=AsyncMock, side_effect=record_cache
+        ) as cache,
+        patch("main.logger.error") as error,
+    ):
+        yield announce, cache, error
+
+
+class TestPostCreateRefresh:
+    @pytest.fixture(autouse=True)
+    def _no_configured_chat(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+    async def test_configured_invoking_chat_refreshes_once(self, monkeypatch, pinned):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", GROUP_ID)
+        chats = {GROUP_ID: {"announcement_id": 111}} if pinned else {}
+        context, store, trace = _post_create_context(GROUP_ID, chats)
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True, chat_data=store[GROUP_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is context.chat_data
+        cache.assert_not_awaited()
+        assert trace == [("refresh", GROUP_ID), ("mark", GROUP_ID)]
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_pinned_invoking_chat_refreshes(self):
+        context, store, trace = _post_create_context(
+            GROUP_ID, {GROUP_ID: {"announcement_id": 111}}
+        )
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True, chat_data=store[GROUP_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is context.chat_data
+        cache.assert_not_awaited()
+        assert trace == [("refresh", GROUP_ID), ("mark", GROUP_ID)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chats", [{}, {GROUP_ID: {"announcement_id": None}}], ids=["empty", "no-pin"]
+    )
+    async def test_without_targets_refreshes_cache_only(self, chats):
+        context, _, trace = _post_create_context(GROUP_ID, chats)
+
+        with _post_create_mocks(trace) as (announce, cache, _):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_not_awaited()
+        cache.assert_awaited_once_with(context)
+        context.application.mark_data_for_update_persistence.assert_not_called()
+        assert trace == [("cache",)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cfg_known", [False, True], ids=["unseen", "known"])
+    async def test_configured_chat_differs_from_dm(self, monkeypatch, cfg_known):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        dm_status = {"outcome": "failure", "reason": "dm", "timestamp": "t"}
+        chats = {DM_ID: {K: dict(dm_status)}}
+        if cfg_known:
+            chats[CFG_ID] = {"announcement_id": 333}
+        context, store, trace = _post_create_context(DM_ID, chats)
+
+        def publish(chat_id, chat_data):
+            chat_data["announcement_id"] = 444
+            chat_data[K] = {"outcome": "success"}
+
+        with _post_create_mocks(trace, publish) as (announce, cache, _):
+            await main.refresh_after_event_created(context, DM_ID)
+
+        announce.assert_awaited_once_with(
+            context, CFG_ID, force_refresh=True, chat_data=store[CFG_ID]
+        )
+        assert announce.await_args.kwargs["chat_data"] is store[CFG_ID]
+        assert store[CFG_ID]["announcement_id"] == 444
+        cache.assert_awaited_once_with(context)
+        assert trace == [("refresh", CFG_ID), ("mark", CFG_ID), ("cache",)]
+        assert context.chat_data is store[DM_ID]
+        assert store[DM_ID] == {K: dm_status}
+
+    @pytest.mark.asyncio
+    async def test_real_refresh_updates_only_configured_chat(self, monkeypatch):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        dm_status = {"outcome": "failure", "reason": "dm", "timestamp": "t"}
+        context, store, _ = _post_create_context(DM_ID, {DM_ID: {K: dict(dm_status)}})
+        context.bot.send_message = AsyncMock(return_value=_pinnable(555))
+        snapshots = []
+        context.application.mark_data_for_update_persistence.side_effect = (
+            lambda chat_ids=None, user_ids=None: snapshots.append(
+                (set(chat_ids), dict(store[CFG_ID]), dict(store[DM_ID]))
+            )
+        )
+
+        with patch(
+            "events_calendar.requests.get", return_value=_teamup_response([])
+        ) as teamup:
+            await main.refresh_after_event_created(context, DM_ID)
+
+        [(marked, cfg, dm)] = snapshots
+        assert marked == {CFG_ID}
+        assert cfg["announcement_id"] == 555
+        assert isinstance(cfg["cache"], Cache)
+        assert cfg[K]["outcome"] == "success"
+        assert dm == {K: dm_status}
+        context.bot.send_message.assert_awaited_once()
+        assert context.bot.send_message.await_args.kwargs["chat_id"] == CFG_ID
+        assert teamup.call_count == 2
+        # The cache-only DM fallback may refresh only the DM's own cache.
+        assert (
+            sorted(store[DM_ID]),
+            store[DM_ID][K],
+            store[DM_ID]["cache"] is store[CFG_ID]["cache"],
+        ) == (sorted(["cache", K]), dm_status, False)
+
+    @pytest.mark.asyncio
+    async def test_cache_fallback_failure_is_logged_by_class(self):
+        context, _, trace = _post_create_context(GROUP_ID)
+
+        with _post_create_mocks(trace) as (announce, cache, error):
+            cache.side_effect = RuntimeError("private-marker")
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        announce.assert_not_awaited()
+        cache.assert_awaited_once_with(context)
+        log = _rendered(error)
+        assert "Post-create cache refresh failed: RuntimeError" in log
+        assert "private-marker" not in log
+
+    @pytest.mark.asyncio
+    async def test_post_create_first_target_failure_does_not_skip_second(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        context, store, trace = _post_create_context(
+            GROUP_ID, {GROUP_ID: {"announcement_id": 222}}
+        )
+        states = []
+
+        def mark(chat_ids=None, user_ids=None):
+            [target] = chat_ids
+            trace.append(("mark", target))
+            states.append((target, store[target].get("attempted")))
+
+        context.application.mark_data_for_update_persistence.side_effect = mark
+
+        def publish(chat_id, chat_data):
+            chat_data["attempted"] = True
+            if chat_id == CFG_ID:
+                raise RuntimeError("private-marker")
+
+        with _post_create_mocks(trace, publish) as (announce, cache, error):
+            await main.refresh_after_event_created(context, GROUP_ID)
+
+        assert trace == [
+            ("refresh", CFG_ID),
+            ("mark", CFG_ID),
+            ("refresh", GROUP_ID),
+            ("mark", GROUP_ID),
+        ]
+        assert states == [(CFG_ID, True), (GROUP_ID, True)]
+        first, second = announce.await_args_list
+        assert first.kwargs["chat_data"] is store[CFG_ID]
+        assert second.kwargs["chat_data"] is context.chat_data
+        assert context.chat_data is store[GROUP_ID]
+        cache.assert_not_awaited()
+        log = _rendered(error)
+        assert "Post-create announcement refresh failed: RuntimeError" in log
+        assert "private-marker" not in log
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marking", [True, False], ids=["marked", "unmarked"])
+    async def test_post_create_pickle_round_trip(self, tmp_path, monkeypatch, marking):
+        from telegram.ext import (
+            ApplicationBuilder,
+            CallbackContext,
+            ExtBot,
+            PicklePersistence,
+        )
+
+        path = tmp_path / "bot_data"
+        app = (
+            ApplicationBuilder()
+            .token("123:ABC")
+            .persistence(PicklePersistence(path))
+            .updater(None)
+            .build()
+        )
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+
+        async def publish(context, chat_id, force_refresh=False, chat_data=None):
+            chat_data["post_create_marker"] = 1
+
+        suppress_mark = (
+            contextlib.nullcontext()
+            if marking
+            else patch.object(Application, "mark_data_for_update_persistence")
+        )
+        with (
+            patch.object(ExtBot, "initialize", new_callable=AsyncMock),
+            patch.object(ExtBot, "shutdown", new_callable=AsyncMock),
+        ):
+            await app.initialize()
+            try:
+                context = CallbackContext(app, chat_id=DM_ID)
+                with (
+                    patch(
+                        "main.update_announcement",
+                        new_callable=AsyncMock,
+                        side_effect=publish,
+                    ),
+                    patch("main.update_cache", new_callable=AsyncMock),
+                    suppress_mark,
+                ):
+                    await main.refresh_after_event_created(context, DM_ID)
+                assert app.chat_data[CFG_ID] == {"post_create_marker": 1}
+                await app.update_persistence()
+            finally:
+                await app.shutdown()
+
+        reader = PicklePersistence(path)
+        reader.set_bot(app.bot)
+        stored = await reader.get_chat_data()
+        if marking:
+            assert stored[CFG_ID] == {"post_create_marker": 1}
+        else:
+            assert CFG_ID not in stored
 
 
 class TestCreateEventLogs:
@@ -1561,20 +3597,23 @@ class TestCreateEventLogs:
         update.effective_user.username = "unit"
         update.effective_message.parse_entities.return_value = {object(): url}
         context = _command_context()
-        response = MagicMock(status=200)
-        response.read.return_value = b"<html></html>"
+        response = MagicMock(
+            status_code=200, headers={"Content-Type": "text/html"}, encoding=None
+        )
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter([b"<html></html>"])
         handler = utils.logger.handlers[0]
         stream = io.StringIO()
 
         with (
             patch("main.is_rate_limited", return_value=False),
-            patch("dice.urllib.request.urlopen", return_value=response) as urlopen,
+            patch.object(dice._NoRedirectSession, "get", return_value=response) as get,
             patch.object(handler, "stream", stream),
             patch.object(handler, "formatter", formatter),
         ):
             await create_event_command(update, context)
 
-        assert urlopen.call_args.args[0].full_url == url
+        assert get.call_args.args[0] == url
         logged = stream.getvalue()
         assert f"Retrieving the URL: {logged_url}" in logged
         assert not [part for part in hidden if part in logged]

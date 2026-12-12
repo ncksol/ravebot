@@ -1,4 +1,6 @@
 import datetime
+from typing import Literal, NamedTuple
+
 import requests
 import urllib.parse
 from dateutil import parser
@@ -7,6 +9,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from utils import cut_string, logger
 from models import Event
 from settings import CalendarConfiguration
+
+# Teamup field limits; longer text is clipped before it is sent or stored.
+MAX_TITLE_LENGTH = 255
+MAX_LOCATION_LENGTH = 255
+MAX_DESCRIPTION_LENGTH = 65535
 
 
 def _quoted_variants(value: str) -> "set[str]":
@@ -175,7 +182,7 @@ def get_events() -> "list[Event] | None":
         return None
     try:
         response_data = r.json()
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         logger.error(
             _redact_secrets(f"Failed to parse JSON response from calendar API: {e}")
         )
@@ -188,14 +195,39 @@ def get_events() -> "list[Event] | None":
     return events
 
 
-def search_event(event: Event) -> "str | None":
+EVENT_TIME_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z")
+
+
+def _local_date(start_time: str) -> str:
+    """Return the wall-clock date of a local event time, with or without offset."""
+    for time_format in EVENT_TIME_FORMATS:
+        try:
+            parsed = datetime.datetime.strptime(start_time, time_format)
+        except ValueError:
+            continue
+        return parsed.strftime("%Y-%m-%d")
+    raise ValueError("Unrecognised event start time")
+
+
+class EventSearchResult(NamedTuple):
+    status: Literal["found", "not_found", "error"]
+    url: str | None = None
+
+
+def search_event(event: Event) -> EventSearchResult:
     api_key = CalendarConfiguration.api_key
     headers = {"TeamUp-Token": api_key, "Content-Type": "application/json"}
 
+    try:
+        start_date = _local_date(event.start_time)
+    except (TypeError, ValueError) as e:
+        logger.error(
+            f"Invalid event start time for duplicate search: {type(e).__name__}"
+        )
+        return EventSearchResult("error")
+
     params = {
-        "startDate": datetime.datetime.strptime(
-            event.start_time, "%Y-%m-%dT%H:%M:%S"
-        ).strftime("%Y-%m-%d"),
+        "startDate": start_date,
         "query": f'"{event.url}"',
     }
     encoded_params = urllib.parse.urlencode(params)
@@ -205,21 +237,26 @@ def search_event(event: Event) -> "str | None":
         r.raise_for_status()
     except (requests.exceptions.RequestException, ValueError) as e:
         logger.error(_request_failure("Failed to search event", e))
-        return None
+        return EventSearchResult("error")
     try:
         response_data = r.json()
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         logger.error(_redact_secrets(f"Failed to parse JSON response: {e}"))
-        return None
+        return EventSearchResult("error")
 
     events = _parse_events_response(response_data)
     if events is None:
-        return None
+        return EventSearchResult("error")
     event_id = next((e.event_id for e in events if e.event_id), None)
-    if event_id is None:
-        logger.warning("No events found")
-        return None
-    return f"{CalendarConfiguration.reader_url}/events/{event_id}"
+    if event_id is not None:
+        return EventSearchResult(
+            "found", f"{CalendarConfiguration.reader_url}/events/{event_id}"
+        )
+    if response_data["events"]:
+        logger.error("Calendar search returned no valid events")
+        return EventSearchResult("error")
+    logger.warning("No events found")
+    return EventSearchResult("not_found")
 
 
 def create_calendar_event(event: Event) -> bool:
@@ -233,9 +270,9 @@ def create_calendar_event(event: Event) -> bool:
         "start_dt": f"{event.start_time}",
         "end_dt": f"{event.end_time}",
         "tz": CalendarConfiguration.timezone,
-        "notes": f"{cut_string(event.description or '', 65535)}",
-        "title": f"{cut_string(event.title or '', 255)}",
-        "location": f"{cut_string(event.location or '', 255)}",
+        "notes": f"{cut_string(event.description or '', MAX_DESCRIPTION_LENGTH)}",
+        "title": f"{cut_string(event.title or '', MAX_TITLE_LENGTH)}",
+        "location": f"{cut_string(event.location or '', MAX_LOCATION_LENGTH)}",
         "custom": {"url": f"{event.url or ''}"},
     }
 
