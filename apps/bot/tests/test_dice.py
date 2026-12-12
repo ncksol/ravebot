@@ -294,13 +294,30 @@ class TestDiceTransport:
                 "idna",
                 "caf\u00e9 \ufffd",
             ),
+            (
+                b"caf\xc3\xa9 \xff",
+                "text/html; charset=utf-8\x00bad",
+                "utf-8\x00bad",
+                "caf\u00e9 \ufffd",
+            ),
         ],
-        ids=["declared", "absent-latin1-guess", "no-header", "unknown", "idna"],
+        ids=["declared", "absent-latin1-guess", "no-header", "unknown", "idna", "nul"],
     )
     def test_charset(self, body, content_type, encoding, expected):
         result, _ = _fetch([_page(body, content_type, encoding=encoding)])
 
         assert result == (expected, DICE_URL)
+
+    def test_valueless_charset_reads_as_utf8(self, serve):
+        body = "Привет".encode("utf-8")
+        server = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset\r\n"
+            b"Set-Cookie: seen=1\r\nContent-Length: %d\r\n"
+            b"Connection: close\r\n\r\n%s" % (len(body), body),
+            drip=b"",
+        )
+
+        assert dice.fetch_dice_event_html(server.url) == ("Привет", server.url)
 
     def test_timeouts_track_remaining_deadline(self):
         clock = FakeClock(100.0)

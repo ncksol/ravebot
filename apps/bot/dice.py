@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 from requests.adapters import HTTPAdapter
+from requests.structures import CaseInsensitiveDict
+from requests.utils import get_encoding_from_headers
 
 from settings import CalendarConfiguration
 from utils import (
@@ -131,6 +133,18 @@ class _Watchdog:
             sock.close()
 
 
+class _WithoutContentType:
+    """A urllib3 response with its Content-Type header hidden."""
+
+    def __init__(self, resp):
+        self._resp = resp
+        self.headers = CaseInsensitiveDict(resp.headers)
+        del self.headers["Content-Type"]
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+
 class _WatchedAdapter(HTTPAdapter):
     def __init__(self, watchdog: _Watchdog):
         self._watchdog = watchdog
@@ -140,6 +154,19 @@ class _WatchedAdapter(HTTPAdapter):
         pool = super().get_connection_with_tls_context(*args, **kwargs)
         self._watchdog.watch(pool)
         return pool
+
+    def build_response(self, req, resp):
+        try:
+            get_encoding_from_headers(CaseInsensitiveDict(resp.headers))
+        except AttributeError:
+            # requests' charset parse fails on a valueless "charset" parameter.
+            # Build without Content-Type so the encoding stays unset and
+            # _decode_body reads the page as UTF-8.
+            response = super().build_response(req, _WithoutContentType(resp))
+            response.raw = resp
+            response.headers = CaseInsensitiveDict(resp.headers)
+            return response
+        return super().build_response(req, resp)
 
 
 def _validate_dice_url(url: object) -> tuple[str | None, str | None]:
@@ -163,7 +190,7 @@ def _decode_body(response, body: bytes) -> str:
     encoding = (response.encoding or charset) if charset else "utf-8"
     try:
         return body.decode(encoding, errors="replace")
-    except (LookupError, UnicodeError):
+    except (LookupError, ValueError):
         return body.decode("utf-8", errors="replace")
 
 
