@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import copy
+import gc
 import io
 import logging
 import pickle
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import types
+import weakref
 from collections import defaultdict
 from html.parser import HTMLParser
 from types import MappingProxyType
@@ -636,6 +638,25 @@ class TestUpdateAnnouncement:
 
         assert first_loop is not second_loop
         assert first_lock is not second_lock
+
+    def test_finished_loops_are_not_kept_alive(self):
+        from main import _announcement_lock
+
+        async def contend():
+            lock = _announcement_lock(GROUP_ID)
+            async with lock:
+                waiter = asyncio.ensure_future(lock.acquire())
+                await asyncio.sleep(0)
+                assert _announcement_lock(GROUP_ID) is lock
+            await waiter
+            lock.release()
+            return weakref.ref(asyncio.get_running_loop())
+
+        loop_refs = [asyncio.run(contend()) for _ in range(3)]
+        gc.collect()
+
+        assert [ref() for ref in loop_refs] == [None] * 3
+        assert len(main._announcement_locks) == 0
 
     @pytest.mark.asyncio
     async def test_two_forced_refreshes_share_one_pin(self):

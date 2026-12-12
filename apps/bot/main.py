@@ -98,7 +98,9 @@ LAST_ANNOUNCEMENT_UPDATE_KEY = "last_announcement_update"
 MAX_MESSAGE_HTML_BYTES = 32768
 
 # Per-loop, per-chat locks serializing announcement updates. Never persisted.
-_announcement_locks: dict[tuple[int, int], asyncio.Lock] = {}
+# Loop -> chat id -> lock, weak at both levels: a lock lives only while an update
+# holds or awaits it, so neither a finished loop nor its locks are kept alive.
+_announcement_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 # Fetch-start order of the calendar data applied to each Cache, so a slow older
 # fetch never replaces a newer one whatever order they finish in. Never persisted.
@@ -772,8 +774,14 @@ async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
 
 
 def _announcement_lock(chat_id: int) -> asyncio.Lock:
-    key = (id(asyncio.get_running_loop()), chat_id)
-    return _announcement_locks.setdefault(key, asyncio.Lock())
+    loop = asyncio.get_running_loop()
+    locks = _announcement_locks.get(loop)
+    if locks is None:
+        locks = _announcement_locks[loop] = weakref.WeakValueDictionary()
+    lock = locks.get(chat_id)
+    if lock is None:
+        lock = locks[chat_id] = asyncio.Lock()
+    return lock
 
 
 async def update_announcement(
