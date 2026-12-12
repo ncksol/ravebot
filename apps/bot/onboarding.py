@@ -1,12 +1,15 @@
 from typing import TypedDict
 
+from telegram import Update, User
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
 from handler_utils import remove_job_if_exists
-from utils import logger
+from utils import get_name, logger
 
 PENDING_KEY = "pending_onboarding"
+KNOWN_MEMBERS_KEY = "known_members"
+KNOWN_MEMBERS_LIMIT = 2000
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
 _MESSAGE_ROLES = (
@@ -23,6 +26,11 @@ class Entry(TypedDict):
     welcome_msg_id: int | None
     warn_msg_id: int | None
     joined_msg_id: int | None
+
+
+class KnownMember(TypedDict):
+    user_id: int
+    name: str
 
 
 def onboarding_job_name(chat_id: int, user_id: int) -> str:
@@ -181,3 +189,54 @@ async def clean_up_joined_message(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int
 ) -> None:
     await _clean_up_role(context, chat_id, user_id, "joined_msg_id", "joined_")
+
+
+def _forget_member(chat_data: dict, user_id: int) -> None:
+    known = chat_data.get(KNOWN_MEMBERS_KEY)
+    if not isinstance(known, dict):
+        return
+    stale = [
+        key
+        for key, record in known.items()
+        if isinstance(record, dict) and record.get("user_id") == user_id
+    ]
+    for key in stale:
+        del known[key]
+
+
+def _remember_member(chat_data: dict, user: User) -> None:
+    _forget_member(chat_data, user.id)
+    username = user.username
+    pending = _pending_view(chat_data)
+    if username is not None:
+        key = username.lower()
+        known = chat_data.setdefault(KNOWN_MEMBERS_KEY, {})
+        known.pop(key, None)
+        known[key] = KnownMember(
+            user_id=user.id, name=get_name(user.first_name, user.last_name)
+        )
+        while len(known) > KNOWN_MEMBERS_LIMIT:
+            known.pop(next(iter(known)))
+        for other_id, other in pending.items():
+            if other_id == user.id or not isinstance(other, dict):
+                continue
+            other_username = other.get("username")
+            if isinstance(other_username, str) and other_username.lower() == key:
+                other["username"] = None
+    entry = pending.get(user.id)
+    if isinstance(entry, dict):
+        entry["username"] = username
+
+
+async def track_group_member(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = update.effective_user
+    message = update.message
+    if user is None or user.is_bot or message is None:
+        return
+    if message.sender_chat is not None or message.left_chat_member is not None:
+        return
+    if message.new_chat_members:
+        return
+    _remember_member(context.chat_data, user)

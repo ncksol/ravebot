@@ -1,22 +1,31 @@
+import copy
+import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telegram import Chat, Message, Update, User
+from telegram.constants import ChatType
 from telegram.error import Forbidden, NetworkError
 
 from onboarding import (
+    KNOWN_MEMBERS_KEY,
+    KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
     _cancel_onboarding_jobs,
     _delete_ids,
     _entry_matches,
+    _forget_member,
     _has_live_job,
     _pending_view,
     _pop_legacy_keys,
+    _remember_member,
     _take_message_ids,
     clean_up_joined_message,
     clean_up_warn_message,
     clean_up_welcome_message,
     kick_notice_job_name,
     onboarding_job_name,
+    track_group_member,
 )
 
 CHAT_ID = -100123
@@ -65,6 +74,33 @@ def deleted_ids(context):
     return [
         call.kwargs["message_id"] for call in context.bot.delete_message.await_args_list
     ]
+
+
+NOW = datetime.datetime(2026, 12, 12, 12, 0, tzinfo=datetime.timezone.utc)
+
+
+def make_user(user_id=7, first_name="First", last_name="Last", username=None):
+    return User(
+        id=user_id,
+        first_name=first_name,
+        last_name=last_name,
+        is_bot=False,
+        username=username,
+    )
+
+
+def make_chat(chat_id=CHAT_ID, chat_type=ChatType.SUPERGROUP):
+    return Chat(id=chat_id, type=chat_type)
+
+
+def make_message(message_id=100, chat=None, from_user=None, **kwargs):
+    return Message(
+        message_id=message_id,
+        date=NOW,
+        chat=make_chat() if chat is None else chat,
+        from_user=from_user,
+        **kwargs,
+    )
 
 
 class TestState:
@@ -256,3 +292,155 @@ class TestState:
         assert context.chat_data["@guest"] == 7
         assert context.chat_data["7"] == "Name"
         assert 7 in context.chat_data[PENDING_KEY]
+
+
+class TestMemberIndex:
+    def test_usernames_are_lowercase_and_recency_ordered(self):
+        chat_data = {}
+
+        _remember_member(chat_data, make_user(7, username="Guest"))
+        _remember_member(chat_data, make_user(8, "Else", None, username="Else"))
+        _remember_member(chat_data, make_user(7, username="GUEST"))
+
+        known = chat_data[KNOWN_MEMBERS_KEY]
+        assert list(known) == ["else", "guest"]
+        assert known["guest"] == {"user_id": 7, "name": "First Last"}
+        assert known["else"] == {"user_id": 8, "name": "Else"}
+
+    def test_oldest_alias_is_evicted_past_limit(self):
+        chat_data = {}
+
+        for user_id in range(1, KNOWN_MEMBERS_LIMIT + 2):
+            _remember_member(chat_data, make_user(user_id, username=f"u{user_id}"))
+
+        known = chat_data[KNOWN_MEMBERS_KEY]
+        assert len(known) == KNOWN_MEMBERS_LIMIT
+        assert "u1" not in known
+        assert next(iter(known)) == "u2"
+        assert f"u{KNOWN_MEMBERS_LIMIT + 1}" in known
+
+    def test_rename_and_removal_drop_old_aliases_and_sync_pending(self):
+        entry = make_entry(username="guest")
+        chat_data = {
+            PENDING_KEY: {7: entry},
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}},
+        }
+
+        _remember_member(chat_data, make_user(7, username="NewName"))
+
+        assert chat_data[KNOWN_MEMBERS_KEY] == {
+            "newname": {"user_id": 7, "name": "First Last"}
+        }
+        assert entry["username"] == "NewName"
+
+        _remember_member(chat_data, make_user(7, username=None))
+
+        assert chat_data[KNOWN_MEMBERS_KEY] == {}
+        assert entry["username"] is None
+
+    def test_new_owner_of_alias_wins_over_pending_user(self):
+        entry = make_entry(username="Guest")
+        chat_data = {
+            PENDING_KEY: {7: entry},
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}},
+        }
+
+        _remember_member(chat_data, make_user(8, "Other", None, username="guest"))
+
+        assert chat_data[KNOWN_MEMBERS_KEY] == {
+            "guest": {"user_id": 8, "name": "Other"}
+        }
+        assert entry["username"] is None
+
+    def test_user_without_username_creates_no_index(self):
+        chat_data = {}
+
+        _remember_member(chat_data, make_user(7, username=None))
+
+        assert chat_data == {}
+
+    def test_forget_member_drops_only_that_user(self):
+        chat_data = {
+            KNOWN_MEMBERS_KEY: {
+                "guest": {"user_id": 7, "name": "A"},
+                "old": {"user_id": 7, "name": "A"},
+                "other": {"user_id": 8, "name": "B"},
+            }
+        }
+
+        _forget_member(chat_data, 7)
+
+        assert chat_data == {KNOWN_MEMBERS_KEY: {"other": {"user_id": 8, "name": "B"}}}
+
+    def test_forget_member_without_index_creates_nothing(self):
+        chat_data = {"@guest": 7}
+
+        _forget_member(chat_data, 7)
+
+        assert chat_data == {"@guest": 7}
+
+    @pytest.mark.parametrize(
+        "update",
+        [
+            Update(update_id=1),
+            Update(
+                update_id=1,
+                edited_message=make_message(
+                    from_user=make_user(username="guest"), text="hi"
+                ),
+            ),
+            Update(
+                update_id=1,
+                message=make_message(
+                    from_user=User(id=5, first_name="B", is_bot=True, username="b"),
+                    text="hi",
+                ),
+            ),
+            Update(
+                update_id=1,
+                message=make_message(
+                    from_user=make_user(username="guest"),
+                    sender_chat=make_chat(-100999, ChatType.CHANNEL),
+                    text="hi",
+                ),
+            ),
+            Update(
+                update_id=1,
+                message=make_message(
+                    from_user=make_user(9, username="inviter"),
+                    new_chat_members=[make_user(username="guest")],
+                ),
+            ),
+            Update(
+                update_id=1,
+                message=make_message(
+                    from_user=make_user(username="guest"),
+                    left_chat_member=make_user(username="guest"),
+                ),
+            ),
+        ],
+        ids=["no-user", "no-message", "bot", "sender-chat", "join", "leave"],
+    )
+    async def test_tracker_ignores_irrelevant_updates(self, update):
+        seeded = {"@guest": 7, "cache": "cache"}
+        context = make_context(copy.deepcopy(seeded))
+
+        await track_group_member(update, context)
+
+        assert context.chat_data == seeded
+        context.bot.send_message.assert_not_awaited()
+
+    async def test_tracker_indexes_ordinary_sender_without_pending_state(self):
+        context = make_context()
+        update = Update(
+            update_id=1,
+            message=make_message(from_user=make_user(username="Guest"), text="hi"),
+        )
+
+        await track_group_member(update, context)
+
+        assert context.chat_data == {
+            KNOWN_MEMBERS_KEY: {"guest": {"user_id": 7, "name": "First Last"}}
+        }
+        assert PENDING_KEY not in context.chat_data
+        context.bot.send_message.assert_not_awaited()
