@@ -11,23 +11,76 @@ permissions:
   contents: write
 
 jobs:
-  build-and-deploy:
-    name: Build and Deploy to Azure
+  resolve:
+    name: Resolve deployment target
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - name: Resolve deployment target
+        id: target
+        env:
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! test "$GITHUB_REF" = "refs/heads/main"; then
+              echo "::error::Manual deploys are only allowed from main (got $GITHUB_REF)"
+              exit 1
+            fi
+            TARGET_SHA="$GITHUB_SHA"
+          else
+            TARGET_SHA="$RUN_HEAD_SHA"
+          fi
+          if ! echo "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Could not resolve a deployment commit"
+            exit 1
+          fi
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Build and Deploy to Azure
+    needs: resolve
+    runs-on: ubuntu-latest
+    concurrency:
+      group: azure-deploy-prod
+      cancel-in-progress: false
     env:
       RESOURCE_GROUP: ravebot-rg
       CONTAINER_APP_NAME: ravebot
       ACR_REGISTRY: ravebotacr.azurecr.io
       IMAGE_NAME: ravebot
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Check target is current main
+        id: current
+        run: |
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "$MAIN_SHA" ]; then
+            echo "::error::Could not read the main branch tip"
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$TARGET_SHA" ]; then
+            echo "::notice::$TARGET_SHA is no longer main HEAD ($MAIN_SHA); skipping deploy"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Determine next version
         id: version
+        if: steps.current.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -44,6 +97,7 @@ jobs:
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
 
       - name: Validate deployment prerequisites
+        if: steps.current.outputs.deploy == 'true'
         env:
           AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -56,8 +110,7 @@ jobs:
           for name in \
             AZURE_CREDENTIALS \
             ACR_USERNAME \
-            ACR_PASSWORD \
-            ANNOUNCEMENT_CHAT_ID
+            ACR_PASSWORD
           do
             if [ -z "${!name}" ]; then
               echo "::error::$name secret is required for production deployment"
@@ -90,21 +143,14 @@ jobs:
 
           echo "Deployment prerequisites are configured"
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create ${{ steps.version.outputs.version }} \
-            --target ${{ github.sha }} \
-            --title "${{ steps.version.outputs.version }}" \
-            --generate-notes
-
       - name: Login to Azure
+        if: steps.current.outputs.deploy == 'true'
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Login to Azure Container Registry
+        if: steps.current.outputs.deploy == 'true'
         uses: azure/docker-login@v2
         with:
           login-server: ${{ env.ACR_REGISTRY }}
@@ -112,16 +158,19 @@ jobs:
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Build and push Docker image
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           docker build \
-            --build-arg APP_VERSION=${{ steps.version.outputs.version }} \
-            -t ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
-            -t ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:latest \
+            --build-arg APP_VERSION="${APP_VERSION}" \
+            -t "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}" \
+            -t "${ACR_REGISTRY}/${IMAGE_NAME}:latest" \
             ./apps/bot
-          docker push ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-          docker push ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}"
 
       - name: Deploy to Azure Container Apps
+        if: steps.current.outputs.deploy == 'true'
         env:
           ANNOUNCEMENT_CHAT_ID: ${{ vars.ANNOUNCEMENT_CHAT_ID || '-1001897698612' }}
           ANNOUNCEMENT_INTERVAL_SECONDS: ${{ vars.ANNOUNCEMENT_INTERVAL_SECONDS || '3600' }}
@@ -131,9 +180,25 @@ jobs:
             --only-show-errors \
             --resource-group "${RESOURCE_GROUP}" \
             --name "${CONTAINER_APP_NAME}" \
-            --image "${ACR_REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}" \
+            --image "${ACR_REGISTRY}/${IMAGE_NAME}:${TARGET_SHA}" \
             --set-env-vars \
               ANNOUNCEMENT_CHAT_ID="${ANNOUNCEMENT_CHAT_ID}" \
               ANNOUNCEMENT_INTERVAL_SECONDS="${ANNOUNCEMENT_INTERVAL_SECONDS}" \
               ANNOUNCEMENT_FIRST_RUN_SECONDS="${ANNOUNCEMENT_FIRST_RUN_SECONDS}" \
             --output none
+
+      - name: Promote latest image
+        if: steps.current.outputs.deploy == 'true'
+        run: |
+          docker push "${ACR_REGISTRY}/${IMAGE_NAME}:latest"
+
+      - name: Create GitHub Release
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --target "$TARGET_SHA" \
+            --title "$VERSION" \
+            --generate-notes
