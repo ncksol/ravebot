@@ -25,7 +25,8 @@ from the `python_telegram_bot-20.6` and `APScheduler-3.10.4` wheels.
   3. `await get_chat_member`. On a `TelegramError` it fails closed: it keeps the entry,
      with no ban, notice or retry.
   4. Re-run `_entry_matches`, because a `#whois`, rejoin or `/guestlist` may have run
-     during the lookup.
+     during the lookup. If the member would be banned, repeat the step 1 queue check
+     (a `#whois` may have queued during the lookup), sharing the same deferral count.
   5. Pop the entry, then branch on the live status:
      - owner or admin: finish silently, with no deletes;
      - left, banned or restricted non-member: release like a departure (delete the
@@ -41,13 +42,22 @@ from the `python_telegram_bot-20.6` and `APScheduler-3.10.4` wheels.
 - **Strict targets.**
   - The reply is used only when the command has no argument text. Arguments with no
     resolvable mention → `NOT_FOUND`.
-  - Several mentions that don't all resolve to one user → `AMBIGUOUS`.
+  - With several mentions, checked in order: any ambiguous mention → `AMBIGUOUS`; any
+    unresolved mention → `NOT_FOUND` (for example `/kick @guest @nobody`); mentions
+    that resolve to different users → `AMBIGUOUS`.
   - A mention plus a reply that resolves to a different user → `AMBIGUOUS`.
   - A reply to a `left_chat_member` service message → `NOT_FOUND`.
-- **Stale handle.** When the live username no longer matches `via_username`, `/kick`
-  removes every alias for that handle: the `known_members` key, the pending entry's
-  `username` (set to the live one) and matching legacy `@handle` keys. The enrollment
-  itself stays.
+- **Stale handle.** `/kick` live-checks every handle named by any mention, in any
+  order. After a successful lookup, each handle that differs from the live username
+  loses every alias: the `known_members` key, the pending entry's `username` (set to
+  the live one) and matching legacy `@handle` keys. This happens on every outcome,
+  including the absent and privileged refusals. A non-bot target still in the chat is
+  then re-indexed under their live username, which also clears any other pending
+  user's claim on it. The replies are checked in order: absent, privileged, stale
+  handle. The enrollment itself stays.
+- **Notice names.** The kick notice uses the stored pending name, then the live name,
+  then the resolved name, then the user id, so it never shows an empty mention.
+  `/guestlist` falls back from the stored name to the resolved name, then the user id.
 - **Join ownership.** A removal takes `joined_msg_id` only when no other pending entry
   still references it. This is checked synchronously after the pop, so overlapping
   removals never both delete it. The pre-delete recheck stays.

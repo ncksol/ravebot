@@ -10,7 +10,7 @@
 
 **Spec:** docs/superpowers/specs/2026-12-12-phase2-onboarding-and-responsiveness-design.md
 
-**Review amendment (PR #42).** Supersedes the matching parts of T2 (join ownership), T3 (corrupt index), T4 (strict targets), T5 Steps 1 and 3 (no unban: the 2-minute supergroup ban lapses by itself), T6 Step 1 (call order `lookup, ban, notice, schedule notice deletion, deletes`; queued-update deferral; live-status branches; generation recheck after the lookup), T8 (two-pass enrollment), T11 (stale-handle eviction) and T12 Step 3 (`guestlist` and `kick` registered before the whois handler). Spec "Review amendment (PR #42)" has the details.
+**Review amendment (PR #42).** Supersedes the matching parts of T2 (join ownership), T3 (corrupt index), T4 (strict targets), T5 Steps 1 and 3 (no unban: the 2-minute supergroup ban lapses by itself), T6 Step 1 (call order `lookup, ban, notice, schedule notice deletion, deletes`; queued-update deferral, repeated after the lookup on the ban path; live-status branches; generation recheck after the lookup), T8 (two-pass enrollment), T11 (every named handle is live-checked; disproven handles are evicted on every outcome and the live identity is re-indexed; notice-name fallbacks) and T12 Step 3 (`guestlist` and `kick` registered before the whois handler). Spec "Review amendment (PR #42)" has the details.
 
 ## Global Constraints
 
