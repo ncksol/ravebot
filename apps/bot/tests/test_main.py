@@ -410,7 +410,16 @@ class TestUpdateCache:
         assert context.chat_data["cache"].last_update.tzinfo is datetime.timezone.utc
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("body", [{}, {"events": None}, {"events": []}])
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            {"events": None},
+            {"events": []},
+            {"events": [None]},
+            {"events": [{"start_dt": "bad"}]},
+        ],
+    )
     @patch("events_calendar.requests.get")
     async def test_invalid_envelope_preserves_cache(self, mock_get, body):
         event = Event(

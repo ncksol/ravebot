@@ -109,7 +109,11 @@ def _parse_events_response(response_data: object) -> "list[Event] | None":
 
 
 def get_events() -> "list[Event] | None":
-    """Fetch this week's events. Returns None on API failure, [] if no events."""
+    """Fetch this week's events.
+
+    Returns None on API failure or when every returned event is malformed, and []
+    when the week has no events.
+    """
     api_key = CalendarConfiguration.api_key
     headers = {"TeamUp-Token": api_key}
 
@@ -142,7 +146,11 @@ def get_events() -> "list[Event] | None":
         )
         return None
 
-    return _parse_events_response(response_data)
+    events = _parse_events_response(response_data)
+    if events == [] and response_data["events"]:
+        logger.error("Calendar API returned no valid events")
+        return None
+    return events
 
 
 def search_event(event: Event) -> "str | None":

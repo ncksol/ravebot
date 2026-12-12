@@ -358,8 +358,19 @@ class TestGetEvents:
             ]
         }
 
-        assert get_events() == []
+        assert get_events() is None
         _assert_redacted(mock_error)
+
+    @pytest.mark.parametrize(
+        "rows", [[None], [{"start_dt": "bad"}], [None, _row(end_dt="invalid")]]
+    )
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_all_malformed_events_fail(self, mock_get, mock_error, rows):
+        mock_get.return_value.json.return_value = {"events": rows}
+
+        assert get_events() is None
+        assert "Calendar API returned no valid events" in _rendered(mock_error)
 
     @pytest.mark.parametrize("body", INVALID_ENVELOPES)
     @patch("events_calendar.logger.error")
