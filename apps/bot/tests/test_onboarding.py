@@ -2378,3 +2378,102 @@ class TestManualKick:
         assert names(calls).count("ban") == 1
         assert names(calls).count("send") == 1
         assert onboarding._active_removals == set()
+
+
+ALICE = make_user(user_id=31, first_name="Alice", last_name=None, username="Alice")
+
+
+def routing_app():
+    import main
+    from telegram.ext import Application
+
+    application = Application.builder().token("123:offline").build()
+    main.register_handlers(application)
+    return application
+
+
+def routed_update(field="message", chat_type=ChatType.SUPERGROUP, **kwargs):
+    bot = MagicMock()
+    bot.username = "ravebot"
+    message = make_message(chat=make_chat(chat_type=chat_type), **kwargs)
+    message.set_bot(bot)
+    return Update(update_id=1, **{field: message})
+
+
+def tracker_matches(application, update):
+    return [
+        handler
+        for handler in application.handlers.get(1, [])
+        if handler.check_update(update)
+    ]
+
+
+TRACKED_UPDATES = {
+    "group text": lambda: routed_update(
+        chat_type=ChatType.GROUP, from_user=ALICE, text="hello"
+    ),
+    "supergroup text": lambda: routed_update(from_user=ALICE, text="hello"),
+    "supergroup command": lambda: routed_update(
+        from_user=ALICE,
+        text="/rave",
+        entities=[MessageEntity(MessageEntity.BOT_COMMAND, 0, 5)],
+    ),
+    "group whois": lambda: routed_update(
+        chat_type=ChatType.GROUP, from_user=ALICE, text="#whois Alice"
+    ),
+}
+UNTRACKED_UPDATES = {
+    "private": lambda: routed_update(
+        chat_type=ChatType.PRIVATE, from_user=ALICE, text="hello"
+    ),
+    "edited": lambda: routed_update(
+        field="edited_message", from_user=ALICE, text="hello", edit_date=NOW
+    ),
+    "join": lambda: routed_update(from_user=ALICE, new_chat_members=[ALICE]),
+    "leave": lambda: routed_update(from_user=ALICE, left_chat_member=ALICE),
+    "topic created": lambda: routed_update(
+        from_user=ALICE,
+        forum_topic_created=ForumTopicCreated(name="t", icon_color=7322096),
+    ),
+}
+
+
+class TestTrackerRouting:
+    @pytest.mark.parametrize("build", TRACKED_UPDATES.values(), ids=TRACKED_UPDATES)
+    @pytest.mark.asyncio
+    async def test_group_message_reaches_only_tracker(self, build):
+        update = build()
+        context = make_context()
+
+        matched = tracker_matches(routing_app(), update)
+
+        assert [handler.callback for handler in matched] == [track_group_member]
+        assert bool(matched[0].block) is True
+        await matched[0].callback(update, context)
+        assert context.chat_data[KNOWN_MEMBERS_KEY]["alice"] == {
+            "user_id": ALICE.id,
+            "name": "Alice",
+        }
+
+    @pytest.mark.parametrize("build", UNTRACKED_UPDATES.values(), ids=UNTRACKED_UPDATES)
+    def test_non_group_or_service_message_is_not_tracked(self, build):
+        assert tracker_matches(routing_app(), build()) == []
+
+    @pytest.mark.asyncio
+    async def test_leave_dispatched_in_group_order_does_not_reinsert(self):
+        application = routing_app()
+        update = UNTRACKED_UPDATES["leave"]()
+        context = make_context()
+        onboarding._remember_member(context.chat_data, ALICE)
+        ran = []
+
+        for group in sorted(application.handlers):
+            for handler in application.handlers[group]:
+                check = handler.check_update(update)
+                if check is not None and check is not False:
+                    ran.append(handler.callback)
+                    await handler.callback(update, context)
+                    break
+
+        assert ran == [member_left_command]
+        assert context.chat_data[KNOWN_MEMBERS_KEY] == {}

@@ -1,12 +1,20 @@
 import datetime
 import enum
+import re
 import uuid
 from typing import NamedTuple, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
-from telegram.ext import ContextTypes, Job
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    Job,
+    MessageHandler,
+    filters,
+)
 
 from handler_utils import remove_job_if_exists, should_ignore_command
 from settings import BotConfiguration
@@ -36,6 +44,7 @@ KICK_RETRY_SECONDS = 60
 KICK_DELAY_SECONDS = 1800
 WARN_DELAY_SECONDS = 5400
 JOB_KWARGS = {"misfire_grace_time": 300}
+WHOIS_PATTERN = re.compile(r"(?i)(?:^|(?<!\w))#whois(?!\w)")
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
 _MESSAGE_ROLES = (
@@ -752,3 +761,38 @@ async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _kick_after_live_check(update, context, target)
     finally:
         _active_removals.discard(key)
+
+
+def register_onboarding_handlers(application: Application) -> None:
+    application.add_handler(
+        MessageHandler(
+            filters.StatusUpdate.NEW_CHAT_MEMBERS, new_member_welcome_command
+        )
+    )
+    application.add_handler(
+        MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, member_left_command)
+    )
+    application.add_handler(
+        MessageHandler(
+            (filters.Regex(WHOIS_PATTERN) | filters.CaptionRegex(WHOIS_PATTERN))
+            & filters.ChatType.GROUPS,
+            whois_reply_command,
+        )
+    )
+    application.add_handler(
+        CommandHandler(
+            "guestlist", guest_list_command, filters=filters.UpdateType.MESSAGE
+        )
+    )
+    application.add_handler(
+        CommandHandler("kick", kick_command, filters=filters.UpdateType.MESSAGE)
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE
+            & filters.ChatType.GROUPS
+            & ~filters.StatusUpdate.ALL,
+            track_group_member,
+        ),
+        group=1,
+    )

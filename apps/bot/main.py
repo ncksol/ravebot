@@ -15,7 +15,6 @@ from telegram.ext import (
     ContextTypes,
     CommandHandler,
     PicklePersistence,
-    MessageHandler,
     filters,
     CallbackQueryHandler,
 )
@@ -27,6 +26,20 @@ from dice import process_dice_event
 from models import Cache
 from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration
 from handler_utils import is_old_command, remove_job_if_exists, should_ignore_command
+from onboarding import (  # noqa: F401
+    clean_up_joined_message,
+    clean_up_warn_message,
+    clean_up_welcome_message,
+    delete_kick_message,
+    guest_list_command,
+    kick_command,
+    kick_idle,
+    member_left_command,
+    new_member_welcome_command,
+    register_onboarding_handlers,
+    warn_idle,
+    whois_reply_command,
+)
 from events_calendar import (
     get_calendar_date,
     get_calendar_link,
@@ -35,26 +48,17 @@ from events_calendar import (
     search_event,
 )
 from utils import (
-    get_name,
-    get_mention,
     logger,
     redact_url_for_log,
     validate_and_sanitize_url,
 )
 from text import (
-    welcome_message,
-    success_message,
     help_message,
-    warn_message,
-    kick_message,
     no_event_url_message,
     unsupported_event_url_message,
     event_created_message,
     event_creation_error_message,
     admin_access_error_message,
-    queue_user_not_found_message,
-    guest_list_success_message,
-    kick_message,
     upcoming_events_header,
     no_upcoming_events_message,
     duplicate_event_message,
@@ -107,75 +111,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Received /help command from user {update.effective_user.id}")
     await context.bot.send_message(chat_id=update.effective_chat.id, text=help_message)
     logger.info("Help command completed")
-
-
-async def member_left_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    member = update.effective_message.left_chat_member
-    if member.is_bot:
-        return
-
-    user_id = member.id
-    if user_id is None:
-        return
-
-    success = remove_job_if_exists(str(user_id), context)
-    if success:
-        await clean_up_welcome_message(context, update.effective_chat.id, user_id)
-        await clean_up_warn_message(context, update.effective_chat.id, user_id)
-
-
-async def new_member_welcome_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
-    for member in update.effective_message.new_chat_members:
-        if member.is_bot:
-            return
-
-        context.user_data["new_member"] = True
-        name = get_name(member.first_name, member.last_name)
-        mention = get_mention(member.id, name)
-
-        message = welcome_message.format(name=mention)
-
-        welcome_msg = await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=message,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=False,
-        )
-
-        context.chat_data["welcome_" + str(member.id)] = welcome_msg.message_id
-        context.chat_data["joined_" + str(member.id)] = (
-            update.effective_message.message_id
-        )
-
-        remove_job_if_exists(str(member.id), context)
-        context.job_queue.run_once(
-            warn_idle,
-            when=90 * 60,
-            chat_id=update.effective_chat.id,
-            user_id=member.id,
-            name=str(member.id),
-        )
-        context.chat_data[str(member.id)] = name
-        context.chat_data[f"@{member.username}"] = member.id
-
-
-async def whois_reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    is_new_member = context.user_data.pop("new_member", False)
-    if is_new_member == False:
-        return
-
-    member_id = context._user_id
-
-    success = remove_job_if_exists(str(member_id), context)
-    if success:
-        mention = get_mention(
-            member_id,
-            get_name(update.effective_user.first_name, update.effective_user.last_name),
-        )
-        message = success_message.format(name=mention)
-        await update.effective_message.reply_html(message)
 
 
 async def set_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -387,80 +322,6 @@ async def button_click_handler(
             await update_cache(context)
         else:
             await query.edit_message_text(text=event_creation_error_message)
-
-
-async def guest_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if should_ignore_command(update, context):
-        return
-    user_id = update.effective_user.id
-    if user_id != BotConfiguration.admin_id:
-        await update.effective_message.reply_text(admin_access_error_message)
-        return
-
-    mentions = update.effective_message.parse_entities(MessageEntityType.MENTION)
-    usernames = list(mentions.values())
-    if len(usernames) == 0:
-        await update.effective_message.reply_text(queue_user_not_found_message)
-        return
-    username = usernames[0]
-    user_id = context.chat_data.get(username, None)
-    if user_id is None:
-        await update.effective_message.reply_text(queue_user_not_found_message)
-        return
-
-    mention = get_mention(user_id, username)
-    success = remove_job_if_exists(str(user_id), context)
-    if success:
-        await update.effective_message.reply_html(
-            guest_list_success_message.format(name=mention)
-        )
-        await clean_up_welcome_message(context, update.effective_chat.id, user_id)
-        await clean_up_warn_message(context, update.effective_chat.id, user_id)
-
-        message = success_message.format(name=mention)
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=message,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=False,
-        )
-
-
-async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if should_ignore_command(update, context):
-        return
-    user_id = update.effective_user.id
-    if user_id != BotConfiguration.admin_id:
-        await update.effective_message.reply_text(admin_access_error_message)
-        return
-
-    mentions = update.effective_message.parse_entities(MessageEntityType.MENTION)
-    usernames = list(mentions.values())
-    if len(usernames) == 0:
-        await update.effective_message.reply_text(queue_user_not_found_message)
-        return
-    username = usernames[0]
-    user_id = context.chat_data.get(username, None)
-    if user_id is None:
-        await update.effective_message.reply_text(queue_user_not_found_message)
-        return
-
-    mention = get_mention(user_id, username)
-    success = remove_job_if_exists(str(user_id), context)
-    if success:
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=kick_message.format(name=mention),
-            parse_mode=ParseMode.HTML,
-        )
-        await clean_up_welcome_message(context, update.effective_chat.id, user_id)
-        await clean_up_warn_message(context, update.effective_chat.id, user_id)
-
-        # Calculate the datetime object that is one minute from now
-        until_date = datetime.datetime.now() + datetime.timedelta(minutes=1)
-        await context.bot.ban_chat_member(
-            chat_id=update.effective_chat.id, user_id=user_id, until_date=until_date
-        )
 
 
 async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -801,111 +662,6 @@ async def update_cache(context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Cache updated with {len(events)} events")
 
 
-async def warn_idle(context: ContextTypes.DEFAULT_TYPE):
-    user_id = context.job.user_id
-    username = context.chat_data.get(str(user_id), None)
-    mention = get_mention(user_id, username)
-
-    message = warn_message.format(name=mention)
-    warn_msg = await context.bot.send_message(
-        chat_id=context.job.chat_id, text=message, parse_mode=ParseMode.HTML
-    )
-
-    context.chat_data["warn_" + str(user_id)] = warn_msg.message_id
-
-    context.job_queue.run_once(
-        kick_idle,
-        when=30 * 60,
-        chat_id=context.job.chat_id,
-        user_id=user_id,
-        name=str(user_id),
-    )
-
-
-async def kick_idle(context: ContextTypes.DEFAULT_TYPE):
-    user_id = context.job.user_id
-    username = context.chat_data.pop(str(user_id), None)
-    mention = get_mention(user_id, username)
-
-    message = kick_message.format(name=mention)
-
-    kick_msg = await context.bot.send_message(
-        chat_id=context.job.chat_id, text=message, parse_mode=ParseMode.HTML
-    )
-    await context.bot.ban_chat_member(
-        chat_id=context.job.chat_id, user_id=context.job.user_id
-    )
-    await context.bot.unban_chat_member(
-        chat_id=context.job.chat_id, user_id=context.job.user_id, only_if_banned=True
-    )
-
-    await clean_up_welcome_message(context, context.job.chat_id, user_id)
-    await clean_up_warn_message(context, context.job.chat_id, user_id)
-    await clean_up_joined_message(context, context.job.chat_id, user_id)
-
-    # Schedule kick message self-deletion after 5 minutes
-    context.job_queue.run_once(
-        delete_kick_message,
-        when=5 * 60,
-        chat_id=context.job.chat_id,
-        data={"message_id": kick_msg.message_id},
-        name=f"kick_msg_{user_id}",
-    )
-
-
-async def clean_up_welcome_message(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int
-):
-    welcome_msg_id = context.chat_data.pop("welcome_" + str(user_id), None)
-    if welcome_msg_id is not None:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=welcome_msg_id)
-        except BadRequest as e:
-            logger.warning(
-                f"Failed to delete welcome message for user {user_id}: {e.message}"
-            )
-    else:
-        logger.warning(f"Welcome message for user {user_id} not found.")
-
-
-async def clean_up_warn_message(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int
-):
-    warn_msg_id = context.chat_data.pop("warn_" + str(user_id), None)
-    if warn_msg_id is not None:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=warn_msg_id)
-        except BadRequest as e:
-            logger.warning(
-                f"Failed to delete warn message for user {user_id}: {e.message}"
-            )
-    else:
-        logger.warning(f"Warn message for user {user_id} not found.")
-
-
-async def clean_up_joined_message(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int
-):
-    joined_msg_id = context.chat_data.pop("joined_" + str(user_id), None)
-    if joined_msg_id is not None:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=joined_msg_id)
-        except BadRequest as e:
-            logger.warning(
-                f"Failed to delete joined message for user {user_id}: {e.message}"
-            )
-
-
-async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE):
-    message_id = context.job.data["message_id"]
-    try:
-        await context.bot.delete_message(
-            chat_id=context.job.chat_id, message_id=message_id
-        )
-    except BadRequest as e:
-        logger.warning(f"Failed to delete kick message: {e.message}")
-
-
 def register_handlers(application: Application) -> None:
     rave_handler = CommandHandler(
         "rave", rave_command, filters=filters.UpdateType.MESSAGE
@@ -930,36 +686,12 @@ def register_handlers(application: Application) -> None:
     )
     application.add_handler(unset_handler)
 
-    application.add_handler(
-        MessageHandler(
-            filters.StatusUpdate.NEW_CHAT_MEMBERS, new_member_welcome_command
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, member_left_command)
-    )
-
-    whois_handler = MessageHandler(
-        filters.Regex(r"(?i)(^|\s+)#whois($|\s+)") & filters.ChatType.GROUPS,
-        whois_reply_command,
-    )
-    application.add_handler(whois_handler)
+    register_onboarding_handlers(application)
 
     create_event_handler = CommandHandler(
         "createevent", create_event_command, filters=filters.UpdateType.MESSAGE
     )
     application.add_handler(create_event_handler)
-
-    guest_list_handler = CommandHandler(
-        "guestlist", guest_list_command, filters=filters.UpdateType.MESSAGE
-    )
-    application.add_handler(guest_list_handler)
-
-    kick_handler = CommandHandler(
-        "kick", kick_command, filters=filters.UpdateType.MESSAGE
-    )
-    application.add_handler(kick_handler)
 
     calendar_handler = CommandHandler(
         "calendar", calendar_command, filters=filters.UpdateType.MESSAGE
