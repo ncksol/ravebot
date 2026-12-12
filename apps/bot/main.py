@@ -111,8 +111,7 @@ async def rave_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if should_ignore_command(update, context):
         return
-    await update_cache(context)
-    await update_announcement(context, update.effective_chat.id)
+    await update_announcement(context, update.effective_chat.id, force_refresh=True)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -535,7 +534,7 @@ def record_announcement_update_status(
 async def update_announcement_timer(context: ContextTypes.DEFAULT_TYPE):
     logger.info("Running scheduled announcement update...")
     job = context.job
-    await update_announcement(context, job.chat_id)
+    await update_announcement(context, job.chat_id, force_refresh=True)
 
 
 def _announcement_lock(chat_id: int) -> asyncio.Lock:

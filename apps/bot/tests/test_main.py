@@ -1836,6 +1836,95 @@ WHOIS_MATCHES = [
 WHOIS_NON_MATCHES = ["#whois_me", "foo#whois", "#whoisNick", "#whoisпривет"]
 
 
+def _teamup_response(events):
+    response = MagicMock()
+    response.json.return_value = {"events": events}
+    return response
+
+
+class TestAnnouncementRefreshTriggers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job_name",
+        [get_configured_announcement_job_name(GROUP_ID), f"update_{GROUP_ID}"],
+    )
+    async def test_timer_forces_announcement_refresh(self, job_name):
+        context = MagicMock()
+        context.job.chat_id = GROUP_ID
+        context.job.name = job_name
+
+        with patch("main.update_announcement", new_callable=AsyncMock) as announce:
+            await update_announcement_timer(context)
+
+        announce.assert_awaited_once_with(context, GROUP_ID, force_refresh=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job_name",
+        [get_configured_announcement_job_name(GROUP_ID), f"update_{GROUP_ID}"],
+    )
+    async def test_every_tick_fetches_teamup_once(self, job_name):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        context = _announcement_context(
+            {"announcement_id": 111, "cache": _fresh_cache()}
+        )
+        context.job.chat_id = GROUP_ID
+        context.job.name = job_name
+        context.bot.edit_message_text = AsyncMock(return_value=_pinnable(111))
+
+        with patch(
+            "events_calendar.requests.get", return_value=_teamup_response([])
+        ) as teamup:
+            await update_announcement_timer(context)
+            await update_announcement_timer(context)
+
+        assert teamup.call_count == 2
+        assert context.bot.edit_message_text.await_count == 2
+        assert context.chat_data[K]["outcome"] == "success"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chat_data, reason",
+        [
+            ({}, "calendar fetch failed"),
+            (
+                {"announcement_id": 111, "cache": _stale_cache()},
+                "calendar fetch failed (kept cached events)",
+            ),
+        ],
+        ids=["cold", "stale"],
+    )
+    async def test_update_command_fetches_once(self, chat_data, reason):
+        import requests
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        application = _routing_app()
+        bot = _routing_bot()
+        bot.pin_chat_message = AsyncMock()
+        update = Update(
+            update_id=1,
+            message=_routed_message(bot, ChatType.SUPERGROUP, GROUP_ID, "/update"),
+        )
+        context = _routing_context(bot)
+        context.chat_data = chat_data
+        context.bot_data = {}
+        [callback] = _routed_callbacks(application, update)
+
+        with patch(
+            "events_calendar.requests.get",
+            side_effect=requests.exceptions.ConnectionError("down"),
+        ) as teamup:
+            await callback(update, context)
+
+        assert teamup.call_count == 1
+        bot.send_message.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
+        bot.pin_chat_message.assert_not_awaited()
+        assert context.chat_data[K]["outcome"] == "failure"
+        assert context.chat_data[K]["reason"] == reason
+
+
 class TestHandlerRouting:
     @pytest.mark.parametrize(
         ("chat_type", "chat_id", "text", "edited", "expected"),
@@ -1886,8 +1975,10 @@ class TestHandlerRouting:
             ) as update_announcement,
         ):
             await callback(update, context)
-        update_cache.assert_awaited_once_with(context)
-        update_announcement.assert_awaited_once_with(context, GROUP_ID)
+        update_cache.assert_not_awaited()
+        update_announcement.assert_awaited_once_with(
+            context, GROUP_ID, force_refresh=True
+        )
 
         bot = _routing_bot()
         update = Update(
