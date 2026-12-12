@@ -8,7 +8,7 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
 from handler_utils import remove_job_if_exists
-from text import kick_message
+from text import kick_message, warn_message
 from utils import get_mention, get_name, logger
 
 PENDING_KEY = "pending_onboarding"
@@ -17,6 +17,7 @@ KNOWN_MEMBERS_LIMIT = 2000
 BAN_WINDOW = datetime.timedelta(minutes=2)
 KICK_NOTICE_TTL_SECONDS = 300
 KICK_RETRY_SECONDS = 60
+KICK_DELAY_SECONDS = 1800
 JOB_KWARGS = {"misfire_grace_time": 300}
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
@@ -453,3 +454,40 @@ async def kick_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
         await _delete_ids(context, chat_id, ids)
     finally:
         _active_removals.discard(key)
+
+
+async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
+    job = context.job
+    chat_id, user_id = job.chat_id, job.user_id
+    entry = _entry_matches(context.chat_data, user_id, job)
+    if entry is None:
+        return
+
+    warn_msg = None
+    try:
+        warn_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=warn_message.format(name=get_mention(user_id, entry.get("name"))),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as e:
+        logger.warning(f"Failed to warn user {user_id} in chat {chat_id}: {e}")
+
+    # The member may have introduced themselves, left or rejoined during the send.
+    entry = _entry_matches(context.chat_data, user_id, job)
+    if entry is None:
+        if warn_msg is not None:
+            await _delete_ids(context, chat_id, [warn_msg.message_id])
+        return
+
+    if warn_msg is not None:
+        entry["warn_msg_id"] = warn_msg.message_id
+    context.job_queue.run_once(
+        kick_idle,
+        when=KICK_DELAY_SECONDS,
+        chat_id=chat_id,
+        user_id=user_id,
+        data=job.data,
+        name=onboarding_job_name(chat_id, user_id),
+        job_kwargs=JOB_KWARGS,
+    )

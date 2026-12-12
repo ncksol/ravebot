@@ -10,6 +10,7 @@ from telegram.error import Forbidden, NetworkError, TimedOut
 import onboarding
 from onboarding import (
     JOB_KWARGS,
+    KICK_DELAY_SECONDS,
     KICK_NOTICE_TTL_SECONDS,
     KICK_RETRY_SECONDS,
     KNOWN_MEMBERS_KEY,
@@ -37,8 +38,9 @@ from onboarding import (
     kick_notice_job_name,
     onboarding_job_name,
     track_group_member,
+    warn_idle,
 )
-from text import kick_message
+from text import kick_message, warn_message
 from utils import get_mention
 
 CHAT_ID = -100123
@@ -1015,3 +1017,110 @@ class TestIdleKick:
         await kick_idle(context)
 
         assert deleted_ids(context) == [11]
+
+
+class TestWarning:
+    @pytest.mark.parametrize(
+        "pending, data",
+        [
+            ({}, {"generation": "g1"}),
+            ({7: make_entry("g2")}, {"generation": "g1"}),
+            ({7: "broken"}, {"generation": "g1"}),
+            ({7: make_entry()}, None),
+            ({7: make_entry()}, {"chat_type": ChatType.SUPERGROUP}),
+        ],
+    )
+    async def test_unmatched_job_sends_nothing(self, pending, data):
+        context = make_context({PENDING_KEY: pending})
+        context.job = make_job(data)
+
+        await warn_idle(context)
+
+        context.bot.send_message.assert_not_awaited()
+        context.job_queue.run_once.assert_not_called()
+
+    async def test_warning_records_id_and_schedules_same_generation_kick(self):
+        entry = make_entry(name="<Guest>", welcome=11)
+        context = idle_context(entry)
+        context.bot.send_message.return_value = MagicMock(message_id=71)
+
+        await warn_idle(context)
+
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=CHAT_ID,
+            text=warn_message.format(name=get_mention(7, "<Guest>")),
+            parse_mode=ParseMode.HTML,
+        )
+        assert entry["warn_msg_id"] == 71
+        context.job_queue.run_once.assert_called_once_with(
+            kick_idle,
+            when=1800,
+            chat_id=CHAT_ID,
+            user_id=7,
+            data={"generation": "g1", "chat_type": ChatType.SUPERGROUP},
+            name=f"onboarding:{CHAT_ID}:7",
+            job_kwargs={"misfire_grace_time": 300},
+        )
+        assert KICK_DELAY_SECONDS == 1800
+
+    async def test_send_failure_still_schedules_kick(self, mocker):
+        log = mocker.patch("onboarding.logger")
+        entry = make_entry()
+        context = idle_context(entry)
+        context.bot.send_message.side_effect = Forbidden("no rights")
+
+        await warn_idle(context)
+
+        assert entry["warn_msg_id"] is None
+        context.job_queue.run_once.assert_called_once()
+        assert context.job_queue.run_once.call_args.kwargs["data"] == context.job.data
+        assert "no rights" in log.warning.call_args.args[0]
+
+    @pytest.mark.parametrize("delete_error", [None, NetworkError("down")])
+    async def test_completion_during_send_deletes_only_the_warning(self, delete_error):
+        context = idle_context(make_entry(welcome=11))
+        context.bot.delete_message.side_effect = delete_error
+
+        async def send(**kwargs):
+            context.chat_data[PENDING_KEY].pop(7)
+            return MagicMock(message_id=71)
+
+        context.bot.send_message.side_effect = send
+
+        await warn_idle(context)
+
+        assert deleted_ids(context) == [71]
+        context.job_queue.run_once.assert_not_called()
+
+    @pytest.mark.parametrize("delete_error", [None, NetworkError("down")])
+    async def test_warn_rejoin_during_send(self, delete_error):
+        context = idle_context(make_entry("g1", welcome=10))
+        context.bot.delete_message.side_effect = delete_error
+        new_entry = make_entry("g2", welcome=12)
+        new_entry_snapshot = copy.deepcopy(new_entry)
+
+        async def send(**kwargs):
+            context.chat_data[PENDING_KEY][7] = new_entry
+            return MagicMock(message_id=71)
+
+        context.bot.send_message.side_effect = send
+
+        await warn_idle(context)
+
+        assert deleted_ids(context) == [71]
+        assert context.chat_data[PENDING_KEY][7] == new_entry_snapshot
+        context.job_queue.run_once.assert_not_called()
+
+    async def test_failed_send_after_completion_schedules_nothing(self):
+        context = idle_context(make_entry())
+
+        async def send(**kwargs):
+            context.chat_data[PENDING_KEY].pop(7)
+            raise NetworkError("down")
+
+        context.bot.send_message.side_effect = send
+
+        await warn_idle(context)
+
+        context.bot.delete_message.assert_not_awaited()
+        context.job_queue.run_once.assert_not_called()
