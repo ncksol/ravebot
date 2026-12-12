@@ -74,6 +74,7 @@ from text import (
     no_upcoming_events_message,
     calendar_unavailable_message,
     events_truncated_message,
+    events_truncated_unlinked_message,
     duplicate_event_message,
     duplicate_event_question_message,
     duplicate_event_sent_as_chat_message,
@@ -1000,8 +1001,18 @@ def format_rave_message(events: list[Event]) -> str:
 
     link = html.escape(get_calendar_link(), quote=True)
 
-    def footer(remaining: int) -> str:
+    def linked_footer(remaining: int) -> str:
         return events_truncated_message.format(count=remaining, url=link)
+
+    def unlinked_footer(remaining: int) -> str:
+        return events_truncated_unlinked_message.format(count=remaining)
+
+    # The longest footer counts every event; if even that cannot fit after the
+    # header, the configured link is too big to send at all.
+    if _fits_telegram(upcoming_events_header + linked_footer(len(lines))):
+        footer = linked_footer
+    else:
+        footer = unlinked_footer
 
     # Tags and entities never span lines, so sizes add up piece by piece.
     visible, raw = _message_size(upcoming_events_header)

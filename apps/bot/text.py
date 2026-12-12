@@ -53,6 +53,8 @@ calendar_unavailable_message = "Календарь сейчас недоступ
 
 events_truncated_message = '…и ещё {count}. Все ивенты в <a href="{url}">календаре</a>.'
 
+events_truncated_unlinked_message = "…и ещё {count}. Все ивенты в календаре."
+
 duplicate_event_question_message = "Кажется такой ивент у нас уже есть. Оно?"
 
 duplicate_event_message = "А такой ивент у нас уже есть."

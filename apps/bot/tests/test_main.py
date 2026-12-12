@@ -55,6 +55,7 @@ from text import (
     event_created_message,
     event_creation_error_message,
     events_truncated_message,
+    events_truncated_unlinked_message,
     no_upcoming_events_message,
     upcoming_events_header,
 )
@@ -1273,6 +1274,64 @@ class TestFormatRaveMessage:
         assert format_rave_message([first, longer]) == (
             upcoming_events_header + lines[0] + _footer(1)
         )
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://teamup.com/" + "a" * MAX_MESSAGE_HTML_BYTES,
+            "https://teamup.com/?" + "&" * (MAX_MESSAGE_HTML_BYTES // 5),
+        ],
+        ids=["long", "escapes-long"],
+    )
+    @pytest.mark.parametrize("many", [False, True], ids=["first-too-big", "many"])
+    def test_oversized_reader_link_drops_the_link(self, link, many):
+        if many:
+            events = [
+                _event(f"Event {i:03d} " + "x" * 40, f"https://ra.co/events/{i}")
+                for i in range(300)
+            ]
+        else:
+            events = [_event("x" * 5000), _event("small", day=16)]
+        lines = [str(event) + "\n" for event in events]
+
+        def unlinked(count):
+            return events_truncated_unlinked_message.format(count=count)
+
+        expected = next(
+            candidate
+            for shown in range(len(lines), -1, -1)
+            for candidate in [
+                upcoming_events_header
+                + "".join(lines[:shown])
+                + unlinked(len(lines) - shown)
+            ]
+            if _fits(candidate)
+        )
+
+        with patch("main.get_calendar_link", return_value=link):
+            result = format_rave_message(events)
+
+        assert result == expected
+        assert _fits(result)
+        assert "teamup.com" not in result
+        assert result.endswith(
+            unlinked(len(lines) - sum(line in result for line in lines))
+        )
+        if many:
+            assert 0 < sum(line in result for line in lines) < len(lines)
+        else:
+            assert result == upcoming_events_header + unlinked(2)
+
+    def test_link_that_fits_alone_keeps_the_link(self):
+        link = "https://teamup.com/" + "a" * 30000
+        events = [_event("x" * 5000), _event("small", day=16)]
+        footer = events_truncated_message.format(count=2, url=link)
+        assert _fits(upcoming_events_header + footer)
+
+        with patch("main.get_calendar_link", return_value=link):
+            result = format_rave_message(events)
+
+        assert result == upcoming_events_header + footer
 
     @pytest.mark.asyncio
     async def test_get_rave_message_uses_formatter(self):
