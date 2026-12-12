@@ -1,8 +1,12 @@
+import logging
+
 import pytest
+import requests
 from unittest.mock import patch, MagicMock
 import datetime
 from events_calendar import (
     _get_current_week_range,
+    _redact_secrets,
     get_calendar_date,
     get_events,
     search_event,
@@ -10,6 +14,69 @@ from events_calendar import (
     get_calendar_link,
 )
 from models import Event
+
+
+@pytest.fixture
+def synthetic_keys():
+    with patch.multiple(
+        "events_calendar.CalendarConfiguration",
+        calendar_key="unit-key-long",
+        api_key="unit-key",
+        calendar_reader_key="public-reader",
+    ):
+        yield
+
+
+def _rendered(mock_log):
+    return "\n".join(
+        logging.LogRecord(
+            "test", 40, "", 0, call.args[0], call.args[1:], None
+        ).getMessage()
+        for call in mock_log.call_args_list
+    )
+
+
+def _assert_redacted(mock_log):
+    logged = _rendered(mock_log)
+    assert "[REDACTED]" in logged
+    assert "unit-key" not in logged
+    assert "[REDACTED]-long" not in logged
+
+
+def _sample_event():
+    return Event(
+        title="Test Event",
+        start_time="2024-01-15T20:00:00",
+        end_time="2024-01-15T23:00:00",
+        location="Test Venue",
+        url="https://example.com/event",
+        description="Test description",
+    )
+
+
+class TestRedactSecrets:
+    def test_redact_empty_keys(self):
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration",
+            calendar_key=None,
+            api_key="",
+        ):
+            assert _redact_secrets(ValueError("unchanged")) == "unchanged"
+
+    @pytest.mark.parametrize(
+        ("calendar_key", "api_key"),
+        [("unit-key-long", "unit-key"), ("unit-key", "unit-key-long")],
+    )
+    def test_redact_overlapping_keys(self, calendar_key, api_key):
+        with patch.multiple(
+            "events_calendar.CalendarConfiguration",
+            calendar_key=calendar_key,
+            api_key=api_key,
+            calendar_reader_key="public-reader",
+        ):
+            result = _redact_secrets("unit-key-long unit-key public-reader")
+
+        assert result == "[REDACTED] [REDACTED] public-reader"
 
 
 class TestCurrentWeekRange:
@@ -197,6 +264,34 @@ class TestGetEvents:
         assert result is None
         mock_get.assert_not_called()
 
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_get_events_request_error(self, mock_get, mock_error, synthetic_keys):
+        mock_get.side_effect = requests.exceptions.RequestException(
+            "connection failed for https://api.teamup.com/unit-key-long/events"
+        )
+
+        assert get_events() is None
+        _assert_redacted(mock_error)
+
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.get")
+    def test_date_error_redacts_overlapping_keys(
+        self, mock_get, mock_error, synthetic_keys
+    ):
+        mock_get.return_value.json.return_value = {
+            "events": [
+                {
+                    "id": "7",
+                    "start_dt": "bad-unit-key-long",
+                    "end_dt": "2024-01-15T23:00:00",
+                }
+            ]
+        }
+
+        assert get_events() == []
+        _assert_redacted(mock_error)
+
 
 class TestSearchEvent:
     @patch("events_calendar.requests.get")
@@ -254,25 +349,22 @@ class TestSearchEvent:
 
         assert result is None
 
+    @patch("events_calendar.logger.error")
     @patch("events_calendar.requests.get")
-    def test_search_event_http_error(self, mock_get):
+    def test_search_event_http_error(self, mock_get, mock_error, synthetic_keys):
         """Test searching for an event with HTTP error"""
-        event = Event(
-            title="Test Event",
-            start_time="2024-01-15T20:00:00",
-            end_time="2024-01-15T23:00:00",
-            location="Test Venue",
-            url="https://example.com/event",
-            description="Test description",
-        )
-
         mock_response = MagicMock()
         mock_response.status_code = 500
+        mock_response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+            "500 https://api.teamup.com/unit-key-long/events"
+        )
         mock_get.return_value = mock_response
 
-        result = search_event(event)
+        result = search_event(_sample_event())
 
         assert result is None
+        mock_response.json.assert_not_called()
+        _assert_redacted(mock_error)
 
 
 class TestCreateCalendarEvent:
@@ -317,6 +409,19 @@ class TestCreateCalendarEvent:
         result = create_calendar_event(event)
 
         assert result is False
+
+    @patch("events_calendar.logger.error")
+    @patch("events_calendar.requests.post")
+    def test_create_calendar_event_response_error(
+        self, mock_post, mock_error, synthetic_keys
+    ):
+        mock_response = MagicMock()
+        mock_response.status_code = 400
+        mock_response.text = "Invalid token unit-key for calendar unit-key-long"
+        mock_post.return_value = mock_response
+
+        assert create_calendar_event(_sample_event()) is False
+        _assert_redacted(mock_error)
 
 
 class TestGetCalendarLink:

@@ -9,6 +9,15 @@ from models import Event
 from settings import CalendarConfiguration
 
 
+def _redact_secrets(text: object) -> str:
+    """Mask Teamup credentials in a diagnostic before it is logged."""
+    text = str(text)
+    secrets = {CalendarConfiguration.calendar_key, CalendarConfiguration.api_key}
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
 def get_calendar_date(
     now: datetime.datetime | None = None,
 ) -> datetime.date:
@@ -73,7 +82,9 @@ def get_events() -> "list[Event] | None":
         start_date, end_date = _get_current_week_range()
     except (ZoneInfoNotFoundError, ValueError, TypeError) as e:
         logger.error(
-            f"Invalid calendar timezone '{CalendarConfiguration.timezone}': {e}"
+            _redact_secrets(
+                f"Invalid calendar timezone '{CalendarConfiguration.timezone}': {e}"
+            )
         )
         return None
 
@@ -88,10 +99,12 @@ def get_events() -> "list[Event] | None":
         r.raise_for_status()
         response_data = r.json()
     except requests.exceptions.RequestException as e:
-        logger.error(f"Failed to fetch events from calendar API: {e}")
+        logger.error(_redact_secrets(f"Failed to fetch events from calendar API: {e}"))
         return None
     except ValueError as e:
-        logger.error(f"Failed to parse JSON response from calendar API: {e}")
+        logger.error(
+            _redact_secrets(f"Failed to parse JSON response from calendar API: {e}")
+        )
         return None
 
     events = []
@@ -99,7 +112,7 @@ def get_events() -> "list[Event] | None":
         try:
             events.append(_parse_event(data))
         except (KeyError, ValueError) as e:
-            logger.error(f"Failed to parse event data: {e}")
+            logger.error(_redact_secrets(f"Failed to parse event data: {e}"))
             continue
 
     return events
@@ -122,10 +135,10 @@ def search_event(event: Event) -> str:
         r.raise_for_status()
         response_data = r.json()
     except requests.exceptions.RequestException as e:
-        logger.error(f"Failed to search event: {e}")
+        logger.error(_redact_secrets(f"Failed to search event: {e}"))
         return None
     except ValueError as e:
-        logger.error(f"Failed to parse JSON response: {e}")
+        logger.error(_redact_secrets(f"Failed to parse JSON response: {e}"))
         return None
 
     events = []
@@ -133,7 +146,7 @@ def search_event(event: Event) -> str:
         try:
             events.append(_parse_event(data))
         except (KeyError, ValueError) as e:
-            logger.error(f"Failed to parse event data in search: {e}")
+            logger.error(_redact_secrets(f"Failed to parse event data in search: {e}"))
             continue
 
     if not events:
@@ -162,11 +175,11 @@ def create_calendar_event(event: Event) -> bool:
     try:
         r = requests.post(api_url, headers=headers, json=payload, timeout=30)
         if r.status_code != 201:
-            logger.error(f"Failed to create event: {r.text}")
+            logger.error(_redact_secrets(f"Failed to create event: {r.text}"))
             return False
         return True
     except requests.exceptions.RequestException as e:
-        logger.error(f"Failed to create event (network error): {e}")
+        logger.error(_redact_secrets(f"Failed to create event (network error): {e}"))
         return False
 
 
