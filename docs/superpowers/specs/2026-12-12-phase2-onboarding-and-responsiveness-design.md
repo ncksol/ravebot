@@ -9,6 +9,53 @@ Line numbers refer to `db4200b` unless a file is named as library source.
 Repository ranges come from `ast` (start–end of each function). Library citations come
 from the `python_telegram_bot-20.6` and `APScheduler-3.10.4` wheels.
 
+**Review amendment (PR #42).** Supersedes the matching parts of §2 (goals 5–6), §6A,
+§6B, §6D, §6E, §7 and §9 wherever they differ:
+
+- **No unban.** `_remove_member` never calls `unban_chat_member`. A supergroup ban
+  carries `until_date = now(UTC) + BAN_WINDOW` (2 minutes) and lapses by itself, so the
+  bot can't lift a ban that an admin or another bot placed. Basic groups keep a plain
+  ban.
+- **`kick_idle` checks before it bans.** After `_entry_matches`:
+  1. If `application.update_queue` isn't empty (for example, a `#whois` waiting behind
+     a slow `/createevent`), reschedule `kick_idle` in `KICK_QUEUE_DEFER_SECONDS`
+     (10 s) with the same data plus `queue_deferrals + 1`. This happens at most
+     `KICK_QUEUE_MAX_DEFERRALS` (6) times, then the kick proceeds.
+  2. The claim rule is unchanged.
+  3. `await get_chat_member`. On a `TelegramError` it fails closed: it keeps the entry,
+     with no ban, notice or retry.
+  4. Re-run `_entry_matches`, because a `#whois`, rejoin or `/guestlist` may have run
+     during the lookup.
+  5. Pop the entry, then branch on the live status:
+     - owner or admin: finish silently, with no deletes;
+     - left, banned or restricted non-member: release like a departure (delete the
+       welcome and warning, keep the join message, forget the member), with no ban or
+       notice;
+     - otherwise ban, post the notice, then delete.
+- **Two-pass enrollment.** `new_member_welcome_command` first enrolls every human in the
+  batch with no `await`: remember, snapshot the old pending ids, install the new entry,
+  cancel the old job and schedule `warn_idle`. Only then does it delete the old ids and
+  send the welcomes. When there was no previous pending entry, legacy keys are dropped
+  but their messages aren't deleted, so a returning established member keeps their
+  historical welcome.
+- **Strict targets.**
+  - The reply is used only when the command has no argument text. Arguments with no
+    resolvable mention → `NOT_FOUND`.
+  - Several mentions that don't all resolve to one user → `AMBIGUOUS`.
+  - A mention plus a reply that resolves to a different user → `AMBIGUOUS`.
+  - A reply to a `left_chat_member` service message → `NOT_FOUND`.
+- **Stale handle.** When the live username no longer matches `via_username`, `/kick`
+  removes every alias for that handle: the `known_members` key, the pending entry's
+  `username` (set to the live one) and matching legacy `@handle` keys. The enrollment
+  itself stays.
+- **Join ownership.** A removal takes `joined_msg_id` only when no other pending entry
+  still references it. This is checked synchronously after the pop, so overlapping
+  removals never both delete it. The pre-delete recheck stays.
+- **Corrupt index.** `_remember_member` replaces a non-dict `known_members` with `{}`,
+  and a known record with no string `name` resolves with name `""`.
+- **Handler order.** The `guestlist` and `kick` `CommandHandler`s are registered before
+  the whois handler, so `/kick @spammer no #whois` reaches `/kick`.
+
 ## 1. Intent and why
 
 Phase 2 makes member onboarding (`#whois`) and moderation (`/guestlist`, `/kick`,
