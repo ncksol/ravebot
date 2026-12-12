@@ -109,7 +109,7 @@ def redact_url_for_log(url: str) -> str:
 
 
 def validate_and_sanitize_url(
-    url: str, allowed_domains: list
+    url: object, allowed_domains: list
 ) -> tuple[bool, str | None, str | None, str | None]:
     """
     Validates and sanitizes a URL for security.
@@ -121,6 +121,9 @@ def validate_and_sanitize_url(
     Returns:
         tuple: (is_valid: bool, sanitized_url: str or None, error_message: str or None, domain: str or None)
     """
+    if not isinstance(url, str) or not url.strip():
+        return (False, None, "Malformed URL", None)
+
     try:
         # Parse the URL
         parsed = urlparse(url.strip())
@@ -142,8 +145,12 @@ def validate_and_sanitize_url(
         if not parsed.netloc:
             return (False, None, "Invalid URL: missing domain", None)
 
-        # Reject URLs with user authentication (e.g., user@domain or user:pass@domain)
-        if parsed.username or parsed.password:
+        # Reject any userinfo, including an empty one such as https://@ra.co
+        if (
+            "@" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             return (
                 False,
                 None,
@@ -151,8 +158,13 @@ def validate_and_sanitize_url(
                 None,
             )
 
-        # Extract hostname (without port) for domain validation
-        # This prevents bypass attempts with ports like ra.co:8080 or subdomains
+        try:
+            port = parsed.port
+        except ValueError:
+            return (False, None, "URLs with explicit ports are not allowed", None)
+        if port is not None or parsed.netloc.endswith(":"):
+            return (False, None, "URLs with explicit ports are not allowed", None)
+
         hostname = parsed.hostname
         if not hostname:
             return (False, None, "Invalid URL: missing hostname", None)
@@ -168,11 +180,11 @@ def validate_and_sanitize_url(
                 hostname,
             )
 
-        # Sanitize the URL by reconstructing it with validated components
+        # Rebuild from the validated hostname: no userinfo, no port
         sanitized_url = urlunparse(
             (
                 parsed.scheme.lower(),
-                parsed.netloc.lower(),
+                hostname,
                 parsed.path,
                 parsed.params,
                 parsed.query,
@@ -185,5 +197,6 @@ def validate_and_sanitize_url(
     except (ValueError, AttributeError) as e:
         # ValueError: from urlparse if URL is malformed
         # AttributeError: if parsed components are not as expected
-        logger.error(f"URL validation error: {e}")
+        # Log the class only: some parser messages echo the URL.
+        logger.error(f"URL validation error: {type(e).__name__}")
         return (False, None, "Malformed URL", None)

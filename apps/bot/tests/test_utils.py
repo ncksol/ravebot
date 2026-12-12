@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import utils
@@ -143,6 +144,100 @@ class TestRedactUrlForLog:
     )
     def test_strips_query_and_fragment(self, url, expected):
         assert utils.redact_url_for_log(url) == expected
+
+
+URL_DOMAINS = ["ra.co", "dice.fm"]
+MALFORMED = (False, None, "Malformed URL", None)
+PORT_ERROR = (False, None, "URLs with explicit ports are not allowed", None)
+CREDENTIALS_ERROR = (
+    False,
+    None,
+    "URLs with authentication credentials are not allowed",
+    None,
+)
+UNSUPPORTED = "Unsupported domain. Only ra.co, dice.fm are supported"
+
+
+class TestValidateAndSanitizeUrl:
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "https://ra.co/events/1",
+                (True, "https://ra.co/events/1", None, "ra.co"),
+            ),
+            (
+                "https://DICE.fm/event/x?y=1#z",
+                (True, "https://dice.fm/event/x?y=1#z", None, "dice.fm"),
+            ),
+            (
+                "https://DICE.fm/event/x;p?y=1#z",
+                (True, "https://dice.fm/event/x;p?y=1#z", None, "dice.fm"),
+            ),
+            (
+                "  https://ra.co/events/1\n",
+                (True, "https://ra.co/events/1", None, "ra.co"),
+            ),
+        ],
+    )
+    def test_accepts(self, url, expected):
+        assert utils.validate_and_sanitize_url(url, URL_DOMAINS) == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (None, MALFORMED),
+            (123, MALFORMED),
+            ("", MALFORMED),
+            ("   ", MALFORMED),
+            ("https://[ra.co/events/1", MALFORMED),
+            (
+                "ra.co/events/1",
+                (False, None, "URL must include a scheme (https://)", None),
+            ),
+            (
+                "http://ra.co/events/1",
+                (
+                    False,
+                    None,
+                    "Only HTTPS URLs are allowed for security reasons",
+                    None,
+                ),
+            ),
+            ("https:///events/1", (False, None, "Invalid URL: missing domain", None)),
+            ("https://ra.co:443/events/1", PORT_ERROR),
+            ("https://ra.co:8080/events/1", PORT_ERROR),
+            ("https://ra.co:/events/1", PORT_ERROR),
+            ("https://ra.co:99999/events/1", PORT_ERROR),
+            ("https://ra.co:abc/events/1", PORT_ERROR),
+            ("https://@ra.co/events/1", CREDENTIALS_ERROR),
+            ("https://u:p@ra.co/events/1", CREDENTIALS_ERROR),
+            ("https://evil.ra.co/events/1", (False, None, UNSUPPORTED, "evil.ra.co")),
+            (
+                "https://ra.co.evil.com/events/1",
+                (False, None, UNSUPPORTED, "ra.co.evil.com"),
+            ),
+            ("https://www.ra.co/events/1", (False, None, UNSUPPORTED, "www.ra.co")),
+            ("https://www.dice.fm/event/x", (False, None, UNSUPPORTED, "www.dice.fm")),
+        ],
+    )
+    def test_rejects(self, url, expected):
+        assert utils.validate_and_sanitize_url(url, URL_DOMAINS) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://[ra.co/events/1?code=secret",
+            "https://ra.co\u2100secret/events/1",
+        ],
+    )
+    def test_malformed_log_omits_url(self, url):
+        with patch.object(utils.logger, "error") as error:
+            assert utils.validate_and_sanitize_url(url, URL_DOMAINS) == MALFORMED
+
+        error.assert_called_once()
+        logged = " ".join(str(arg) for c in error.call_args_list for arg in c.args)
+        assert "ra.co" not in logged and "secret" not in logged
 
 
 class TestCutString:
