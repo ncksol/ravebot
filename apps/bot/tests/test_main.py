@@ -1,14 +1,16 @@
 import asyncio
 import contextlib
+import copy
 import io
 import logging
+import pickle
 import sys
 from collections import defaultdict
 from html.parser import HTMLParser
 from types import MappingProxyType
 
 import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import MagicMock, AsyncMock, call, patch
 import datetime
 from telegram import (
     CallbackQuery,
@@ -1825,6 +1827,199 @@ def _callback_update(bot, user_id, message=None):
     )
     query.set_bot(bot)
     return Update(update_id=1, callback_query=query)
+
+
+def _pending_fields(**overrides):
+    fields = {field: f"{field}-value" for field in main.EVENT_FIELDS}
+    fields.update(overrides)
+    return fields
+
+
+def _pending_entry(owner=7, created_at=1000.0, **overrides):
+    return {
+        "owner_user_id": owner,
+        "created_at": created_at,
+        "event": _pending_fields(**overrides),
+    }
+
+
+def _without(mapping, key):
+    return {k: v for k, v in mapping.items() if k != key}
+
+
+def _is_primitive(value):
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str) and _is_primitive(item) for key, item in value.items()
+        )
+    return type(value) in (str, int, float)
+
+
+class TestPendingDuplicates:
+    @pytest.mark.parametrize(
+        "stored", [None, "junk", ["junk"]], ids=["missing", "string", "list"]
+    )
+    def test_bad_container_is_replaced_in_place(self, stored):
+        chat_data = {"unrelated": {"keep": 1}}
+        if stored is not None:
+            chat_data[main.PENDING_DUPLICATES_KEY] = stored
+
+        pending = main._pending_duplicates(chat_data)
+
+        assert pending == {}
+        assert chat_data[main.PENDING_DUPLICATES_KEY] is pending
+        assert chat_data["unrelated"] == {"keep": 1}
+
+    def test_existing_container_is_returned_by_identity(self):
+        existing = {"tok": _pending_entry()}
+        chat_data = {main.PENDING_DUPLICATES_KEY: existing}
+
+        assert main._pending_duplicates(chat_data) is existing
+        assert existing == {"tok": _pending_entry()}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "not-a-dict",
+            {**_pending_entry(), "owner_user_id": "7"},
+            {**_pending_entry(), "owner_user_id": True},
+            _without(_pending_entry(), "owner_user_id"),
+            {**_pending_entry(), "created_at": "1000"},
+            _without(_pending_entry(), "created_at"),
+            {**_pending_entry(), "event": "not-a-dict"},
+            {**_pending_entry(), "event": _without(_pending_fields(), "url")},
+            _pending_entry(description=None),
+            _pending_entry(title=5),
+        ],
+        ids=[
+            "not-dict",
+            "owner-str",
+            "owner-bool",
+            "owner-missing",
+            "created-str",
+            "created-missing",
+            "event-not-dict",
+            "field-missing",
+            "field-none",
+            "field-int",
+        ],
+    )
+    def test_invalid_entries_are_rejected_and_pruned(self, entry):
+        pending = {"bad": entry, "good": _pending_entry()}
+
+        assert not main._valid_pending_entry(entry)
+        main._prune_pending_duplicates(pending, 1000.0)
+
+        assert list(pending) == ["good"]
+
+    def test_extra_keys_are_ignored(self):
+        entry = {**_pending_entry(event_id="9", extra="x"), "note": "x"}
+
+        assert main._valid_pending_entry(entry)
+        assert main._valid_pending_entry(_pending_entry(created_at=1000))
+
+    @pytest.mark.parametrize(
+        "age, expired",
+        [(0.0, False), (899.9, False), (900.0, True), (-0.1, True)],
+    )
+    def test_expiry_boundaries(self, age, expired):
+        entry = _pending_entry(created_at=1000.0)
+
+        assert main._pending_expired(entry, 1000.0 + age) is expired
+
+    def test_prune_retains_the_addressed_entry(self):
+        pending = {
+            "expired": _pending_entry(created_at=0.0),
+            "addressed": _pending_entry(created_at=0.0),
+            "invalid-addressed": "junk",
+            "live": _pending_entry(created_at=1000.0),
+        }
+
+        main._prune_pending_duplicates(pending, 1000.0, keep="addressed")
+
+        assert sorted(pending) == ["addressed", "live"]
+
+    def test_store_caps_at_fifty_evicting_the_oldest(self):
+        chat_data, other_chat = {}, {}
+        other = main._store_pending_duplicate(other_chat, 7, _scraped_event(), 1000.0)
+
+        tokens = [
+            main._store_pending_duplicate(chat_data, 7, _scraped_event(), 1000.0 + i)
+            for i in range(51)
+        ]
+
+        pending = chat_data[main.PENDING_DUPLICATES_KEY]
+        assert len(pending) == main.MAX_PENDING_DUPLICATES == 50
+        assert tokens[0] not in pending
+        assert set(pending) == set(tokens[1:])
+        assert list(other_chat[main.PENDING_DUPLICATES_KEY]) == [other]
+
+    def test_store_prunes_expired_entries_first(self):
+        chat_data = {
+            main.PENDING_DUPLICATES_KEY: {"old": _pending_entry(created_at=0.0)}
+        }
+
+        token = main._store_pending_duplicate(chat_data, 7, _scraped_event(), 1000.0)
+
+        assert list(chat_data[main.PENDING_DUPLICATES_KEY]) == [token]
+
+    def test_token_collision_is_regenerated(self):
+        chat_data = {}
+        with patch(
+            "main.secrets.token_urlsafe", side_effect=["tok-A", "tok-A", "tok-B"]
+        ) as token_urlsafe:
+            first = main._store_pending_duplicate(
+                chat_data, 7, _scraped_event(), 1000.0
+            )
+            original = copy.deepcopy(chat_data[main.PENDING_DUPLICATES_KEY]["tok-A"])
+            second = main._store_pending_duplicate(
+                chat_data, 8, _scraped_event(), 1001.0
+            )
+
+        pending = chat_data[main.PENDING_DUPLICATES_KEY]
+        assert (first, second) == ("tok-A", "tok-B")
+        assert token_urlsafe.call_args_list == [call(8)] * 3
+        assert pending["tok-A"] == original
+        assert pending["tok-B"]["owner_user_id"] == 8
+
+    def test_stored_entry_is_primitive_and_pickles(self):
+        event = Event(
+            title="Night",
+            start_time="2026-12-12T23:00:00",
+            end_time="2026-12-13T05:00:00",
+            location=None,
+            url="https://ra.co/events/7",
+            description=None,
+            event_id="ignored",
+        )
+        chat_data = {"unrelated": 1}
+
+        token = main._store_pending_duplicate(chat_data, 7, event, 1234.5)
+
+        assert chat_data[main.PENDING_DUPLICATES_KEY][token] == {
+            "owner_user_id": 7,
+            "created_at": 1234.5,
+            "event": {
+                "title": "Night",
+                "start_time": "2026-12-12T23:00:00",
+                "end_time": "2026-12-13T05:00:00",
+                "location": "",
+                "url": "https://ra.co/events/7",
+                "description": "",
+            },
+        }
+        assert _is_primitive(chat_data)
+        assert pickle.loads(pickle.dumps(chat_data)) == chat_data
+
+    def test_event_is_rebuilt_from_named_fields_only(self):
+        fields = _pending_fields()
+
+        rebuilt = main._event_from_pending({**fields, "event_id": "999", "extra": "x"})
+
+        assert isinstance(rebuilt, Event)
+        assert {f: getattr(rebuilt, f) for f in main.EVENT_FIELDS} == fields
+        assert rebuilt.event_id is None
+        assert not hasattr(rebuilt, "extra")
 
 
 WHOIS_MATCHES = [

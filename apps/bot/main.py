@@ -3,6 +3,8 @@ import datetime
 import html
 import os
 import re
+import secrets
+import time
 from collections import defaultdict
 from collections.abc import Mapping
 import threading
@@ -86,6 +88,12 @@ MAX_MESSAGE_HTML_BYTES = 32768
 
 # Per-loop, per-chat locks serializing announcement updates. Never persisted.
 _announcement_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+# Duplicate-confirmation prompts, stored per chat as plain pickle-safe dicts.
+PENDING_DUPLICATES_KEY = "pending_duplicate_events"
+PENDING_DUPLICATE_TTL = 900.0
+MAX_PENDING_DUPLICATES = 50
+EVENT_FIELDS = ("title", "start_time", "end_time", "location", "url", "description")
 
 # Rate limiting configuration
 RATE_LIMIT_WINDOW = 60  # 1 minute window
@@ -199,6 +207,77 @@ def is_rate_limited(user_id: int) -> bool:
         # Add current request
         user_requests.append(current_time)
         return False
+
+
+def _pending_duplicates(chat_data: dict) -> dict:
+    pending = chat_data.get(PENDING_DUPLICATES_KEY)
+    if not isinstance(pending, dict):
+        pending = {}
+        chat_data[PENDING_DUPLICATES_KEY] = pending
+    return pending
+
+
+def _valid_pending_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    owner = entry.get("owner_user_id")
+    if not isinstance(owner, int) or isinstance(owner, bool):
+        return False
+    if not isinstance(entry.get("created_at"), (int, float)):
+        return False
+    event = entry.get("event")
+    return isinstance(event, dict) and all(
+        isinstance(event.get(field), str) for field in EVENT_FIELDS
+    )
+
+
+def _pending_expired(entry: dict, now: float) -> bool:
+    return not (0 <= now - entry["created_at"] < PENDING_DUPLICATE_TTL)
+
+
+def _prune_pending_duplicates(
+    pending: dict, now: float, keep: str | None = None
+) -> None:
+    for token in list(pending):
+        if token == keep:
+            continue
+        entry = pending[token]
+        if not _valid_pending_entry(entry) or _pending_expired(entry, now):
+            del pending[token]
+    while len(pending) > MAX_PENDING_DUPLICATES:
+        evictable = [token for token in pending if token != keep]
+        if not evictable:
+            break
+        oldest = min(evictable, key=lambda token: pending[token]["created_at"])
+        del pending[oldest]
+
+
+def _store_pending_duplicate(
+    chat_data: dict, owner_user_id: int, event: Event, now: float
+) -> str:
+    pending = _pending_duplicates(chat_data)
+    _prune_pending_duplicates(pending, now)
+    token = secrets.token_urlsafe(8)
+    while token in pending:
+        token = secrets.token_urlsafe(8)
+    pending[token] = {
+        "owner_user_id": owner_user_id,
+        "created_at": now,
+        "event": {field: str(getattr(event, field) or "") for field in EVENT_FIELDS},
+    }
+    _prune_pending_duplicates(pending, now)
+    return token
+
+
+def _event_from_pending(ev: dict) -> Event:
+    return Event(
+        title=ev["title"],
+        start_time=ev["start_time"],
+        end_time=ev["end_time"],
+        location=ev["location"],
+        url=ev["url"],
+        description=ev["description"],
+    )
 
 
 async def create_event_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
