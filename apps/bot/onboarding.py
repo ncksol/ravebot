@@ -1,16 +1,22 @@
+import datetime
 import enum
 from typing import NamedTuple, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
+from telegram.constants import ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes, Job
 
 from handler_utils import remove_job_if_exists
-from utils import get_name, logger
+from text import kick_message
+from utils import get_mention, get_name, logger
 
 PENDING_KEY = "pending_onboarding"
 KNOWN_MEMBERS_KEY = "known_members"
 KNOWN_MEMBERS_LIMIT = 2000
+BAN_WINDOW = datetime.timedelta(minutes=2)
+KICK_NOTICE_TTL_SECONDS = 300
+JOB_KWARGS = {"misfire_grace_time": 300}
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
 _MESSAGE_ROLES = (
@@ -339,3 +345,69 @@ def _resolve_target_user(
         return _resolve_username(context.chat_data, handles[0])
 
     return _resolve_reply(message.reply_to_message, context)
+
+
+async def _remove_member(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, chat_type: str, user_id: int
+) -> bool:
+    if chat_type == ChatType.SUPERGROUP:
+        until_date = datetime.datetime.now(datetime.timezone.utc) + BAN_WINDOW
+        ban_kwargs = {"until_date": until_date}
+    elif chat_type == ChatType.GROUP:
+        ban_kwargs = {}
+    else:
+        logger.warning(
+            f"Cannot remove user {user_id} from chat {chat_id} of type {chat_type}"
+        )
+        return False
+
+    try:
+        await context.bot.ban_chat_member(
+            chat_id=chat_id, user_id=user_id, **ban_kwargs
+        )
+    except TelegramError as e:
+        logger.error(f"Failed to remove user {user_id} from chat {chat_id}: {e}")
+        return False
+
+    if chat_type == ChatType.SUPERGROUP:
+        try:
+            await context.bot.unban_chat_member(
+                chat_id=chat_id, user_id=user_id, only_if_banned=True
+            )
+        except TelegramError as e:
+            logger.warning(f"Failed to unban user {user_id} in chat {chat_id}: {e}")
+    return True
+
+
+async def _post_kick_notice(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int, name: str
+) -> None:
+    try:
+        notice = await context.bot.send_message(
+            chat_id=chat_id,
+            text=kick_message.format(name=get_mention(user_id, name)),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as e:
+        logger.warning(f"Failed to post kick notice in chat {chat_id}: {e}")
+        return
+
+    context.job_queue.run_once(
+        delete_kick_message,
+        when=KICK_NOTICE_TTL_SECONDS,
+        chat_id=chat_id,
+        user_id=user_id,
+        data={"message_id": notice.message_id},
+        name=kick_notice_job_name(chat_id, user_id),
+        job_kwargs=JOB_KWARGS,
+    )
+
+
+async def delete_kick_message(context: ContextTypes.DEFAULT_TYPE) -> None:
+    job = context.job
+    try:
+        await context.bot.delete_message(
+            chat_id=job.chat_id, message_id=job.data["message_id"]
+        )
+    except TelegramError as e:
+        logger.warning(f"Failed to delete kick notice in chat {job.chat_id}: {e}")

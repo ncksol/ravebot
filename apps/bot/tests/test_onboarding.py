@@ -4,10 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from telegram import Chat, ForumTopicCreated, Message, MessageEntity, Update, User
-from telegram.constants import ChatType
-from telegram.error import Forbidden, NetworkError
+from telegram.constants import ChatType, ParseMode
+from telegram.error import Forbidden, NetworkError, TimedOut
 
 from onboarding import (
+    JOB_KWARGS,
+    KICK_NOTICE_TTL_SECONDS,
     KNOWN_MEMBERS_KEY,
     KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
@@ -20,16 +22,21 @@ from onboarding import (
     _has_live_job,
     _pending_view,
     _pop_legacy_keys,
+    _post_kick_notice,
     _remember_member,
+    _remove_member,
     _resolve_target_user,
     _take_message_ids,
     clean_up_joined_message,
     clean_up_warn_message,
     clean_up_welcome_message,
+    delete_kick_message,
     kick_notice_job_name,
     onboarding_job_name,
     track_group_member,
 )
+from text import kick_message
+from utils import get_mention
 
 CHAT_ID = -100123
 OTHER_CHAT_ID = -100456
@@ -708,3 +715,127 @@ class TestResolveTarget:
         )
 
         assert self.resolve(update) == Resolved(20, "Alice A", None)
+
+
+def record_bot_calls(context):
+    calls = []
+
+    def recorder(name, result=None):
+        async def side_effect(*args, **kwargs):
+            calls.append((name, kwargs))
+            return result
+
+        return side_effect
+
+    context.bot.ban_chat_member = AsyncMock(side_effect=recorder("ban", True))
+    context.bot.unban_chat_member = AsyncMock(side_effect=recorder("unban", True))
+    context.bot.send_message = AsyncMock(
+        side_effect=recorder("send", MagicMock(message_id=51))
+    )
+    context.bot.delete_message = AsyncMock(side_effect=recorder("delete", True))
+    context.job_queue.run_once.side_effect = lambda callback, **kwargs: calls.append(
+        ("schedule", {"callback": callback, **kwargs})
+    )
+    return calls
+
+
+class TestRemovalPrimitives:
+    async def test_supergroup_ban_is_bounded_then_lifted(self):
+        context = make_context()
+        calls = record_bot_calls(context)
+
+        removed = await _remove_member(context, CHAT_ID, ChatType.SUPERGROUP, 7)
+
+        assert removed is True
+        assert [name for name, _ in calls] == ["ban", "unban"]
+        ban_kwargs = calls[0][1]
+        assert ban_kwargs["chat_id"] == CHAT_ID
+        assert ban_kwargs["user_id"] == 7
+        until = ban_kwargs["until_date"]
+        assert until.tzinfo is not None
+        seconds_ahead = (
+            until - datetime.datetime.now(datetime.timezone.utc)
+        ).total_seconds()
+        assert 110 <= seconds_ahead <= 130
+        assert calls[1][1] == {"chat_id": CHAT_ID, "user_id": 7, "only_if_banned": True}
+
+    async def test_basic_group_ban_has_no_window_or_unban(self):
+        context = make_context()
+        calls = record_bot_calls(context)
+
+        removed = await _remove_member(context, CHAT_ID, ChatType.GROUP, 7)
+
+        assert removed is True
+        assert calls == [("ban", {"chat_id": CHAT_ID, "user_id": 7})]
+        context.bot.unban_chat_member.assert_not_awaited()
+
+    @pytest.mark.parametrize("chat_type", [ChatType.PRIVATE, ChatType.CHANNEL, None])
+    async def test_other_chat_types_are_not_removed(self, chat_type):
+        context = make_context()
+        calls = record_bot_calls(context)
+
+        assert await _remove_member(context, CHAT_ID, chat_type, 7) is False
+        assert calls == []
+
+    @pytest.mark.parametrize("chat_type", [ChatType.SUPERGROUP, ChatType.GROUP])
+    @pytest.mark.parametrize("error", [TimedOut(), Forbidden("no rights")])
+    async def test_ban_failure_is_not_removal(self, chat_type, error):
+        context = make_context()
+        record_bot_calls(context)
+        context.bot.ban_chat_member.side_effect = error
+
+        assert await _remove_member(context, CHAT_ID, chat_type, 7) is False
+        context.bot.unban_chat_member.assert_not_awaited()
+
+    async def test_unban_failure_still_counts_as_removal(self):
+        context = make_context()
+        record_bot_calls(context)
+        context.bot.unban_chat_member.side_effect = NetworkError("down")
+
+        assert await _remove_member(context, CHAT_ID, ChatType.SUPERGROUP, 7) is True
+
+    async def test_notice_is_html_and_expires(self):
+        context = make_context()
+        calls = record_bot_calls(context)
+
+        await _post_kick_notice(context, CHAT_ID, 7, "<A>")
+
+        assert [name for name, _ in calls] == ["send", "schedule"]
+        assert calls[0][1] == {
+            "chat_id": CHAT_ID,
+            "text": kick_message.format(name=get_mention(7, "<A>")),
+            "parse_mode": ParseMode.HTML,
+        }
+        assert "&lt;A&gt;" in calls[0][1]["text"]
+        context.job_queue.run_once.assert_called_once_with(
+            delete_kick_message,
+            when=300,
+            chat_id=CHAT_ID,
+            user_id=7,
+            data={"message_id": 51},
+            name=f"kick_msg:{CHAT_ID}:7",
+            job_kwargs={"misfire_grace_time": 300},
+        )
+        assert KICK_NOTICE_TTL_SECONDS == 300
+        assert JOB_KWARGS == {"misfire_grace_time": 300}
+
+    async def test_failed_notice_schedules_nothing(self):
+        context = make_context()
+        record_bot_calls(context)
+        context.bot.send_message.side_effect = Forbidden("no rights")
+
+        await _post_kick_notice(context, CHAT_ID, 7, "A")
+
+        context.job_queue.run_once.assert_not_called()
+
+    @pytest.mark.parametrize("error", [Forbidden("no"), NetworkError("down")])
+    async def test_kick_notice_deletion_is_best_effort(self, error):
+        context = make_context()
+        context.job = make_job({"message_id": 51})
+        context.bot.delete_message.side_effect = error
+
+        await delete_kick_message(context)
+
+        context.bot.delete_message.assert_awaited_once_with(
+            chat_id=CHAT_ID, message_id=51
+        )
