@@ -1,10 +1,16 @@
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.1.0
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 26.12.0
     hooks:
-      - id: ruff
-        args: [--fix, --exit-non-zero-on-fix]
-      - id: ruff-format
+      - id: black
+        files: ^apps/bot/
+
+  - repo: https://github.com/PyCQA/flake8
+    rev: 7.5.0
+    hooks:
+      - id: flake8
+        args: ["--select=E9,F63,F7,F82"]
+        files: ^apps/bot/
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.5.0
