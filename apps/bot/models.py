@@ -1,10 +1,29 @@
 import datetime
 import html
+import logging
+
+logger = logging.getLogger("utils.models")
 
 
 def _text(value: object) -> str:
-    """Treat non-string fields from older pickled events as blank."""
+    """Treat non-string fields from older stored events as blank."""
     return value if isinstance(value, str) else ""
+
+
+def _day_month(value: object) -> str:
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.fromisoformat(value).strftime("%d.%m")
+        except ValueError:
+            pass
+        try:
+            return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S").strftime(
+                "%d.%m"
+            )
+        except ValueError:
+            pass
+    logger.warning("Event has unparseable start_time (%s)", type(value).__name__)
+    return "--.--"
 
 
 class Event:
@@ -27,18 +46,17 @@ class Event:
         self.description = description
 
     def __str__(self):
-        date = datetime.datetime.strptime(self.start_time, "%Y-%m-%dT%H:%M:%S")
         title = html.escape(_text(self.title), quote=True)
         location = html.escape(_text(self.location), quote=True)
         url = html.escape(_text(self.url), quote=True)
         return (
-            f'<b>{date.strftime("%d.%m")}</b> - {title} @ {location} - '
+            f"<b>{_day_month(self.start_time)}</b> - {title} @ {location} - "
             f'<a href="{url}">{url}</a>'
         )
 
 
 class Cache:
-    def __init__(self, last_update: datetime, events: list[Event]):
+    def __init__(self, last_update: datetime.datetime, events: list[Event]):
         self.last_update = last_update
         self.events = events
 

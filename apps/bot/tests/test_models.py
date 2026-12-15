@@ -1,9 +1,31 @@
 import base64
 import datetime
+import os
 import pickle
+import subprocess
+import sys
 import pytest
 from telegram.ext import ExtBot, PicklePersistence
+import models
 from models import Event, Cache
+
+BOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _bare_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in ("SYSTEMROOT", "PATH") if k in os.environ}
+
+
+def _event(start_time, title="Night", location="Club", url="https://ra.co/e/1"):
+    return Event(
+        title=title,
+        start_time=start_time,
+        end_time="2026-12-20T06:00:00",
+        location=location,
+        url=url,
+        description="",
+    )
+
 
 # Synthetic persistence file pickled from the pre-escaping Event and Cache classes:
 # one Event with None title, location and url, plus a legacy bot_data record.
@@ -120,6 +142,87 @@ class TestEvent:
             f"<b>15.01</b> - {shown['title']} @ {shown['location']} - "
             f'<a href="{shown["url"]}">{shown["url"]}</a>'
         )
+
+    @pytest.mark.parametrize(
+        ("start_time", "expected"),
+        [
+            ("2026-12-19T23:00:00", "19.12"),
+            ("2026-03-29T00:30:00+01:00", "29.03"),
+            ("2026-10-25T01:30:00+00:00", "25.10"),
+            ("2026-10-25T23:30:00-07:00", "25.10"),
+            ("2026-12-19T22:00:00Z", "19.12"),
+            ("2026-12-19T23:00:00+0100", "19.12"),
+            ("2026-12-19", "19.12"),
+            ("2026-1-5T10:00:00", "05.01"),
+        ],
+        ids=[
+            "naive",
+            "dst-start-offset",
+            "utc-offset",
+            "negative-offset",
+            "zulu",
+            "compact-offset",
+            "date-only",
+            "unpadded",
+        ],
+    )
+    def test_str_accepts_iso_variants(self, start_time, expected):
+        assert str(_event(start_time)).startswith(f"<b>{expected}</b> - ")
+
+    @pytest.mark.parametrize(
+        "value",
+        ["garbage", "", "2026-13-40T00:00:00", None, 123],
+        ids=["garbage", "empty", "out-of-range", "none", "int"],
+    )
+    def test_str_degrades_on_bad_start_time(self, mocker, value):
+        logger = mocker.patch.object(models, "logger")
+        event = _event(
+            value, title="A & B", location="<Club>", url="https://x/?a=1&b=2"
+        )
+
+        rendered = str(event)
+
+        assert rendered.startswith("<b>--.--</b> - ")
+        assert "A &amp; B" in rendered
+        assert "&lt;Club&gt;" in rendered
+        assert 'href="https://x/?a=1&amp;b=2"' in rendered
+        logger.warning.assert_called_once_with(
+            "Event has unparseable start_time (%s)", type(value).__name__
+        )
+        call = logger.warning.call_args
+        if value not in (None, ""):
+            assert all(str(value) not in str(arg) for arg in call.args)
+            assert str(value) not in str(call.kwargs)
+
+    def test_format_rave_message_survives_one_bad_event(self, mocker):
+        from main import format_rave_message
+
+        mocker.patch.object(models, "logger")
+        events = [
+            _event("2026-12-18T22:00:00", title="First"),
+            _event("garbage", title="Middle"),
+            _event("2026-12-20T22:00:00", title="Last"),
+        ]
+
+        message = format_rave_message(events)
+
+        assert "First" in message and "Middle" in message and "Last" in message
+        assert message.count("--.--") == 1
+
+    def test_models_imports_without_settings(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import models, sys; "
+                "assert 'settings' not in sys.modules and 'utils' not in sys.modules",
+            ],
+            cwd=BOT_DIR,
+            env=_bare_env(),
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
 
 
 class TestCache:
