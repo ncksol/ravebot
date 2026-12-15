@@ -1,6 +1,11 @@
 import importlib
+import os
 
 import pytest
+
+import healthcheck
+
+PERSISTENCE_ENV = ("PERSISTENCE_PATH", "PERSISTENCE_REQUIRE_MOUNT", "HEALTHCHECK_FILE")
 
 
 def reload_settings(
@@ -9,10 +14,11 @@ def reload_settings(
     interval=None,
     first_run=None,
     subcalendar_id="12345",
+    admin_id="123456",
+    env: dict[str, str | None] | None = None,
 ):
     required_env = {
         "BOT_TOKEN": "dummy-token",
-        "ADMIN_ID": "123456",
         "TEAMUP_API_KEY": "dummy-teamup-api-key",
         "TEAMUP_CALENDAR_KEY": "dummy-calendar-key",
         "TEAMUP_CALENDAR_READER_KEY": "dummy-reader-key",
@@ -20,10 +26,19 @@ def reload_settings(
     }
     for key, value in required_env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setattr("dotenv.dotenv_values", lambda *a, **k: {})
+
+    extra = {name: None for name in PERSISTENCE_ENV}
+    extra.update(env or {})
+    extra["ADMIN_ID"] = admin_id
+    for key, value in extra.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
 
     if subcalendar_id is None:
         monkeypatch.delenv("TEAMUP_SUBCALENDAR_ID", raising=False)
-        monkeypatch.setattr("dotenv.dotenv_values", lambda *a, **k: {})
     else:
         monkeypatch.setenv("TEAMUP_SUBCALENDAR_ID", subcalendar_id)
 
@@ -112,3 +127,145 @@ def test_invalid_bounded_env(monkeypatch, name, minimum, option, raw):
     assert str(exc.value) == f"{name} must be an integer >= {minimum}"
     assert exc.value.__cause__ is None
     assert exc.value.__context__ is None or exc.value.__suppress_context__
+
+
+@pytest.mark.parametrize("raw", ["42", " 42 "], ids=["plain", "padded"])
+def test_admin_id_valid(monkeypatch, raw):
+    settings = reload_settings(monkeypatch, admin_id=raw)
+
+    assert settings.BotConfiguration.admin_id == 42
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["0", "-5", "abc", "", "   ", None],
+    ids=["zero", "negative", "alpha", "empty", "blank", "unset"],
+)
+def test_admin_id_invalid(monkeypatch, raw):
+    with pytest.raises(ValueError) as exc:
+        reload_settings(monkeypatch, admin_id=raw)
+
+    assert str(exc.value) == "ADMIN_ID must be an integer >= 1"
+    if raw and raw.strip():
+        assert raw not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("-1001897698612", -1001897698612), ("12345", 12345)],
+    ids=["supergroup", "positive"],
+)
+def test_announcement_chat_id_valid(monkeypatch, raw, expected):
+    settings = reload_settings(monkeypatch, announcement_chat_id=raw)
+
+    assert settings.AnnouncementConfiguration.chat_id == expected
+
+
+def test_announcement_chat_id_blank_is_none(monkeypatch):
+    settings = reload_settings(monkeypatch, announcement_chat_id="   ")
+
+    assert settings.AnnouncementConfiguration.chat_id is None
+
+
+@pytest.mark.parametrize("raw", ["0", "abc", "1.5"], ids=["zero", "alpha", "float"])
+def test_announcement_chat_id_invalid(monkeypatch, raw):
+    with pytest.raises(ValueError) as exc:
+        reload_settings(monkeypatch, announcement_chat_id=raw)
+
+    assert str(exc.value) == "ANNOUNCEMENT_CHAT_ID must be a non-zero integer"
+    assert raw not in str(exc.value)
+
+
+def test_parse_int_env_messages(monkeypatch):
+    settings = reload_settings(monkeypatch)
+
+    with pytest.raises(ValueError, match=r"^X must be an integer >= 1$"):
+        settings._parse_int_env("X", "0", min_value=1)
+    with pytest.raises(ValueError, match=r"^X must be a non-zero integer$"):
+        settings._parse_int_env("X", "0", allow_zero=False)
+    with pytest.raises(ValueError, match=r"^X must be an integer$"):
+        settings._parse_int_env("X", "zz-private")
+    assert settings._parse_int_env("X", "0") == 0
+    assert settings._parse_int_env("X", "-7", allow_zero=False) == -7
+
+
+def test_parse_int_env_suppresses_context(monkeypatch):
+    settings = reload_settings(monkeypatch)
+
+    with pytest.raises(ValueError) as exc:
+        settings._parse_int_env("X", "zz-private", allow_zero=False)
+
+    assert "zz-private" not in str(exc.value)
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__
+
+
+def test_persistence_defaults(monkeypatch):
+    settings = reload_settings(monkeypatch)
+
+    config = settings.PersistenceConfiguration
+    assert config.path == "bot_state.json"
+    assert config.require_mount is False
+    assert config.healthcheck_file == healthcheck.default_heartbeat_file()
+    assert not hasattr(config, "require_mount_value")
+
+
+def test_persistence_overrides_strip_whitespace(monkeypatch):
+    settings = reload_settings(
+        monkeypatch,
+        env={"PERSISTENCE_PATH": " /x/state.json ", "HEALTHCHECK_FILE": " /y/hb "},
+    )
+
+    assert settings.PersistenceConfiguration.path == "/x/state.json"
+    assert settings.PersistenceConfiguration.healthcheck_file == "/y/hb"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        ("0", False),
+        ("no", False),
+        ("", False),
+    ],
+    ids=["1", "true", "YES", "0", "no", "empty"],
+)
+def test_require_mount_values(monkeypatch, raw, expected):
+    settings = reload_settings(monkeypatch, env={"PERSISTENCE_REQUIRE_MOUNT": raw})
+
+    assert settings.PersistenceConfiguration.require_mount is expected
+
+
+def test_require_mount_rejects_unknown(monkeypatch):
+    with pytest.raises(ValueError) as exc:
+        reload_settings(monkeypatch, env={"PERSISTENCE_REQUIRE_MOUNT": "ture"})
+
+    assert str(exc.value) == (
+        "PERSISTENCE_REQUIRE_MOUNT must be one of 1, 0, true, false, yes, no"
+    )
+
+
+def test_persistence_and_heartbeat_paths_must_differ(monkeypatch, tmp_path):
+    env = {
+        "PERSISTENCE_PATH": str(tmp_path / "x"),
+        "HEALTHCHECK_FILE": str(tmp_path) + "/./x",
+    }
+
+    with pytest.raises(ValueError) as exc:
+        reload_settings(monkeypatch, env=env)
+
+    assert str(exc.value) == (
+        "PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"
+    )
+
+
+def test_persistence_paths_resolve_relative_to_cwd(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError):
+        reload_settings(
+            monkeypatch,
+            env={"HEALTHCHECK_FILE": os.path.join(str(tmp_path), "bot_state.json")},
+        )

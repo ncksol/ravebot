@@ -1,6 +1,8 @@
 import os
 from dotenv import dotenv_values
 
+from healthcheck import default_heartbeat_file
+
 # Python Environment Variable setup required on System or .env file
 config_env = {
     **dotenv_values(),  # load local file development variables
@@ -11,13 +13,25 @@ config_env = {
 ENVIRONMENT = config_env.get("ENVIRONMENT", "prod")
 
 
-def _parse_int_env(name: str, raw: str | None, *, min_value: int) -> int:
+def _parse_int_env(
+    name: str,
+    raw: str | None,
+    *,
+    min_value: int | None = None,
+    allow_zero: bool = True,
+) -> int:
+    if min_value is not None:
+        message = f"{name} must be an integer >= {min_value}"
+    elif not allow_zero:
+        message = f"{name} must be a non-zero integer"
+    else:
+        message = f"{name} must be an integer"
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        raise ValueError(f"{name} must be an integer >= {min_value}") from None
-    if value < min_value:
-        raise ValueError(f"{name} must be an integer >= {min_value}")
+        raise ValueError(message) from None
+    if (min_value is not None and value < min_value) or (not allow_zero and value == 0):
+        raise ValueError(message)
     return value
 
 
@@ -31,7 +45,7 @@ class BotConfiguration:
         token = config_env.get("BOT_TOKEN_DEV") or config_env["BOT_TOKEN"]
     else:
         token = config_env["BOT_TOKEN"]
-    admin_id = int(config_env["ADMIN_ID"])
+    admin_id = _parse_int_env("ADMIN_ID", config_env.get("ADMIN_ID"), min_value=1)
 
 
 class CalendarConfiguration:
@@ -61,7 +75,11 @@ class LoggingConfiguration:
 
 class AnnouncementConfiguration:
     chat_id_value = config_env.get("ANNOUNCEMENT_CHAT_ID")
-    chat_id = int(chat_id_value) if chat_id_value else None
+    chat_id = (
+        _parse_int_env("ANNOUNCEMENT_CHAT_ID", chat_id_value, allow_zero=False)
+        if chat_id_value and chat_id_value.strip()
+        else None
+    )
     interval_seconds = _parse_int_env(
         "ANNOUNCEMENT_INTERVAL_SECONDS",
         config_env.get("ANNOUNCEMENT_INTERVAL_SECONDS", "3600"),
@@ -73,3 +91,27 @@ class AnnouncementConfiguration:
         min_value=0,
     )
     del chat_id_value
+
+
+_TRUE = {"1", "true", "yes"}
+_FALSE = {"", "0", "false", "no"}
+
+
+class PersistenceConfiguration:
+    path = (config_env.get("PERSISTENCE_PATH") or "").strip() or "bot_state.json"
+    require_mount_value = (
+        (config_env.get("PERSISTENCE_REQUIRE_MOUNT") or "").strip().lower()
+    )
+    if require_mount_value not in _TRUE | _FALSE:
+        raise ValueError(
+            "PERSISTENCE_REQUIRE_MOUNT must be one of 1, 0, true, false, yes, no"
+        )
+    require_mount = require_mount_value in _TRUE
+    healthcheck_file = (
+        config_env.get("HEALTHCHECK_FILE") or ""
+    ).strip() or default_heartbeat_file()
+    if os.path.realpath(path) == os.path.realpath(healthcheck_file):
+        raise ValueError(
+            "PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"
+        )
+    del require_mount_value
