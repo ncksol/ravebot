@@ -1,5 +1,6 @@
 import base64
 import datetime
+import json
 import os
 import pickle
 import subprocess
@@ -115,6 +116,32 @@ class TestEvent:
         persistence.set_bot(ExtBot("123:offline"))
 
         cache = (await persistence.get_chat_data())[-1]["cache"]
+
+        assert str(cache.events[0]) == '<b>15.01</b> -  @  - <a href=""></a>'
+        assert set(vars(cache)) == {"last_update", "events"}
+
+    async def test_json_cache_with_null_fields_renders_blanks(self, tmp_path):
+        from persistence import JsonPersistence
+
+        path = tmp_path / "bot_state.json"
+        event = {
+            "event_id": "7",
+            "title": None,
+            "start_time": "2024-01-15T20:00:00",
+            "end_time": "2024-01-15T23:00:00",
+            "location": None,
+            "url": None,
+            "description": "",
+        }
+        path.write_text(
+            '{"schema_version":1,"bot_data":{},"chat_data":{"-1":{"cache":'
+            '{"last_update":"2024-01-15T12:00:00+00:00","events":['
+            + json.dumps(event)
+            + ']}}},"user_data":{}}',
+            encoding="ascii",
+        )
+
+        cache = (await JsonPersistence(path).get_chat_data())[-1]["cache"]
 
         assert str(cache.events[0]) == '<b>15.01</b> -  @  - <a href=""></a>'
         assert set(vars(cache)) == {"last_update", "events"}

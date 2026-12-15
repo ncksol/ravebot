@@ -1,0 +1,465 @@
+"""Schema-versioned JSON persistence for the bot's PTB state.
+
+The bot has no persistent ConversationHandler and uses string callback
+payloads, so conversations and callback data are not stored.
+"""
+
+import asyncio
+import datetime
+import json
+import logging
+import math
+import os
+import re
+import tempfile
+from typing import TYPE_CHECKING, Any
+
+from telegram.ext import BasePersistence, PersistenceInput
+
+from models import Cache, Event
+
+if TYPE_CHECKING:
+    from telegram.ext._utils.types import CDCData, ConversationDict, ConversationKey
+
+logger = logging.getLogger("utils.persistence")
+
+SCHEMA_VERSION = 1
+MAX_DEPTH = 32
+
+_SECTIONS = ("bot_data", "chat_data", "user_data")
+_ITEM = "[]"
+_DROP = object()
+_EVENT_FIELDS = (
+    "event_id",
+    "title",
+    "start_time",
+    "end_time",
+    "location",
+    "url",
+    "description",
+)
+_OBJECT_MAPS = frozenset(
+    {"pending_onboarding", "known_members", "pending_duplicate_events"}
+)
+_FREE_FORM_MAPS = frozenset({"known_members", "pending_duplicate_events"})
+_PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]*")
+_STALE_UPDATE = datetime.datetime(1970, 1, 1)
+
+
+class PersistenceLoadError(RuntimeError):
+    """State exists or is expected but cannot be read safely.
+
+    Starting empty would risk overwriting it.
+    """
+
+
+def _empty_tree() -> dict[str, dict[str, Any]]:
+    return {section: {} for section in _SECTIONS}
+
+
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _dumps(value: object) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    ).encode("ascii")
+
+
+def _canonical_int(key: str) -> bool:
+    try:
+        return str(int(key)) == key
+    except ValueError:
+        return False
+
+
+def _int_key_path(path: tuple[str, ...]) -> bool:
+    if len(path) == 1:
+        return path[0] in ("chat_data", "user_data")
+    if len(path) == 2:
+        return path == ("bot_data", "update_timers")
+    return len(path) == 3 and path[0] == "chat_data" and path[2] == "pending_onboarding"
+
+
+def _cache_path(path: tuple[str, ...]) -> bool:
+    return len(path) == 3 and path[0] == "chat_data" and path[2] == "cache"
+
+
+def _object_path(path: tuple[str, ...]) -> bool:
+    """Paths whose value must be a JSON object when loaded."""
+    if path == ("bot_data", "update_timers"):
+        return True
+    if path[0] not in ("chat_data", "user_data"):
+        return False
+    if len(path) == 2:
+        return True
+    if path[0] != "chat_data":
+        return False
+    return (len(path) == 3 and path[2] in _OBJECT_MAPS) or (
+        len(path) == 4 and path[2] in _OBJECT_MAPS
+    )
+
+
+def _display(path: tuple[str, ...]) -> str:
+    parts = []
+    for index, part in enumerate(path):
+        parent = path[:index]
+        if index == 0 or part == _ITEM:
+            parts.append(part)
+        elif _int_key_path(parent):
+            parts.append(part if _canonical_int(part) else "<key>")
+        elif parent[-1] in _FREE_FORM_MAPS:
+            parts.append("<key>")
+        elif _PLAIN_KEY.fullmatch(part):
+            parts.append(part)
+        else:
+            parts.append("<key>")
+    return "/".join(parts)
+
+
+def _text_or_none(value: object) -> str | None:
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _parse_last_update(value: object) -> datetime.datetime:
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    return _STALE_UPDATE
+
+
+class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, Any]]):
+    """Stores bot, chat and user data in one atomically replaced JSON file.
+
+    There is no persistent ConversationHandler, so conversation state is never
+    stored: ``get_conversations`` returns ``{}`` and ``update_conversation`` is
+    a no-op.
+    """
+
+    def __init__(
+        self,
+        filepath: str | os.PathLike[str],
+        *,
+        require_mount: bool = False,
+        update_interval: float = 60,
+    ) -> None:
+        super().__init__(
+            store_data=PersistenceInput(
+                bot_data=True, chat_data=True, user_data=True, callback_data=False
+            ),
+            update_interval=update_interval,
+        )
+        self.filepath: str = os.path.abspath(os.fspath(filepath))
+        self.last_commit_failed = False
+        self._require_mount = require_mount
+        self._tree = _empty_tree()
+        self._loaded = False
+        self._lock: asyncio.Lock | None = None
+        self._version = 0
+        self._written_version = 0
+        self._last_payload: bytes | None = None
+        self._retry_not_before = 0.0
+        self._decode_dropped = False
+
+    # PTB interface
+
+    async def get_user_data(self) -> dict[int, dict[Any, Any]]:
+        await self._ensure_loaded()
+        return self._materialise(self._tree["user_data"], ("user_data",))
+
+    async def get_chat_data(self) -> dict[int, dict[Any, Any]]:
+        await self._ensure_loaded()
+        return self._materialise(self._tree["chat_data"], ("chat_data",))
+
+    async def get_bot_data(self) -> dict[Any, Any]:
+        await self._ensure_loaded()
+        return self._materialise(self._tree["bot_data"], ("bot_data",))
+
+    async def get_callback_data(self) -> "CDCData | None":
+        return None
+
+    async def get_conversations(self, name: str) -> "ConversationDict":
+        return {}
+
+    async def update_conversation(
+        self, name: str, key: "ConversationKey", new_state: object | None
+    ) -> None:
+        return None
+
+    async def update_user_data(self, user_id: int, data: dict[Any, Any]) -> None:
+        await self._ensure_loaded()
+        self._store("user_data", user_id, data)
+        self._version += 1
+        await self._commit()
+
+    async def update_chat_data(self, chat_id: int, data: dict[Any, Any]) -> None:
+        await self._ensure_loaded()
+        self._store("chat_data", chat_id, data)
+        self._version += 1
+        await self._commit()
+
+    async def update_bot_data(self, data: dict[Any, Any]) -> None:
+        await self._ensure_loaded()
+        encoded = self._encode(data, ("bot_data",), 1)
+        self._tree["bot_data"] = encoded if isinstance(encoded, dict) else {}
+        self._version += 1
+        await self._commit()
+
+    async def update_callback_data(self, data: "CDCData") -> None:
+        return None
+
+    async def drop_chat_data(self, chat_id: int) -> None:
+        await self._drop("chat_data", chat_id)
+
+    async def drop_user_data(self, user_id: int) -> None:
+        await self._drop("user_data", user_id)
+
+    async def refresh_user_data(self, user_id: int, user_data: dict[Any, Any]) -> None:
+        return None
+
+    async def refresh_chat_data(self, chat_id: int, chat_data: dict[Any, Any]) -> None:
+        return None
+
+    async def refresh_bot_data(self, bot_data: dict[Any, Any]) -> None:
+        return None
+
+    async def flush(self) -> None:
+        await self._commit(final=True)
+
+    # Tree updates
+
+    def _store(self, section: str, key: int, data: dict[Any, Any]) -> None:
+        name = str(int(key))
+        encoded = self._encode(data, (section, name), 2)
+        if isinstance(encoded, dict) and encoded:
+            self._tree[section][name] = encoded
+        else:
+            self._tree[section].pop(name, None)
+
+    async def _drop(self, section: str, key: int) -> None:
+        await self._ensure_loaded()
+        name = str(int(key))
+        if name in self._tree[section]:
+            del self._tree[section][name]
+            self._version += 1
+        await self._commit()
+
+    # Codec
+
+    def _encode(self, value: object, path: tuple[str, ...], depth: int) -> Any:
+        if isinstance(value, str):
+            return str.__str__(value)
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, float):
+            if math.isfinite(value):
+                return float(value)
+            return self._drop_value(path, value)
+        if not isinstance(value, (dict, list, Cache)):
+            return self._drop_value(path, value)
+        if depth >= MAX_DEPTH:
+            return self._drop_deep(path, value)
+        if isinstance(value, Cache):
+            if _cache_path(path):
+                return self._encode_cache(value, path)
+            return self._drop_value(path, value)
+        if isinstance(value, list):
+            items = (self._encode(item, path + (_ITEM,), depth + 1) for item in value)
+            return [item for item in items if item is not _DROP]
+        int_keys = _int_key_path(path)
+        encoded = {}
+        for key, item in value.items():
+            if int_keys:
+                valid = isinstance(key, int) and not isinstance(key, bool)
+            else:
+                valid = isinstance(key, str)
+            if not valid:
+                logger.warning(
+                    f"Dropped unsupported key at {_display(path)}: "
+                    f"{type(key).__name__}"
+                )
+                continue
+            name = str(int(key)) if int_keys else str.__str__(key)
+            item = self._encode(item, path + (name,), depth + 1)
+            if item is not _DROP:
+                encoded[name] = item
+        return encoded
+
+    def _encode_cache(self, cache: Cache, path: tuple[str, ...]) -> dict[str, Any]:
+        last_update = cache.last_update
+        events = []
+        items = cache.events if isinstance(cache.events, list) else []
+        if not isinstance(cache.events, list):
+            self._drop_value(path + ("events",), cache.events)
+        for item in items:
+            if not isinstance(item, Event):
+                self._drop_value(path + ("events", _ITEM), item)
+                continue
+            events.append(
+                {
+                    field: _text_or_none(getattr(item, field, None))
+                    for field in _EVENT_FIELDS
+                }
+            )
+        return {
+            "last_update": (
+                last_update.isoformat()
+                if isinstance(last_update, datetime.datetime)
+                else None
+            ),
+            "events": events,
+        }
+
+    def _decode(self, value: object, path: tuple[str, ...], depth: int) -> Any:
+        if isinstance(value, (dict, list)) and depth >= MAX_DEPTH:
+            self._decode_dropped = True
+            return self._drop_deep(path, value)
+        if _cache_path(path):
+            return self._decode_cache(value, path)
+        if _object_path(path) and not isinstance(value, dict):
+            self._decode_dropped = True
+            return self._drop_value(path, value)
+        if isinstance(value, list):
+            items = (self._decode(item, path + (_ITEM,), depth + 1) for item in value)
+            return [item for item in items if item is not _DROP]
+        if not isinstance(value, dict):
+            return value
+        int_keys = _int_key_path(path)
+        decoded = {}
+        for key, item in value.items():
+            if int_keys and not _canonical_int(key):
+                self._decode_dropped = True
+                logger.warning(f"Dropped non-canonical key at {_display(path)}")
+                continue
+            item = self._decode(item, path + (key,), depth + 1)
+            if item is not _DROP:
+                decoded[key] = item
+        return decoded
+
+    def _decode_cache(self, value: object, path: tuple[str, ...]) -> Any:
+        if not isinstance(value, dict) or not isinstance(value.get("events"), list):
+            self._decode_dropped = True
+            logger.warning(
+                f"Dropped malformed cache at {_display(path)}: {type(value).__name__}"
+            )
+            return _DROP
+        events = []
+        for item in value["events"]:
+            if not isinstance(item, dict):
+                self._decode_dropped = True
+                self._drop_value(path + ("events", _ITEM), item)
+                continue
+            events.append(
+                {field: _text_or_none(item.get(field)) for field in _EVENT_FIELDS}
+            )
+        last_update = value.get("last_update")
+        return {
+            "last_update": last_update if isinstance(last_update, str) else None,
+            "events": events,
+        }
+
+    def _materialise(self, value: Any, path: tuple[str, ...]) -> Any:
+        if _cache_path(path):
+            return Cache(
+                _parse_last_update(value["last_update"]),
+                [Event(**event) for event in value["events"]],
+            )
+        if isinstance(value, list):
+            return [self._materialise(item, path + (_ITEM,)) for item in value]
+        if isinstance(value, dict):
+            int_keys = _int_key_path(path)
+            return {
+                (int(key) if int_keys else key): self._materialise(item, path + (key,))
+                for key, item in value.items()
+            }
+        return value
+
+    @staticmethod
+    def _drop_value(path: tuple[str, ...], value: object) -> object:
+        logger.warning(
+            f"Dropped unsupported value at {_display(path)}: {type(value).__name__}"
+        )
+        return _DROP
+
+    @staticmethod
+    def _drop_deep(path: tuple[str, ...], value: object) -> object:
+        logger.warning(
+            f"Dropped value nested too deeply at {_display(path)}: "
+            f"{type(value).__name__}"
+        )
+        return _DROP
+
+    # Load and commit
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        async with self._get_lock():
+            if self._loaded:
+                return
+            await asyncio.to_thread(self._load_sync)
+            self._loaded = True
+
+    def _load_sync(self) -> None:
+        try:
+            data = _read_bytes(self.filepath)
+        except FileNotFoundError:
+            logger.info("No state file; starting empty")
+            self._tree = _empty_tree()
+            return
+        document = json.loads(data.decode("utf-8"))
+        self._decode_dropped = False
+        self._tree = {
+            section: self._decode(document.get(section, {}), (section,), 1)
+            for section in _SECTIONS
+        }
+
+    def _envelope(self) -> dict[str, Any]:
+        return {"schema_version": SCHEMA_VERSION, **self._tree}
+
+    def _serialise(self) -> bytes:
+        try:
+            return _dumps(self._envelope())
+        except (ValueError, TypeError, RecursionError):
+            pass
+        for section in _SECTIONS:
+            entries = self._tree[section]
+            for key in list(entries):
+                try:
+                    _dumps({key: entries[key]})
+                except (ValueError, TypeError, RecursionError) as exc:
+                    del entries[key]
+                    logger.error(
+                        f"Dropped unserialisable state at {_display((section, key))}: "
+                        f"{type(exc).__name__}"
+                    )
+        return _dumps(self._envelope())
+
+    async def _commit(self, *, final: bool = False) -> None:
+        async with self._get_lock():
+            if self._version == self._written_version:
+                return
+            version = self._version
+            payload = self._serialise()
+            await asyncio.to_thread(self._write_atomic, payload)
+            self._written_version = version
+
+    def _write_atomic(self, payload: bytes) -> None:
+        directory, name = os.path.split(self.filepath)
+        fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.filepath)
