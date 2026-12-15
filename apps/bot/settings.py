@@ -110,7 +110,9 @@ class PersistenceConfiguration:
     healthcheck_file = (
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
-    if os.path.realpath(path) == os.path.realpath(healthcheck_file):
+    if os.path.normcase(os.path.realpath(path)) == os.path.normcase(
+        os.path.realpath(healthcheck_file)
+    ):
         raise ValueError(
             "PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"
         )

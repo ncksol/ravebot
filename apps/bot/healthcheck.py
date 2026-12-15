@@ -2,6 +2,7 @@
 
 import logging
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -51,10 +52,12 @@ def is_fresh(
     path: str, *, max_age: float = MAX_AGE_SECONDS, now: float | None = None
 ) -> bool:
     try:
-        mtime = os.stat(path).st_mtime
+        st = os.stat(path)
     except OSError:
         return False
-    age = (time.time() if now is None else now) - mtime
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    age = (time.time() if now is None else now) - st.st_mtime
     return -MAX_FUTURE_SKEW_SECONDS <= age < max_age
 
 

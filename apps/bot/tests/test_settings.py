@@ -269,3 +269,31 @@ def test_persistence_paths_resolve_relative_to_cwd(monkeypatch, tmp_path):
             monkeypatch,
             env={"HEALTHCHECK_FILE": os.path.join(str(tmp_path), "bot_state.json")},
         )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows paths ignore case")
+def test_persistence_and_heartbeat_paths_differing_in_case_clash(monkeypatch, tmp_path):
+    env = {
+        "PERSISTENCE_PATH": str(tmp_path / "bot_state.json"),
+        "HEALTHCHECK_FILE": str(tmp_path / "BOT_STATE.JSON"),
+    }
+
+    with pytest.raises(ValueError, match="must be different files"):
+        reload_settings(monkeypatch, env=env)
+
+
+def test_persistence_and_heartbeat_paths_through_a_symlink_clash(monkeypatch, tmp_path):
+    target = tmp_path / "real" / "sub"
+    target.mkdir(parents=True)
+    link = tmp_path / "link"
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+    env = {
+        "PERSISTENCE_PATH": os.path.join(str(link), "..", "hb"),
+        "HEALTHCHECK_FILE": str(tmp_path / "real" / "hb"),
+    }
+
+    with pytest.raises(ValueError, match="must be different files"):
+        reload_settings(monkeypatch, env=env)

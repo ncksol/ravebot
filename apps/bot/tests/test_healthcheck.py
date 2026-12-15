@@ -64,6 +64,13 @@ def test_missing_file_is_stale(tmp_path):
     assert healthcheck.is_fresh(str(tmp_path / "missing")) is False
 
 
+def test_fresh_directory_is_not_a_heartbeat(tmp_path):
+    directory = tmp_path / "hb"
+    directory.mkdir()
+
+    assert healthcheck.is_fresh(str(directory)) is False
+
+
 def test_stat_permission_error_is_stale(tmp_path, mocker):
     path = tmp_path / "hb"
     path.write_text("x")
