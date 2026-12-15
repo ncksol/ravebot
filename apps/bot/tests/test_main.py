@@ -1,10 +1,11 @@
 import asyncio
 import contextlib
 import copy
+import functools
 import gc
 import io
 import logging
-import pickle
+import os
 import re
 import sys
 import threading
@@ -29,7 +30,14 @@ from telegram import (
 )
 from telegram.constants import ChatType
 from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
-from telegram.ext import Application, ContextTypes
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackContext,
+    ContextTypes,
+    ExtBot,
+    JobQueue,
+)
 from main import (
     MAX_MESSAGE_HTML_BYTES,
     create_event_command,
@@ -45,7 +53,10 @@ from main import (
 )
 from models import Cache, Event
 import dice
+import healthcheck
 import main
+from onboarding import RESTORE_JOB_KWARGS, restore_onboarding_job
+from persistence import JsonPersistence, PersistenceLoadError
 from text import (
     admin_access_error_message,
     calendar_unavailable_message,
@@ -2175,7 +2186,8 @@ class TestPendingDuplicates:
         assert pending["tok-A"] == original
         assert pending["tok-B"]["owner_user_id"] == 8
 
-    def test_stored_entry_is_primitive_and_pickles(self):
+    @pytest.mark.asyncio
+    async def test_stored_entry_is_primitive_and_serialises(self, tmp_path):
         event = Event(
             title="Night",
             start_time="2026-12-12T23:00:00",
@@ -2203,7 +2215,10 @@ class TestPendingDuplicates:
             },
         }
         assert _is_primitive(chat_data)
-        assert pickle.loads(pickle.dumps(chat_data)) == chat_data
+        path = tmp_path / "bot_state.json"
+        await JsonPersistence(path).update_chat_data(GROUP_ID, chat_data)
+        stored = await JsonPersistence(path).get_chat_data()
+        assert stored[GROUP_ID] == chat_data
 
     def test_stored_text_is_clipped_to_teamup_limits(self):
         event = _scraped_event()
@@ -3481,19 +3496,12 @@ class TestPostCreateRefresh:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("marking", [True, False], ids=["marked", "unmarked"])
-    async def test_post_create_pickle_round_trip(self, tmp_path, monkeypatch, marking):
-        from telegram.ext import (
-            ApplicationBuilder,
-            CallbackContext,
-            ExtBot,
-            PicklePersistence,
-        )
-
-        path = tmp_path / "bot_data"
+    async def test_post_create_json_round_trip(self, tmp_path, monkeypatch, marking):
+        path = tmp_path / "bot_state.json"
         app = (
             ApplicationBuilder()
             .token("123:ABC")
-            .persistence(PicklePersistence(path))
+            .persistence(JsonPersistence(path))
             .updater(None)
             .build()
         )
@@ -3529,7 +3537,7 @@ class TestPostCreateRefresh:
             finally:
                 await app.shutdown()
 
-        reader = PicklePersistence(path)
+        reader = JsonPersistence(path)
         reader.set_bot(app.bot)
         stored = await reader.get_chat_data()
         if marking:
@@ -3617,3 +3625,473 @@ class TestCreateEventLogs:
         logged = stream.getvalue()
         assert f"Retrieving the URL: {logged_url}" in logged
         assert not [part for part in hidden if part in logged]
+
+
+OTHER_TIMER_ID = -1001111111111
+
+
+def _plain_app(persistence=None):
+    builder = ApplicationBuilder().token("123:ABC").updater(None)
+    if persistence is not None:
+        builder = builder.persistence(persistence)
+    return builder.build()
+
+
+@contextlib.contextmanager
+def _offline_bot():
+    with (
+        patch.object(ExtBot, "initialize", new_callable=AsyncMock),
+        patch.object(ExtBot, "shutdown", new_callable=AsyncMock),
+    ):
+        yield
+
+
+class TestBuildApplication:
+    @staticmethod
+    def _build(tmp_path, heartbeat_path=None):
+        persistence = JsonPersistence(tmp_path / "bot_state.json")
+        app = main.build_application(
+            persistence, token="123:ABC", heartbeat_path=heartbeat_path
+        )
+        return persistence, app
+
+    def test_registers_handlers_once(self, tmp_path):
+        with patch("main.register_handlers", wraps=main.register_handlers) as register:
+            _, app = self._build(tmp_path)
+
+        register.assert_called_once_with(app)
+        assert app.handlers
+
+    def test_error_handler_registered(self, tmp_path):
+        _, app = self._build(tmp_path)
+
+        assert main.error_handler in app.error_handlers
+
+    @pytest.mark.parametrize("heartbeat", [None, "hb"], ids=["no-heartbeat", "path"])
+    def test_lifecycle_hooks_are_partials(self, tmp_path, heartbeat):
+        hb = None if heartbeat is None else str(tmp_path / heartbeat)
+        _, app = self._build(tmp_path, heartbeat_path=hb)
+
+        for hook, func in (
+            (app.post_init, main.post_init),
+            (app.post_shutdown, main.post_shutdown),
+        ):
+            assert isinstance(hook, functools.partial)
+            assert hook.func is func
+            assert hook.args == ()
+            assert hook.keywords == {"heartbeat_path": hb}
+
+    def test_uses_given_persistence(self, tmp_path):
+        persistence, app = self._build(tmp_path)
+
+        assert app.persistence is persistence
+
+    def test_token_defaults_to_configuration(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(main.BotConfiguration, "token", "456:DEF")
+
+        app = main.build_application(JsonPersistence(tmp_path / "s.json"))
+
+        assert app.bot.token == "456:DEF"
+
+    def test_builds_nothing_at_import(self):
+        assert not [
+            value for value in vars(main).values() if isinstance(value, Application)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_error_handler_logs_with_traceback(self):
+        error = RuntimeError("boom")
+        context = MagicMock(error=error)
+
+        with patch("main.logger.error") as log:
+            await main.error_handler(None, context)
+
+        log.assert_called_once_with(
+            "Exception while handling an update: boom", exc_info=error
+        )
+
+
+class TestPostInit:
+    @pytest.fixture(autouse=True)
+    def _no_configured_chat(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", None)
+
+    @pytest.mark.asyncio
+    async def test_registers_configured_announcement_job(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        app = _plain_app()
+
+        await main.post_init(app)
+
+        [job] = app.job_queue.get_jobs_by_name(
+            get_configured_announcement_job_name(CFG_ID)
+        )
+        assert job.callback is update_announcement_timer
+        assert job.chat_id == CFG_ID
+
+    @pytest.mark.asyncio
+    async def test_restores_manual_timers_except_configured(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        app = _plain_app()
+        app.bot_data["update_timers"] = {
+            CFG_ID: True,
+            OTHER_TIMER_ID: True,
+            -1002222222222: False,
+        }
+
+        await main.post_init(app)
+
+        [job] = app.job_queue.get_jobs_by_name(f"update_{OTHER_TIMER_ID}")
+        assert job.callback is update_announcement_timer
+        assert job.chat_id == OTHER_TIMER_ID
+        assert job.job.trigger.interval == datetime.timedelta(hours=1)
+        assert app.job_queue.get_jobs_by_name(f"update_{CFG_ID}") == ()
+        assert app.job_queue.get_jobs_by_name("update_-1002222222222") == ()
+
+    @pytest.mark.asyncio
+    async def test_update_timers_restore_through_json_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        path = tmp_path / "bot_state.json"
+        writer = _plain_app(JsonPersistence(path))
+
+        with _offline_bot():
+            await writer.initialize()
+            try:
+                writer.bot_data["update_timers"] = {CFG_ID: True, OTHER_TIMER_ID: True}
+                await writer.update_persistence()
+            finally:
+                await writer.shutdown()
+
+            app = main.build_application(JsonPersistence(path), token="123:ABC")
+            await app.initialize()
+            try:
+                await main.post_init(app)
+                manual = [
+                    job
+                    for job in app.job_queue.jobs()
+                    if job.name.startswith("update_")
+                ]
+            finally:
+                await app.shutdown()
+
+        [job] = manual
+        assert job.name == f"update_{OTHER_TIMER_ID}"
+        assert job.chat_id == OTHER_TIMER_ID
+        assert type(job.chat_id) is int
+
+    @pytest.mark.asyncio
+    async def test_schedules_onboarding_restore_bootstrap(self, mocker):
+        app = _plain_app()
+        run_once = mocker.spy(JobQueue, "run_once")
+
+        await main.post_init(app)
+
+        run_once.assert_called_once_with(
+            app.job_queue,
+            restore_onboarding_job,
+            when=1,
+            name="onboarding-restore",
+            job_kwargs=RESTORE_JOB_KWARGS,
+        )
+        [job] = app.job_queue.get_jobs_by_name("onboarding-restore")
+        assert job.job.misfire_grace_time is None
+
+    @pytest.mark.asyncio
+    async def test_writes_initial_heartbeat_before_jobs_run(self, tmp_path):
+        hb = tmp_path / "hb"
+        app = _plain_app()
+
+        await main.post_init(app, heartbeat_path=str(hb))
+
+        assert not app.job_queue.scheduler.running
+        assert healthcheck.is_fresh(str(hb))
+        assert sorted(os.listdir(tmp_path)) == ["hb"]
+
+    @pytest.mark.asyncio
+    async def test_schedules_heartbeat_job(self, tmp_path, mocker):
+        hb = str(tmp_path / "hb")
+        app = _plain_app()
+        run_repeating = mocker.spy(JobQueue, "run_repeating")
+
+        await main.post_init(app, heartbeat_path=hb)
+
+        run_repeating.assert_called_once_with(
+            app.job_queue,
+            main._heartbeat,
+            interval=30,
+            first=30,
+            name="heartbeat",
+            data=hb,
+        )
+        assert len(app.job_queue.get_jobs_by_name("heartbeat")) == 1
+
+    @pytest.mark.asyncio
+    async def test_no_heartbeat_without_path(self, tmp_path):
+        app = _plain_app()
+
+        with patch("main.write_heartbeat") as write:
+            await main.post_init(app)
+
+        write.assert_not_called()
+        assert app.job_queue.get_jobs_by_name("heartbeat") == ()
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_write_error_is_warning(self, tmp_path):
+        app = _plain_app()
+
+        with (
+            patch("main.write_heartbeat", side_effect=OSError("private-marker")),
+            patch("main.logger.warning") as warning,
+        ):
+            await main.post_init(app, heartbeat_path=str(tmp_path / "hb"))
+
+        warning.assert_any_call("Could not write heartbeat file (OSError)")
+        assert "private-marker" not in str(warning.call_args_list)
+        assert len(app.job_queue.get_jobs_by_name("heartbeat")) == 1
+
+    @pytest.mark.asyncio
+    async def test_logs_startup_restore_counts(self, monkeypatch):
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", CFG_ID)
+        app = _plain_app()
+        app.bot_data["update_timers"] = {
+            CFG_ID: True,
+            OTHER_TIMER_ID: True,
+            -1002222222222: False,
+        }
+
+        with patch("main.logger.info") as info:
+            await main.post_init(app)
+
+        info.assert_called_with(
+            "Startup restore: 1 manual timers; onboarding restore scheduled"
+        )
+
+
+class TestHeartbeatJob:
+    @pytest.mark.asyncio
+    async def test_writes_heartbeat(self, tmp_path):
+        hb = tmp_path / "hb"
+
+        await main._heartbeat(MagicMock(job=MagicMock(data=str(hb))))
+
+        assert healthcheck.is_fresh(str(hb))
+
+    @pytest.mark.asyncio
+    async def test_write_error_is_warning(self, tmp_path):
+        context = MagicMock(job=MagicMock(data=str(tmp_path / "hb")))
+
+        with (
+            patch("main.write_heartbeat", side_effect=PermissionError("private")),
+            patch("main.logger.warning") as warning,
+        ):
+            await main._heartbeat(context)
+
+        warning.assert_called_once_with(
+            "Could not write heartbeat file (PermissionError)"
+        )
+
+
+class TestPostShutdown:
+    @pytest.mark.asyncio
+    async def test_removes_heartbeat(self, tmp_path):
+        hb = tmp_path / "hb"
+        hb.write_text("1")
+
+        await main.post_shutdown(MagicMock(), heartbeat_path=str(hb))
+
+        assert not hb.exists()
+
+    @pytest.mark.asyncio
+    async def test_missing_heartbeat_is_fine(self, tmp_path):
+        await main.post_shutdown(MagicMock(), heartbeat_path=str(tmp_path / "hb"))
+
+        assert os.listdir(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_remove_error_is_logged(self, tmp_path):
+        with (
+            patch.object(
+                healthcheck.os, "remove", side_effect=PermissionError("private")
+            ),
+            patch.object(healthcheck.logger, "warning") as warning,
+        ):
+            await main.post_shutdown(MagicMock(), heartbeat_path=str(tmp_path / "hb"))
+
+        warning.assert_called_once_with(
+            "Could not remove heartbeat file (%s)", "PermissionError"
+        )
+
+    @pytest.mark.asyncio
+    async def test_without_path_removes_nothing(self):
+        with patch("main.remove_heartbeat") as remove:
+            await main.post_shutdown(MagicMock())
+
+        remove.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_state_file_untouched(self, tmp_path):
+        state = tmp_path / "state" / "bot_state.json"
+        state.parent.mkdir()
+        state.write_bytes(b'{"schema_version": 1}')
+        hb = tmp_path / "hb"
+        hb.write_text("1")
+
+        await main.post_shutdown(MagicMock(), heartbeat_path=str(hb))
+
+        assert not hb.exists()
+        assert state.read_bytes() == b'{"schema_version": 1}'
+        assert os.listdir(state.parent) == ["bot_state.json"]
+
+
+@pytest.fixture
+def fresh_loop():
+    # run_polling closes the event loop it runs on.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        yield loop
+    finally:
+        if not loop.is_closed():
+            loop.close()
+        asyncio.set_event_loop(None)
+
+
+class TestRun:
+    @pytest.fixture
+    def config(self, tmp_path, monkeypatch):
+        config = types.SimpleNamespace(
+            path=str(tmp_path / "state" / "bot_state.json"),
+            require_mount=False,
+            healthcheck_file=str(tmp_path / "hb"),
+        )
+        monkeypatch.setattr(main, "PersistenceConfiguration", config)
+        return config
+
+    @pytest.fixture
+    def patched(self, config):
+        with (
+            patch("main.build_application") as build,
+            patch("main.JsonPersistence") as persistence_class,
+            patch("main.remove_heartbeat") as remove,
+        ):
+            persistence_class.return_value.last_commit_failed = False
+            yield types.SimpleNamespace(
+                build=build,
+                app=build.return_value,
+                persistence=persistence_class.return_value,
+                persistence_class=persistence_class,
+                remove=remove,
+            )
+
+    def test_run_polls_with_phase4_arguments(self, config, patched):
+        with patch("main.logger.info") as info:
+            assert main.run() == 0
+
+        patched.persistence_class.assert_called_once_with(
+            config.path, require_mount=False
+        )
+        patched.build.assert_called_once_with(
+            patched.persistence, heartbeat_path=config.healthcheck_file
+        )
+        patched.app.run_polling.assert_called_once_with(
+            drop_pending_updates=False,
+            bootstrap_retries=-1,
+            allowed_updates=Update.ALL_TYPES,
+        )
+        patched.remove.assert_called_once_with(config.healthcheck_file)
+        info.assert_any_call(
+            f"State file: {os.path.abspath(config.path)} (require_mount=False)"
+        )
+
+    def test_run_returns_1_on_load_error(self, config, patched):
+        patched.app.run_polling.side_effect = PersistenceLoadError(
+            "state directory missing"
+        )
+
+        with patch("main.logger.critical") as critical:
+            assert main.run() == 1
+
+        critical.assert_called_once_with(
+            "Cannot load bot state: state directory missing"
+        )
+        patched.remove.assert_called_once_with(config.healthcheck_file)
+
+    def test_run_returns_1_after_failed_final_write(self, patched):
+        patched.persistence.last_commit_failed = True
+
+        with patch("main.logger.error") as error:
+            assert main.run() == 1
+
+        error.assert_called_once_with("Final state write failed; exiting with status 1")
+
+    def test_run_propagates_other_errors_and_removes_heartbeat(self, config, patched):
+        patched.app.run_polling.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            main.run()
+
+        patched.remove.assert_called_once_with(config.healthcheck_file)
+
+    def test_run_exits_1_when_state_dir_is_not_a_mount(
+        self, tmp_path, monkeypatch, fresh_loop
+    ):
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        hb = str(tmp_path / "hb")
+        config = types.SimpleNamespace(
+            path=str(state_dir / "bot_state.json"),
+            require_mount=True,
+            healthcheck_file=hb,
+        )
+        monkeypatch.setattr(main, "PersistenceConfiguration", config)
+        monkeypatch.setattr(main.BotConfiguration, "token", "123:ABC")
+        post_shutdown = AsyncMock()
+        monkeypatch.setattr(main, "post_shutdown", post_shutdown)
+
+        with _offline_bot(), patch("main.logger.critical") as critical:
+            assert main.run() == 1
+
+        critical.assert_called_once_with(
+            "Cannot load bot state: state directory is not a mount point"
+        )
+        assert os.listdir(state_dir) == []
+        post_shutdown.assert_awaited_once()
+        assert post_shutdown.await_args.kwargs == {"heartbeat_path": hb}
+
+    def test_failed_final_write_still_runs_post_shutdown(
+        self, tmp_path, monkeypatch, fresh_loop
+    ):
+        hb = tmp_path / "hb"
+        config = types.SimpleNamespace(
+            path=str(tmp_path / "bot_state.json"),
+            require_mount=False,
+            healthcheck_file=str(hb),
+        )
+        monkeypatch.setattr(main, "PersistenceConfiguration", config)
+        monkeypatch.setattr(main.BotConfiguration, "token", "123:ABC")
+        monkeypatch.setattr(main.AnnouncementConfiguration, "chat_id", None)
+        real_post_init = main.post_init
+        seen = []
+
+        async def post_init(application, *, heartbeat_path=None):
+            await real_post_init(application, heartbeat_path=heartbeat_path)
+            seen.append(os.path.exists(heartbeat_path))
+            application.bot_data["k"] = 1
+            application.stop_running()
+
+        monkeypatch.setattr(main, "post_init", post_init)
+        post_shutdown = AsyncMock(side_effect=main.post_shutdown)
+        monkeypatch.setattr(main, "post_shutdown", post_shutdown)
+
+        with (
+            _offline_bot(),
+            patch.object(JsonPersistence, "_write_atomic", side_effect=OSError(5, "x")),
+            patch("main.logger.error") as error,
+        ):
+            assert main.run() == 1
+
+        assert seen == [True]
+        post_shutdown.assert_awaited_once()
+        assert not hb.exists()
+        assert not os.path.exists(config.path)
+        error.assert_any_call("Final state write failed; exiting with status 1")

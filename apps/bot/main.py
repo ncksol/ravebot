@@ -1,11 +1,13 @@
 import asyncio
 import datetime
+import functools
 import html
 import itertools
 import math
 import os
 import re
 import secrets
+import sys
 import time
 import weakref
 from collections import defaultdict
@@ -18,9 +20,9 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    BasePersistence,
     ContextTypes,
     CommandHandler,
-    PicklePersistence,
     filters,
     CallbackQueryHandler,
 )
@@ -29,10 +31,18 @@ from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
 from dice import process_dice_event
+from healthcheck import remove_heartbeat, write_heartbeat
 from models import Cache, Event
-from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration
+from persistence import JsonPersistence, PersistenceLoadError
+from settings import (
+    BotConfiguration,
+    ENVIRONMENT,
+    AnnouncementConfiguration,
+    PersistenceConfiguration,
+)
 from handler_utils import is_old_command, remove_job_if_exists, should_ignore_command
 from onboarding import (  # noqa: F401
+    RESTORE_JOB_KWARGS,
     clean_up_joined_message,
     clean_up_warn_message,
     clean_up_welcome_message,
@@ -43,6 +53,7 @@ from onboarding import (  # noqa: F401
     member_left_command,
     new_member_welcome_command,
     register_onboarding_handlers,
+    restore_onboarding_job,
     warn_idle,
     whois_reply_command,
 )
@@ -1105,48 +1116,116 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(button_click_handler))
 
 
-if __name__ == "__main__":
-    logger.info("RaveBot starting up...")
-    logger.info(f"Environment: {ENVIRONMENT}")
-
-    persistence = PicklePersistence("bot_data")
-    application = (
-        ApplicationBuilder()
-        .token(BotConfiguration.token)
-        .persistence(persistence)
-        .build()
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log errors caused by updates."""
+    logger.error(
+        f"Exception while handling an update: {context.error}",
+        exc_info=context.error,
     )
 
-    # Register all handlers
-    register_handlers(application)
 
-    # Add error handler to log all errors
-    async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Log errors caused by updates."""
-        logger.error(
-            f"Exception while handling an update: {context.error}",
-            exc_info=context.error,
+def build_application(
+    persistence: BasePersistence,
+    *,
+    token: str | None = None,
+    heartbeat_path: str | None = None,
+) -> Application:
+    application = (
+        ApplicationBuilder()
+        .token(token or BotConfiguration.token)
+        .persistence(persistence)
+        .post_init(functools.partial(post_init, heartbeat_path=heartbeat_path))
+        .post_shutdown(functools.partial(post_shutdown, heartbeat_path=heartbeat_path))
+        .build()
+    )
+    register_handlers(application)
+    application.add_error_handler(error_handler)
+    return application
+
+
+async def post_init(
+    application: Application, *, heartbeat_path: str | None = None
+) -> None:
+    # Restore configured and manually enabled scheduled jobs
+    register_configured_announcement_job(application)
+
+    n_timers = 0
+    update_timers = application.bot_data.get("update_timers", {})
+    for chat_id, enabled in update_timers.items():
+        if enabled and chat_id != AnnouncementConfiguration.chat_id:
+            application.job_queue.run_repeating(
+                update_announcement_timer,
+                interval=1 * 60 * 60,
+                first=60,
+                chat_id=chat_id,
+                name=f"update_{chat_id}",
+            )
+            logger.info(f"Restored manual hourly update timer for chat {chat_id}")
+            n_timers += 1
+
+    application.job_queue.run_once(
+        restore_onboarding_job,
+        when=1,
+        name="onboarding-restore",
+        job_kwargs=RESTORE_JOB_KWARGS,
+    )
+
+    if heartbeat_path:
+        # The job queue only starts after post_init, so write the first beat now.
+        try:
+            await asyncio.to_thread(write_heartbeat, heartbeat_path)
+        except OSError as exc:
+            logger.warning(f"Could not write heartbeat file ({type(exc).__name__})")
+        application.job_queue.run_repeating(
+            _heartbeat, interval=30, first=30, name="heartbeat", data=heartbeat_path
         )
 
-    application.add_error_handler(error_handler)
+    logger.info(
+        f"Startup restore: {n_timers} manual timers; onboarding restore scheduled"
+    )
 
-    # Restore configured and manually enabled scheduled jobs
-    async def post_init(application):
-        register_configured_announcement_job(application)
 
-        update_timers = application.bot_data.get("update_timers", {})
-        for chat_id, enabled in update_timers.items():
-            if enabled and chat_id != AnnouncementConfiguration.chat_id:
-                application.job_queue.run_repeating(
-                    update_announcement_timer,
-                    interval=1 * 60 * 60,
-                    first=60,
-                    chat_id=chat_id,
-                    name=f"update_{chat_id}",
-                )
-                logger.info(f"Restored manual hourly update timer for chat {chat_id}")
+async def _heartbeat(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await asyncio.to_thread(write_heartbeat, context.job.data)
+    except OSError as exc:
+        logger.warning(f"Could not write heartbeat file ({type(exc).__name__})")
 
-    application.post_init = post_init
 
-    logger.info("All handlers registered. Starting polling...")
-    application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+async def post_shutdown(
+    application: Application, *, heartbeat_path: str | None = None
+) -> None:
+    if heartbeat_path:
+        await asyncio.to_thread(remove_heartbeat, heartbeat_path)
+
+
+def run() -> int:
+    logger.info("RaveBot starting up...")
+    logger.info(f"Environment: {ENVIRONMENT}")
+    config = PersistenceConfiguration
+    persistence = JsonPersistence(config.path, require_mount=config.require_mount)
+    logger.info(
+        f"State file: {os.path.abspath(config.path)} "
+        f"(require_mount={config.require_mount})"
+    )
+    application = build_application(persistence, heartbeat_path=config.healthcheck_file)
+    try:
+        logger.info("All handlers registered. Starting polling...")
+        application.run_polling(
+            drop_pending_updates=False,
+            bootstrap_retries=-1,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    except PersistenceLoadError as exc:
+        logger.critical(f"Cannot load bot state: {exc}")
+        return 1
+    finally:
+        remove_heartbeat(config.healthcheck_file)
+    if persistence.last_commit_failed:
+        logger.error("Final state write failed; exiting with status 1")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run())
