@@ -1,8 +1,28 @@
+"""Member onboarding: welcome, #whois completion, idle warning and kick.
+
+Pending entries survive restarts in the persisted chat_data. A bootstrap job
+(``restore_onboarding_job``) re-creates the lost warn/kick timers once the job
+queue has started. Accepted edges:
+
+- A warning that failed to send is sent again after a restart, and the kick
+  follows a full 30 minutes after it.
+- Kick-notice deletion jobs are not restored, so a notice posted just before a
+  restart can stay visible.
+- Members who left while the bot was down are cleaned up by kick_idle's live
+  check.
+- After an outage longer than Telegram keeps updates (24 hours), a #whois sent
+  during the gap may be lost and that member can be kicked.
+- At the Phase 4 cutover the state starts empty, so there is nothing to
+  restore until the second deploy.
+"""
+
 import datetime
 import enum
+import math
 import re
+import time
 import uuid
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
@@ -46,7 +66,12 @@ KICK_QUEUE_MAX_DEFERRALS = 6
 KICK_DELAY_SECONDS = 1800
 WARN_DELAY_SECONDS = 5400
 JOB_KWARGS = {"misfire_grace_time": 300}
+RESTORE_MIN_DELAY_SECONDS = 60
+MAX_CLOCK_SKEW_SECONDS = 300
+RESTORE_JOB_KWARGS = {"misfire_grace_time": None}
 WHOIS_PATTERN = re.compile(r"(?i)(?:^|(?<!\w))#whois(?!\w)")
+
+_RESTORABLE_CHAT_TYPES = ("group", "supergroup")
 
 _LEGACY_MESSAGE_PREFIXES = ("welcome_", "warn_", "joined_")
 _MESSAGE_ROLES = (
@@ -66,6 +91,9 @@ class Entry(TypedDict):
     welcome_msg_id: int | None
     warn_msg_id: int | None
     joined_msg_id: int | None
+    joined_at: NotRequired[float]
+    chat_type: NotRequired[str]
+    warned_at: NotRequired[float]
 
 
 class KnownMember(TypedDict):
@@ -630,6 +658,7 @@ async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if warn_msg is not None:
         entry["warn_msg_id"] = warn_msg.message_id
+        entry["warned_at"] = time.time()
     context.job_queue.run_once(
         kick_idle,
         when=KICK_DELAY_SECONDS,
@@ -639,6 +668,87 @@ async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
         name=onboarding_job_name(chat_id, user_id),
         job_kwargs=JOB_KWARGS,
     )
+
+
+def _valid_timestamp(value, now: float) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 < value <= now + MAX_CLOCK_SKEW_SECONDS
+    )
+
+
+def _restorable(user_id, entry) -> bool:
+    return (
+        _is_int(user_id)
+        and isinstance(entry, dict)
+        and isinstance(entry.get("generation"), str)
+        and isinstance(entry.get("chat_type"), str)
+        and entry["chat_type"] in _RESTORABLE_CHAT_TYPES
+    )
+
+
+async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    count = restore_onboarding_jobs(context.application, now=time.time())
+    logger.info(f"Restored {count} onboarding timers")
+
+
+def restore_onboarding_jobs(application: Application, *, now: float) -> int:
+    """Re-create warn/kick timers lost in a restart; synchronous by design."""
+    scheduled = skipped = 0
+    for chat_id, chat_data in list(application.chat_data.items()):
+        if not isinstance(chat_data, dict):
+            continue
+        pending = chat_data.get(PENDING_KEY)
+        if not isinstance(pending, dict):
+            continue
+        for user_id, entry in list(pending.items()):
+            if not _restorable(user_id, entry):
+                skipped += 1
+                continue
+            # _has_live_job only reads .job_queue, which the application has too.
+            if _has_live_job(application, chat_id, user_id):
+                continue
+
+            changed = False
+            joined_at = entry.get("joined_at")
+            if not _valid_timestamp(joined_at, now):
+                joined_at = entry["joined_at"] = now
+                changed = True
+            if _is_int(entry.get("warn_msg_id")):
+                callback = kick_idle
+                warned_at = entry.get("warned_at")
+                if _valid_timestamp(warned_at, now):
+                    remaining = warned_at + KICK_DELAY_SECONDS - now
+                    when = max(RESTORE_MIN_DELAY_SECONDS, remaining)
+                else:
+                    entry["warned_at"] = now
+                    when = KICK_DELAY_SECONDS
+                    changed = True
+            else:
+                callback = warn_idle
+                remaining = joined_at + WARN_DELAY_SECONDS - now
+                when = max(RESTORE_MIN_DELAY_SECONDS, remaining)
+            if changed:
+                application.mark_data_for_update_persistence(chat_ids=chat_id)
+
+            application.job_queue.run_once(
+                callback,
+                when=when,
+                chat_id=chat_id,
+                user_id=user_id,
+                data={
+                    "generation": entry["generation"],
+                    "chat_type": entry["chat_type"],
+                },
+                name=onboarding_job_name(chat_id, user_id),
+                job_kwargs=RESTORE_JOB_KWARGS,
+            )
+            scheduled += 1
+    if skipped:
+        logger.warning(f"Skipped {skipped} onboarding entries that cannot be restored")
+    return scheduled
 
 
 async def new_member_welcome_command(
@@ -676,6 +786,8 @@ async def new_member_welcome_command(
             welcome_msg_id=None,
             warn_msg_id=None,
             joined_msg_id=message.message_id,
+            joined_at=time.time(),
+            chat_type=str(chat.type),
         )
         _cancel_onboarding_jobs(context, chat.id, member.id)
         context.job_queue.run_once(

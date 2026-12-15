@@ -1,15 +1,19 @@
 import asyncio
+import contextlib
 import copy
 import datetime
+import math
 import pickle
 import re
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telegram import Chat, ForumTopicCreated, Message, MessageEntity, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import Forbidden, NetworkError, TimedOut
+from telegram.ext import ApplicationBuilder, ExtBot, JobQueue
 
 import onboarding
 from onboarding import (
@@ -20,6 +24,7 @@ from onboarding import (
     KNOWN_MEMBERS_KEY,
     KNOWN_MEMBERS_LIMIT,
     PENDING_KEY,
+    RESTORE_JOB_KWARGS,
     WARN_DELAY_SECONDS,
     Failure,
     Resolved,
@@ -46,10 +51,13 @@ from onboarding import (
     guest_list_command,
     new_member_welcome_command,
     onboarding_job_name,
+    restore_onboarding_job,
+    restore_onboarding_jobs,
     track_group_member,
     warn_idle,
     whois_reply_command,
 )
+from persistence import JsonPersistence
 from text import (
     admin_access_error_message,
     group_only_command_message,
@@ -70,6 +78,8 @@ from utils import get_mention
 CHAT_ID = -100123
 OTHER_CHAT_ID = -100456
 BOT_ID = 4242
+JOIN_TS = 1_765_713_600.25
+_UNSET = object()
 
 
 def make_entry(
@@ -79,8 +89,11 @@ def make_entry(
     welcome=None,
     warn=None,
     joined=None,
+    joined_at=_UNSET,
+    chat_type=_UNSET,
+    warned_at=_UNSET,
 ):
-    return {
+    entry = {
         "generation": generation,
         "name": name,
         "username": username,
@@ -88,6 +101,16 @@ def make_entry(
         "warn_msg_id": warn,
         "joined_msg_id": joined,
     }
+    optional = {"joined_at": joined_at, "chat_type": chat_type, "warned_at": warned_at}
+    entry.update({key: value for key, value in optional.items() if value is not _UNSET})
+    return entry
+
+
+@pytest.fixture
+def frozen_time(mocker):
+    fake = mocker.patch.object(onboarding, "time")
+    fake.time.return_value = JOIN_TS
+    return fake
 
 
 def make_context(chat_data=None, user_data=None):
@@ -1599,6 +1622,33 @@ class TestWarning:
         context.bot.delete_message.assert_not_awaited()
         context.job_queue.run_once.assert_not_called()
 
+    async def test_warn_stamps_warned_at(self, frozen_time):
+        frozen_time.time.return_value = JOIN_TS + WARN_DELAY_SECONDS
+        entry = make_entry(joined_at=JOIN_TS, chat_type="supergroup")
+        context = idle_context(entry)
+        context.bot.send_message.return_value = MagicMock(message_id=71)
+
+        await warn_idle(context)
+
+        assert entry["warn_msg_id"] == 71
+        assert entry["warned_at"] == JOIN_TS + WARN_DELAY_SECONDS
+        assert entry["joined_at"] == JOIN_TS
+        assert context.job_queue.run_once.call_args.kwargs["when"] == 1800
+        assert context.job_queue.run_once.call_args.kwargs["job_kwargs"] == JOB_KWARGS
+
+    async def test_failed_warn_sets_no_warned_at(self, frozen_time):
+        entry = make_entry(joined_at=JOIN_TS, chat_type="supergroup")
+        context = idle_context(entry)
+        context.bot.send_message.side_effect = TimedOut("slow")
+
+        await warn_idle(context)
+
+        assert entry["warn_msg_id"] is None
+        assert "warned_at" not in entry
+        context.job_queue.run_once.assert_called_once()
+        assert context.job_queue.run_once.call_args.args == (kick_idle,)
+        assert context.job_queue.run_once.call_args.kwargs["when"] == 1800
+
 
 INVITER = make_user(99, "Inviter", None, "inviter")
 SECOND = make_user(8, "Second", None, None)
@@ -1616,7 +1666,7 @@ def scheduled(context):
 
 
 class TestEnrollment:
-    async def test_join_batch_enrolls_each_human(self):
+    async def test_join_batch_enrolls_each_human(self, frozen_time):
         context = make_context()
         context.bot.send_message.side_effect = [
             MagicMock(message_id=61),
@@ -1636,9 +1686,16 @@ class TestEnrollment:
             username="Guest",
             welcome=61,
             joined=300,
+            joined_at=JOIN_TS,
+            chat_type="supergroup",
         )
         assert pending[8] == make_entry(
-            pending[8]["generation"], name="Second", welcome=62, joined=300
+            pending[8]["generation"],
+            name="Second",
+            welcome=62,
+            joined=300,
+            joined_at=JOIN_TS,
+            chat_type="supergroup",
         )
         assert context.user_data == {}
         assert context.chat_data[KNOWN_MEMBERS_KEY] == {
@@ -1704,7 +1761,9 @@ class TestEnrollment:
         assert set(context.chat_data) == {PENDING_KEY}
         assert context.chat_data[PENDING_KEY][8]["username"] is None
 
-    async def test_rejoin_replaces_entry_before_deleting_old_messages(self):
+    async def test_rejoin_replaces_entry_before_deleting_old_messages(
+        self, frozen_time
+    ):
         old_entry = make_entry("old", welcome=11, warn=12, joined=13)
         context = make_context(
             {
@@ -1740,6 +1799,8 @@ class TestEnrollment:
             username="Guest",
             welcome=61,
             joined=300,
+            joined_at=JOIN_TS,
+            chat_type="supergroup",
         )
 
     async def test_returning_member_keeps_legacy_history(self):
@@ -1859,8 +1920,30 @@ class TestEnrollment:
         )
 
         assert scheduled(context)[0]["data"]["chat_type"] == ChatType.GROUP
+        assert context.chat_data[PENDING_KEY][7]["chat_type"] == "group"
 
-    async def test_enrollment_pickle_subtrees(self):
+    @pytest.mark.parametrize(
+        "chat_type, expected",
+        [(ChatType.SUPERGROUP, "supergroup"), (ChatType.GROUP, "group")],
+    )
+    async def test_joined_at_and_chat_type_are_plain(
+        self, frozen_time, chat_type, expected
+    ):
+        context = make_context()
+        context.bot.send_message.return_value = MagicMock(message_id=61)
+
+        await new_member_welcome_command(
+            join_update(GUEST, chat=make_chat(chat_type=chat_type)), context
+        )
+
+        entry = context.chat_data[PENDING_KEY][7]
+        assert type(entry["chat_type"]) is str
+        assert entry["chat_type"] == expected
+        assert type(entry["joined_at"]) is float
+        assert entry["joined_at"] == JOIN_TS
+        assert "warned_at" not in entry
+
+    async def test_enrollment_pickle_subtrees(self, tmp_path):
         context = make_context()
         context.bot.send_message.side_effect = [
             MagicMock(message_id=61),
@@ -1871,7 +1954,7 @@ class TestEnrollment:
         restored = pickle.loads(pickle.dumps(context.chat_data))
 
         def assert_plain(value):
-            assert type(value) in (dict, int, str, type(None))
+            assert type(value) in (dict, int, float, str, type(None))
             if isinstance(value, dict):
                 for key, item in value.items():
                     assert_plain(key)
@@ -1880,6 +1963,16 @@ class TestEnrollment:
         assert restored == context.chat_data
         assert_plain(restored[PENDING_KEY])
         assert_plain(restored[KNOWN_MEMBERS_KEY])
+
+        await JsonPersistence(tmp_path / "s.json").update_chat_data(
+            CHAT_ID, context.chat_data
+        )
+        reloaded = await JsonPersistence(tmp_path / "s.json").get_chat_data()
+        assert reloaded[CHAT_ID][PENDING_KEY] == context.chat_data[PENDING_KEY]
+        assert (
+            reloaded[CHAT_ID][KNOWN_MEMBERS_KEY] == context.chat_data[KNOWN_MEMBERS_KEY]
+        )
+        assert_plain(reloaded[CHAT_ID][PENDING_KEY])
 
 
 @pytest.fixture
@@ -2048,6 +2141,425 @@ class TestCompletion:
         whois_context.bot.delete_message.assert_not_awaited()
         context.job_queue.run_once.assert_not_called()
         assert context.chat_data[PENDING_KEY] == {}
+
+
+NOW_TS = 1_800_000_000.0
+
+
+def restore_app(pending=None, chats=None):
+    application = MagicMock()
+    chat_data = {CHAT_ID: {PENDING_KEY: {} if pending is None else pending}}
+    chat_data.update(chats or {})
+    application.chat_data = chat_data
+    application.job_queue.get_jobs_by_name.return_value = ()
+    return application
+
+
+def restored_calls(application):
+    return [
+        (call.args[0], call.kwargs)
+        for call in application.job_queue.run_once.call_args_list
+    ]
+
+
+def pending_entry(**kwargs):
+    kwargs.setdefault("chat_type", "supergroup")
+    kwargs.setdefault("joined_at", NOW_TS - 3600)
+    return make_entry(**kwargs)
+
+
+class TestRestoreOnboardingJobs:
+    def restore_one(self, entry):
+        application = restore_app({7: entry})
+        count = restore_onboarding_jobs(application, now=NOW_TS)
+        ((callback, kwargs),) = restored_calls(application)
+        assert count == 1
+        return application, callback, kwargs
+
+    def test_not_warned_due_later(self):
+        application, callback, kwargs = self.restore_one(pending_entry())
+
+        assert callback is warn_idle
+        assert kwargs["when"] == 1800
+        application.mark_data_for_update_persistence.assert_not_called()
+
+    def test_not_warned_overdue_uses_floor(self):
+        _, callback, kwargs = self.restore_one(pending_entry(joined_at=NOW_TS - 9000))
+
+        assert callback is warn_idle
+        assert kwargs["when"] == 60
+
+    def test_warned_valid_warned_at(self):
+        application, callback, kwargs = self.restore_one(
+            pending_entry(warn=5, warned_at=NOW_TS - 600)
+        )
+
+        assert callback is kick_idle
+        assert kwargs["when"] == 1200
+        application.mark_data_for_update_persistence.assert_not_called()
+
+    def test_warned_overdue_uses_floor(self):
+        _, callback, kwargs = self.restore_one(
+            pending_entry(warn=5, warned_at=NOW_TS - 3600)
+        )
+
+        assert callback is kick_idle
+        assert kwargs["when"] == 60
+
+    @pytest.mark.parametrize(
+        "warned_at",
+        [_UNSET, None, "x", math.nan, NOW_TS + 301],
+        ids=["missing", "none", "str", "nan", "future"],
+    )
+    def test_warned_missing_or_invalid_warned_at(self, warned_at):
+        entry = pending_entry(warn=5, warned_at=warned_at)
+        application, callback, kwargs = self.restore_one(entry)
+
+        assert callback is kick_idle
+        assert kwargs["when"] == 1800
+        assert entry["warned_at"] == NOW_TS
+        assert entry["joined_at"] == NOW_TS - 3600
+        application.mark_data_for_update_persistence.assert_called_once_with(
+            chat_ids=CHAT_ID
+        )
+
+    def test_late_warning_kick_ignores_joined_at(self):
+        _, callback, kwargs = self.restore_one(
+            pending_entry(joined_at=NOW_TS - 9000, warn=5, warned_at=NOW_TS - 60)
+        )
+
+        assert callback is kick_idle
+        assert kwargs["when"] == 1740
+
+    @pytest.mark.parametrize(
+        "joined_at",
+        [True, "x", math.nan, math.inf, 0, -5, NOW_TS + 301, _UNSET],
+        ids=["true", "str", "nan", "inf", "zero", "negative", "future", "missing"],
+    )
+    def test_invalid_joined_at_restamped(self, joined_at):
+        entry = pending_entry(joined_at=joined_at)
+        application, callback, kwargs = self.restore_one(entry)
+
+        assert entry["joined_at"] == NOW_TS
+        assert type(entry["joined_at"]) is float
+        application.mark_data_for_update_persistence.assert_called_once_with(
+            chat_ids=CHAT_ID
+        )
+        assert callback is warn_idle
+        assert kwargs["when"] == 5400
+
+    def test_joined_at_within_skew_is_kept(self):
+        entry = pending_entry(joined_at=NOW_TS + 299)
+        application, callback, kwargs = self.restore_one(entry)
+
+        assert entry["joined_at"] == NOW_TS + 299
+        assert kwargs["when"] == 5400 + 299
+        application.mark_data_for_update_persistence.assert_not_called()
+
+    def test_invalid_entries_skipped_with_one_warning(self, mocker):
+        log = mocker.patch("onboarding.logger")
+        missing_chat_type = make_entry(joined_at=NOW_TS - 60)
+        pending = {
+            7: missing_chat_type,
+            8: pending_entry(chat_type="channel"),
+            9: "broken",
+            "7": pending_entry(),
+            10: pending_entry(generation=5),
+        }
+        snapshot = copy.deepcopy(pending)
+        application = restore_app(pending)
+
+        count = restore_onboarding_jobs(application, now=NOW_TS)
+
+        assert count == 0
+        application.job_queue.run_once.assert_not_called()
+        application.mark_data_for_update_persistence.assert_not_called()
+        assert pending == snapshot
+        log.warning.assert_called_once_with(
+            "Skipped 5 onboarding entries that cannot be restored"
+        )
+
+    def test_non_dict_containers_are_ignored(self, mocker):
+        log = mocker.patch("onboarding.logger")
+        application = restore_app()
+        application.chat_data = {CHAT_ID: {PENDING_KEY: ["x"]}, OTHER_CHAT_ID: "bad"}
+
+        assert restore_onboarding_jobs(application, now=NOW_TS) == 0
+        application.job_queue.run_once.assert_not_called()
+        log.warning.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "live_name", [f"onboarding:{CHAT_ID}:7", "7"], ids=["new_name", "legacy_name"]
+    )
+    def test_existing_live_job_is_skipped(self, live_name):
+        application = restore_app({7: pending_entry()})
+        live_job = MagicMock(chat_id=CHAT_ID)
+        application.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [live_job] if name == live_name else ()
+        )
+
+        assert restore_onboarding_jobs(application, now=NOW_TS) == 0
+        application.job_queue.run_once.assert_not_called()
+
+    def test_legacy_job_in_another_chat_does_not_block(self):
+        application = restore_app({7: pending_entry()})
+        other = MagicMock(chat_id=OTHER_CHAT_ID)
+        application.job_queue.get_jobs_by_name.side_effect = lambda name: (
+            [other] if name == "7" else ()
+        )
+
+        assert restore_onboarding_jobs(application, now=NOW_TS) == 1
+
+    @pytest.mark.parametrize(
+        "entry, callback",
+        [
+            (pending_entry(), warn_idle),
+            (pending_entry(warn=5, warned_at=NOW_TS - 600), kick_idle),
+        ],
+        ids=["warn", "kick"],
+    )
+    def test_restore_call_shape(self, entry, callback):
+        application = restore_app({7: entry})
+
+        restore_onboarding_jobs(application, now=NOW_TS)
+
+        application.job_queue.run_once.assert_called_once_with(
+            callback,
+            when=application.job_queue.run_once.call_args.kwargs["when"],
+            chat_id=CHAT_ID,
+            user_id=7,
+            data={"generation": "g1", "chat_type": "supergroup"},
+            name=onboarding_job_name(CHAT_ID, 7),
+            job_kwargs=RESTORE_JOB_KWARGS,
+        )
+        data = application.job_queue.run_once.call_args.kwargs["data"]
+        assert type(data["chat_type"]) is str
+        assert RESTORE_JOB_KWARGS == {"misfire_grace_time": None}
+
+    def test_returns_scheduled_count(self):
+        application = restore_app(
+            {7: pending_entry(), 8: pending_entry(chat_type="channel")},
+            chats={OTHER_CHAT_ID: {PENDING_KEY: {9: pending_entry(chat_type="group")}}},
+        )
+
+        assert restore_onboarding_jobs(application, now=NOW_TS) == 2
+        assert [
+            (kwargs["chat_id"], kwargs["user_id"], kwargs["data"]["chat_type"])
+            for _, kwargs in restored_calls(application)
+        ] == [(CHAT_ID, 7, "supergroup"), (OTHER_CHAT_ID, 9, "group")]
+
+    async def test_restore_onboarding_job_logs_count(self, mocker, frozen_time):
+        log = mocker.patch("onboarding.logger")
+        restore = mocker.patch("onboarding.restore_onboarding_jobs", return_value=3)
+        context = MagicMock()
+
+        await restore_onboarding_job(context)
+
+        restore.assert_called_once_with(context.application, now=JOIN_TS)
+        log.info.assert_called_once_with("Restored 3 onboarding timers")
+
+
+@contextlib.asynccontextmanager
+async def job_app(path=None, start=True):
+    builder = ApplicationBuilder().token("123:ABC").updater(None)
+    if path is not None:
+        builder = builder.persistence(JsonPersistence(path))
+    app = builder.build()
+    errors = []
+
+    async def record_error(update, context):
+        errors.append(context.error)
+
+    app.add_error_handler(record_error)
+    with (
+        patch.object(ExtBot, "initialize", new_callable=AsyncMock),
+        patch.object(ExtBot, "shutdown", new_callable=AsyncMock),
+    ):
+        await app.initialize()
+        try:
+            if start:
+                await app.job_queue.start()
+            yield app, errors
+        finally:
+            await app.job_queue.stop(wait=False)
+            await app.shutdown()
+
+
+async def wait_until(predicate, timeout=5.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        assert loop.time() < deadline, "timed out waiting for the job queue"
+        await asyncio.sleep(0.01)
+
+
+def missed_by(seconds):
+    return datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+        seconds=seconds
+    )
+
+
+@pytest.fixture
+def live_bot(mocker):
+    async def lookup(**kwargs):
+        return live(make_user(kwargs["user_id"]))
+
+    return SimpleNamespace(
+        send=mocker.patch.object(
+            ExtBot,
+            "send_message",
+            new_callable=AsyncMock,
+            return_value=MagicMock(message_id=71),
+        ),
+        delete=mocker.patch.object(ExtBot, "delete_message", new_callable=AsyncMock),
+        ban=mocker.patch.object(ExtBot, "ban_chat_member", new_callable=AsyncMock),
+        lookup=mocker.patch.object(
+            ExtBot, "get_chat_member", new_callable=AsyncMock, side_effect=lookup
+        ),
+    )
+
+
+def member_jobs(app, user_id=7):
+    return app.job_queue.get_jobs_by_name(onboarding_job_name(CHAT_ID, user_id))
+
+
+class TestRestoreWithJobQueue:
+    async def test_bootstrap_job_runs_after_slow_start(self, live_bot, mocker):
+        async with job_app(start=False) as (app, errors):
+            joined_at = time.time() - 9000
+            app.chat_data[CHAT_ID][PENDING_KEY] = {
+                7: pending_entry(joined_at=joined_at)
+            }
+            control_runs = []
+
+            async def control(context):
+                control_runs.append(context.job.name)
+
+            app.job_queue.run_once(
+                restore_onboarding_job,
+                when=1,
+                name="onboarding-restore",
+                job_kwargs=RESTORE_JOB_KWARGS,
+            )
+            app.job_queue.run_once(
+                control, when=1, name="control", job_kwargs=JOB_KWARGS
+            )
+            for job in app.job_queue.jobs():
+                job.job.modify(next_run_time=missed_by(400))
+            spy = mocker.spy(JobQueue, "run_once")
+
+            await app.job_queue.start()
+            await wait_until(lambda: member_jobs(app))
+
+            ((callback, kwargs),) = [
+                (call.args[1], call.kwargs) for call in spy.call_args_list
+            ]
+            assert callback is warn_idle
+            assert kwargs["when"] == 60
+            assert kwargs["job_kwargs"] == RESTORE_JOB_KWARGS
+            assert control_runs == []
+
+            (warn_job,) = member_jobs(app)
+            warn_job.job.modify(next_run_time=missed_by(400))
+            await wait_until(
+                lambda: any(job.callback is kick_idle for job in member_jobs(app))
+            )
+
+            live_bot.send.assert_awaited_once()
+            entry = app.chat_data[CHAT_ID][PENDING_KEY][7]
+            assert entry["warn_msg_id"] == 71
+            assert isinstance(entry["warned_at"], float)
+            assert entry["joined_at"] == joined_at
+            assert errors == []
+
+    async def test_second_restart_keeps_remaining_kick_window(
+        self, tmp_path, live_bot, frozen_time, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        warned_at = NOW_TS + 1800
+        async with job_app(path) as (app, errors):
+            app.chat_data[CHAT_ID][PENDING_KEY] = {7: pending_entry()}
+            assert restore_onboarding_jobs(app, now=NOW_TS) == 1
+            (warn_job,) = member_jobs(app)
+            assert warn_job.callback is warn_idle
+            frozen_time.time.return_value = warned_at
+
+            await warn_job.run(app)
+
+            assert errors == []
+            assert {job.callback for job in member_jobs(app)} == {warn_idle, kick_idle}
+
+        async with job_app(path) as (app, errors):
+            entry = app.chat_data[CHAT_ID][PENDING_KEY][7]
+            assert (entry["warn_msg_id"], entry["warned_at"]) == (71, warned_at)
+            spy = mocker.spy(JobQueue, "run_once")
+
+            assert restore_onboarding_jobs(app, now=warned_at + 100) == 1
+
+            assert spy.call_args.args == (app.job_queue, kick_idle)
+            assert spy.call_args.kwargs["when"] == 1700
+            assert errors == []
+
+    async def test_restored_warn_with_stale_generation_is_noop(self, live_bot):
+        async with job_app() as (app, errors):
+            entry = pending_entry()
+            app.chat_data[CHAT_ID][PENDING_KEY] = {7: entry}
+            restore_onboarding_jobs(app, now=NOW_TS)
+            (warn_job,) = member_jobs(app)
+            entry["generation"] = "g2"
+
+            await warn_job.run(app)
+
+            live_bot.send.assert_not_awaited()
+            assert [job.callback for job in app.job_queue.jobs()] == [warn_idle]
+            assert "warned_at" not in entry
+            assert errors == []
+
+    @pytest.mark.parametrize(
+        "chat_type, has_until", [("supergroup", True), ("group", False)]
+    )
+    async def test_restored_kick_passes_chat_type(self, live_bot, chat_type, has_until):
+        async with job_app() as (app, errors):
+            app.chat_data[CHAT_ID][PENDING_KEY] = {
+                7: pending_entry(
+                    chat_type=chat_type, warn=5, warned_at=NOW_TS - 600, welcome=4
+                )
+            }
+            restore_onboarding_jobs(app, now=NOW_TS)
+            (kick_job,) = member_jobs(app)
+            assert kick_job.callback is kick_idle
+
+            await kick_job.run(app)
+
+            assert errors == []
+            assert app.chat_data[CHAT_ID][PENDING_KEY] == {}
+        live_bot.ban.assert_awaited_once()
+        kwargs = live_bot.ban.await_args.kwargs
+        assert (kwargs["chat_id"], kwargs["user_id"]) == (CHAT_ID, 7)
+        assert ("until_date" in kwargs) is has_until
+
+    async def test_whois_after_restore_cancels_restored_timer(self, live_bot, replies):
+        async with job_app() as (app, errors):
+            app.chat_data[CHAT_ID][PENDING_KEY] = {
+                7: make_entry(
+                    generation="g1", joined_at=NOW_TS - 3600, chat_type="supergroup"
+                )
+            }
+            assert restore_onboarding_jobs(app, now=NOW_TS) == 1
+            context = pending_context()
+            context.chat_data = app.chat_data[CHAT_ID]
+            context.job_queue = app.job_queue
+
+            await whois_reply_command(whois_update(), context)
+
+            assert member_jobs(app) == ()
+            assert 7 not in app.chat_data[CHAT_ID][PENDING_KEY]
+            assert not any(
+                job.callback in (warn_idle, kick_idle) for job in app.job_queue.jobs()
+            )
+            assert errors == []
+        live_bot.ban.assert_not_awaited()
+        replies.html.assert_awaited_once()
 
 
 def left_update(member, chat=None):
