@@ -105,6 +105,7 @@ bot_start_time = datetime.datetime.now(datetime.timezone.utc)
 
 # Announcement update tracking key
 LAST_ANNOUNCEMENT_UPDATE_KEY = "last_announcement_update"
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 # Telegram also caps raw message text at 32768 UTF-8 bytes; PTB has no constant.
 MAX_MESSAGE_HTML_BYTES = 32768
@@ -656,14 +657,14 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         announcement_job_status = "Active" if configured_jobs else "Inactive"
         status_message += f"📌 Announcement job: {announcement_job_status}\n"
 
-    announcement_id = status_chat_data.get("announcement_id")
+    announcement_id = _announcement_id(status_chat_data)
     if announcement_id is None:
         status_message += "📌 Announcement message: Not initialized\n"
     else:
         status_message += f"📌 Announcement message: {announcement_id}\n"
 
     last_announcement_update = status_chat_data.get(LAST_ANNOUNCEMENT_UPDATE_KEY)
-    if last_announcement_update:
+    if last_announcement_update and isinstance(last_announcement_update, Mapping):
         outcome = html.escape(
             str(last_announcement_update.get("outcome", "unknown")), quote=True
         )
@@ -840,13 +841,20 @@ async def refresh_after_event_created(
             logger.error(f"Post-create cache refresh failed: {type(e).__name__}")
 
 
+def _announcement_id(data: Mapping) -> int | None:
+    value = data.get("announcement_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if value is not None:
+        logger.warning("Ignoring a malformed announcement message id")
+    return None
+
+
 async def _refresh_and_publish_announcement(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, force_refresh: bool, data: dict
 ):
     """Runs only under the chat's announcement lock (see update_announcement)."""
-    old_announcement_id = None
-    if data.get("announcement_id") is not None:
-        old_announcement_id = int(data["announcement_id"])
+    old_announcement_id = _announcement_id(data)
 
     cache = data.get("cache")
     if force_refresh or _cache_needs_refresh(cache):
@@ -983,7 +991,7 @@ def _cache_needs_refresh(cache: Cache | None) -> bool:
         return True
     try:
         return get_calendar_date(cache.last_update) != get_calendar_date()
-    except (ZoneInfoNotFoundError, ValueError, TypeError):
+    except (ZoneInfoNotFoundError, ValueError, TypeError, OverflowError):
         return True
 
 
@@ -1003,7 +1011,8 @@ def _visible_text(html_text: str) -> str:
 
 
 def _message_size(html_text: str) -> tuple[int, int]:
-    return len(_visible_text(html_text)), len(html_text.encode("utf-8"))
+    raw = html_text.encode("utf-8", errors="replace")
+    return len(_visible_text(html_text)), len(raw)
 
 
 def _fits_telegram(html_text: str) -> bool:
@@ -1014,7 +1023,8 @@ def _fits_telegram(html_text: str) -> bool:
 def format_rave_message(events: list[Event]) -> str:
     if not events:
         return upcoming_events_header + no_upcoming_events_message
-    lines = [str(event) + "\n" for event in events]
+    # A lone surrogate from stored JSON can't be encoded for Telegram.
+    lines = [_LONE_SURROGATE.sub("\ufffd", str(event)) + "\n" for event in events]
     full = upcoming_events_header + "".join(lines)
     if _fits_telegram(full):
         return full

@@ -226,6 +226,34 @@ def _assert_nothing_published(context):
 
 class TestUpdateAnnouncement:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", ["abc", True, 1.5, [111]])
+    @patch("main.update_cache", new_callable=_refreshing_update_cache)
+    @patch("main.format_rave_message")
+    async def test_update_announcement_ignores_malformed_id(
+        self, mock_format, mock_update_cache, stored
+    ):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY, update_announcement
+
+        mock_format.return_value = "<b>Upcoming events</b>"
+        new_message = MagicMock()
+        new_message.message_id = 222
+        new_message.pin = AsyncMock()
+        context = MagicMock()
+        context.chat_data = {"announcement_id": stored}
+        context.bot_data = {}
+        context.bot.edit_message_text = AsyncMock()
+        context.bot.send_message = AsyncMock(return_value=new_message)
+        context.bot.delete_message = AsyncMock()
+
+        await update_announcement(context, -1001234567890)
+
+        context.bot.edit_message_text.assert_not_called()
+        context.bot.send_message.assert_awaited_once()
+        context.bot.delete_message.assert_not_called()
+        assert context.chat_data["announcement_id"] == 222
+        assert context.chat_data[LAST_ANNOUNCEMENT_UPDATE_KEY]["outcome"] == "success"
+
+    @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=_refreshing_update_cache)
     @patch("main.format_rave_message")
     async def test_update_announcement_edits_existing_message(
@@ -950,6 +978,40 @@ class TestUpdateCache:
 
 
 class TestGetRaveMessage:
+    @pytest.mark.parametrize(
+        "instant, zone",
+        [
+            (datetime.datetime.min, "America/New_York"),
+            (datetime.datetime.max, "Asia/Tokyo"),
+        ],
+        ids=["year_1", "year_9999"],
+    )
+    def test_unconvertible_cache_time_is_stale(self, monkeypatch, instant, zone):
+        from main import _cache_needs_refresh
+
+        monkeypatch.setattr("events_calendar.CalendarConfiguration.timezone", zone)
+        cache = Cache(instant.replace(tzinfo=datetime.timezone.utc), [])
+
+        assert _cache_needs_refresh(cache) is True
+
+    @pytest.mark.asyncio
+    @patch("main.update_cache", new_callable=AsyncMock)
+    async def test_get_rave_message_refreshes_year_one_cache(
+        self, mock_update_cache, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "events_calendar.CalendarConfiguration.timezone", "America/New_York"
+        )
+        mock_update_cache.return_value = False
+        context = MagicMock()
+        year_one = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        context.chat_data = {"cache": Cache(year_one, [])}
+
+        message = await get_rave_message(context)
+
+        mock_update_cache.assert_awaited_once_with(context)
+        assert message == upcoming_events_header + no_upcoming_events_message
+
     @pytest.mark.asyncio
     @patch("main.update_cache", new_callable=AsyncMock)
     async def test_get_rave_message_with_events(self, mock_update_cache):
@@ -1219,6 +1281,24 @@ class TestFormatRaveMessage:
     def calendar_link(self):
         with patch("main.get_calendar_link", return_value=CALENDAR_LINK):
             yield
+
+    def test_lone_surrogates_are_replaced(self):
+        result = format_rave_message([_event("Party \ud800 night \udfff")])
+
+        assert "Party \ufffd night \ufffd" in result
+        result.encode("utf-8")
+
+    def test_lone_surrogates_are_replaced_when_truncating(self):
+        events = [
+            _event("\udc00" * 60 + f" {i:03d}", f"https://ra.co/events/{i}")
+            for i in range(300)
+        ]
+
+        result = format_rave_message(events)
+
+        assert "\udc00" not in result
+        assert _fits(result)
+        assert result.endswith(_footer(300 - result.count("\ufffd" * 60)))
 
     def test_no_events(self):
         assert (
@@ -1855,6 +1935,34 @@ class TestCommandHandlers:
             "Last announcement update: &lt;ok&gt; at t&amp; (&lt;b&gt;&amp;&#x27;)"
             in text
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("announcement_id", ["<b>7</b>", True, 1.5, [7]])
+    async def test_status_hides_malformed_announcement_id(self, announcement_id):
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {"announcement_id": announcement_id}
+        context.bot_data = {}
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Announcement message: Not initialized" in text
+        assert "<b>7</b>" not in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("record", ["<b>ok</b>", ["success"], 5])
+    async def test_status_ignores_malformed_last_update_record(self, record):
+        from main import LAST_ANNOUNCEMENT_UPDATE_KEY as K
+
+        update = _command_update(ChatType.PRIVATE, ADMIN_ID)
+        context = _command_context()
+        context.chat_data = {K: record}
+        context.bot_data = {}
+
+        text = await _status_text(update, context, configured_chat_id=None)
+
+        assert "Last announcement update: Not recorded" in text
+        assert "<b>ok</b>" not in text
 
 
 def _status_chat(outcome, timestamp, event_count, announcement_id):
