@@ -13,7 +13,7 @@ import pytest
 from telegram import Chat, ForumTopicCreated, Message, MessageEntity, Update, User
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import Forbidden, NetworkError, TimedOut
-from telegram.ext import ApplicationBuilder, ExtBot, JobQueue
+from telegram.ext import ApplicationBuilder, CallbackContext, ExtBot, JobQueue
 
 import onboarding
 from onboarding import (
@@ -1181,23 +1181,30 @@ class TestIdleKick:
         assert context.chat_data == {PENDING_KEY: {7: entry}, "welcome_7": 11}
         assert onboarding._active_removals == set()
 
-    async def test_kick_proceeds_once_deferrals_run_out(self):
-        context = idle_context(make_entry(welcome=11))
-        context.job.data["queue_deferrals"] = 6
+    @pytest.mark.parametrize(
+        "deferrals, warned", [(6, True), (7, False), (12, True), (50, False)]
+    )
+    async def test_long_backlog_keeps_deferring(self, mocker, deferrals, warned):
+        log = mocker.patch("onboarding.logger")
+        entry = make_entry(welcome=11)
+        context = idle_context(entry)
+        context.job.data["queue_deferrals"] = deferrals
         context.application.update_queue.empty.return_value = False
         calls = record_bot_calls(context)
 
         await kick_idle(context)
 
-        assert [name for name, _ in calls] == [
-            "lookup",
-            "ban",
-            "send",
-            "schedule",
-            "delete",
-        ]
-        assert calls[3][1]["callback"] is delete_kick_message
-        assert context.chat_data[PENDING_KEY] == {}
+        assert names(calls) == ["schedule"]
+        assert calls[0][1]["when"] == 10
+        assert calls[0][1]["data"]["queue_deferrals"] == deferrals + 1
+        assert context.chat_data[PENDING_KEY] == {7: entry}
+        if warned:
+            log.warning.assert_called_once_with(
+                f"Kick of user 7 in chat {CHAT_ID} is still waiting for "
+                f"queued updates after {deferrals} deferrals"
+            )
+        else:
+            log.warning.assert_not_called()
 
     async def test_whois_queued_behind_a_slow_update_is_not_kicked(self, replies):
         context = idle_context(make_entry(welcome=11, warn=12))
@@ -2248,6 +2255,23 @@ class TestRestoreOnboardingJobs:
         assert callback is warn_idle
         assert kwargs["when"] == 5400
 
+    def test_huge_timestamps_do_not_block_other_members(self):
+        huge = 10**400
+        joined = pending_entry(joined_at=huge)
+        warned = pending_entry(warn=5, warned_at=huge)
+        healthy = pending_entry()
+        application = restore_app({7: joined, 8: warned, 9: healthy})
+
+        assert restore_onboarding_jobs(application, now=NOW_TS) == 3
+
+        assert joined["joined_at"] == NOW_TS
+        assert warned["warned_at"] == NOW_TS
+        assert healthy["joined_at"] == NOW_TS - 3600
+        assert [
+            (kwargs["user_id"], callback, kwargs["when"])
+            for callback, kwargs in restored_calls(application)
+        ] == [(7, warn_idle, 5400), (8, kick_idle, 1800), (9, warn_idle, 1800)]
+
     def test_joined_at_within_skew_is_kept(self):
         entry = pending_entry(joined_at=NOW_TS + 299)
         application, callback, kwargs = self.restore_one(entry)
@@ -2357,6 +2381,32 @@ class TestRestoreOnboardingJobs:
 
         restore.assert_called_once_with(context.application, now=JOIN_TS)
         log.info.assert_called_once_with("Restored 3 onboarding timers")
+
+    async def test_restore_waits_until_polling_starts(self, mocker):
+        restore = mocker.patch("onboarding.restore_onboarding_jobs")
+        context = MagicMock()
+        context.application.updater.running = False
+
+        await restore_onboarding_job(context)
+
+        restore.assert_not_called()
+        context.job_queue.run_once.assert_called_once_with(
+            restore_onboarding_job,
+            when=5,
+            name=onboarding.RESTORE_JOB_NAME,
+            job_kwargs=RESTORE_JOB_KWARGS,
+        )
+        assert onboarding.RESTORE_JOB_NAME == "onboarding-restore"
+
+    async def test_restore_runs_once_polling(self, mocker):
+        restore = mocker.patch("onboarding.restore_onboarding_jobs", return_value=0)
+        context = MagicMock()
+        context.application.updater.running = True
+
+        await restore_onboarding_job(context)
+
+        restore.assert_called_once()
+        context.job_queue.run_once.assert_not_called()
 
 
 @contextlib.asynccontextmanager
@@ -2560,6 +2610,60 @@ class TestRestoreWithJobQueue:
             assert errors == []
         live_bot.ban.assert_not_awaited()
         replies.html.assert_awaited_once()
+
+
+async def stored_pending(path):
+    chats = await JsonPersistence(path).get_chat_data()
+    return chats.get(CHAT_ID, {}).get(PENDING_KEY)
+
+
+class TestImmediatePersistence:
+    async def seed(self, app, path):
+        app.chat_data[CHAT_ID][PENDING_KEY] = {
+            7: pending_entry(name="Guest", username="Guest", welcome=11)
+        }
+        app.mark_data_for_update_persistence(chat_ids=CHAT_ID)
+        await app.update_persistence()
+        assert list(await stored_pending(path)) == [7]
+
+    async def test_whois_is_saved_before_the_reply(self, tmp_path, live_bot, replies):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            update = whois_update()
+            context = CallbackContext.from_update(update, app)
+            seen = []
+
+            async def reply(text):
+                seen.append(await stored_pending(path))
+
+            replies.html.side_effect = reply
+
+            await whois_reply_command(update, context)
+
+            assert seen == [{}]
+            assert errors == []
+
+    async def test_guestlist_is_saved_before_the_reply(
+        self, tmp_path, admin, live_bot, replies
+    ):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            update = admin_command("/guestlist Guest", text_mentions=[("Guest", GUEST)])
+            context = CallbackContext.from_update(update, app)
+            seen = []
+
+            async def reply(text):
+                seen.append(await stored_pending(path))
+
+            replies.html.side_effect = reply
+
+            await guest_list_command(update, context)
+
+            assert seen == [{}]
+            assert errors == []
+            live_bot.send.assert_awaited_once()
 
 
 def left_update(member, chat=None):

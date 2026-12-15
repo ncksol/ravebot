@@ -43,6 +43,7 @@ from settings import (
 from handler_utils import is_old_command, remove_job_if_exists, should_ignore_command
 from onboarding import (  # noqa: F401
     RESTORE_JOB_KWARGS,
+    RESTORE_JOB_NAME,
     clean_up_joined_message,
     clean_up_warn_message,
     clean_up_welcome_message,
@@ -1166,7 +1167,7 @@ async def post_init(
     application.job_queue.run_once(
         restore_onboarding_job,
         when=1,
-        name="onboarding-restore",
+        name=RESTORE_JOB_NAME,
         job_kwargs=RESTORE_JOB_KWARGS,
     )
 

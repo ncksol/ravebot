@@ -29,6 +29,7 @@ from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    BasePersistence,
     CommandHandler,
     ContextTypes,
     Job,
@@ -62,11 +63,13 @@ BAN_WINDOW = datetime.timedelta(minutes=2)
 KICK_NOTICE_TTL_SECONDS = 300
 KICK_RETRY_SECONDS = 60
 KICK_QUEUE_DEFER_SECONDS = 10
-KICK_QUEUE_MAX_DEFERRALS = 6
+KICK_QUEUE_WARN_DEFERRALS = 6
 KICK_DELAY_SECONDS = 1800
 WARN_DELAY_SECONDS = 5400
 JOB_KWARGS = {"misfire_grace_time": 300}
 RESTORE_MIN_DELAY_SECONDS = 60
+RESTORE_RETRY_SECONDS = 5
+RESTORE_JOB_NAME = "onboarding-restore"
 MAX_CLOCK_SKEW_SECONDS = 300
 RESTORE_JOB_KWARGS = {"misfire_grace_time": None}
 WHOIS_PATTERN = re.compile(r"(?i)(?:^|(?<!\w))#whois(?!\w)")
@@ -174,6 +177,18 @@ def _cancel_onboarding_jobs(
     remove_job_if_exists(onboarding_job_name(chat_id, user_id), context)
     for job in _legacy_jobs(context, chat_id, user_id):
         job.schedule_removal()
+
+
+async def _persist_now(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int | None = None
+) -> None:
+    # Without this, a crash before the next periodic save would restore the
+    # member's timer and kick someone who has already been let in.
+    application = getattr(context, "application", None)
+    if not isinstance(getattr(application, "persistence", None), BasePersistence):
+        return
+    application.mark_data_for_update_persistence(chat_ids=chat_id, user_ids=user_id)
+    await application.update_persistence()
 
 
 def _pop_legacy_keys(chat_data: dict, user_id: int) -> list[int]:
@@ -541,14 +556,17 @@ def _updates_waiting(context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 def _defer_for_queued_updates(context: ContextTypes.DEFAULT_TYPE, job: Job) -> bool:
     # Updates are handled one at a time, so a #whois may be waiting behind a
-    # slow handler; give it a chance before removing anyone.
+    # slow handler or a startup backlog; nobody is removed until it drains.
     if not _updates_waiting(context):
         return False
     deferrals = job.data.get("queue_deferrals", 0)
     if not _is_int(deferrals) or deferrals < 0:
         deferrals = 0
-    if deferrals >= KICK_QUEUE_MAX_DEFERRALS:
-        return False
+    if deferrals and deferrals % KICK_QUEUE_WARN_DEFERRALS == 0:
+        logger.warning(
+            f"Kick of user {job.user_id} in chat {job.chat_id} is still waiting for "
+            f"queued updates after {deferrals} deferrals"
+        )
     context.job_queue.run_once(
         kick_idle,
         when=KICK_QUEUE_DEFER_SECONDS,
@@ -671,12 +689,14 @@ async def warn_idle(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _valid_timestamp(value, now: float) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0 < value <= now + MAX_CLOCK_SKEW_SECONDS
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        # A huge JSON integer can't become a float.
+        value = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(value) and 0 < value <= now + MAX_CLOCK_SKEW_SECONDS
 
 
 def _restorable(user_id, entry) -> bool:
@@ -690,6 +710,17 @@ def _restorable(user_id, entry) -> bool:
 
 
 async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    # The restore floor gives a startup backlog time to arrive, so it must not
+    # start counting before getUpdates does.
+    updater = getattr(context.application, "updater", None)
+    if updater is not None and not updater.running:
+        context.job_queue.run_once(
+            restore_onboarding_job,
+            when=RESTORE_RETRY_SECONDS,
+            name=RESTORE_JOB_NAME,
+            job_kwargs=RESTORE_JOB_KWARGS,
+        )
+        return
     count = restore_onboarding_jobs(context.application, now=time.time())
     logger.info(f"Restored {count} onboarding timers")
 
@@ -834,6 +865,7 @@ async def whois_reply_command(
     _cancel_onboarding_jobs(context, chat_id, user.id)
     _pop_legacy_keys(context.chat_data, user.id)
     context.user_data.pop("new_member", None)
+    await _persist_now(context, chat_id, user.id)
 
     mention = get_mention(user.id, get_name(user.first_name, user.last_name))
     try:
@@ -904,6 +936,7 @@ async def guest_list_command(
     entry = pending.pop(user_id, None)
     _cancel_onboarding_jobs(context, chat_id, user_id)
     ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=False)
+    await _persist_now(context, chat_id)
     stored = entry.get("name") if isinstance(entry, dict) else None
     mention = get_mention(user_id, stored or target.name or None)
 
