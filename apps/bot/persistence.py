@@ -5,6 +5,7 @@ payloads, so conversations and callback data are not stored.
 """
 
 import asyncio
+import contextlib
 import datetime
 import json
 import logging
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import tempfile
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from telegram.ext import BasePersistence, PersistenceInput
@@ -53,8 +55,92 @@ class PersistenceLoadError(RuntimeError):
     """
 
 
+class _NonFiniteError(ValueError):
+    pass
+
+
+class _Rejected(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _reject_constant(name: str) -> float:
+    raise _NonFiniteError("non-finite number")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise _NonFiniteError("non-finite number")
+    return value
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _corrupt_suffix() -> str:
+    return f"{_utcnow():%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
+
+
 def _empty_tree() -> dict[str, dict[str, Any]]:
     return {section: {} for section in _SECTIONS}
+
+
+def _remove_stale_temps(directory: str, name: str) -> None:
+    pattern = re.compile(rf"\.{re.escape(name)}\.[a-z0-9_]+\.tmp")
+    try:
+        entries = os.listdir(directory)
+    except OSError as exc:
+        logger.warning(f"Could not list the state directory: {type(exc).__name__}")
+        return
+    removed = 0
+    for entry in entries:
+        if not pattern.fullmatch(entry):
+            continue
+        try:
+            os.unlink(os.path.join(directory, entry))
+        except OSError as exc:
+            logger.warning(f"Could not remove a stale temp file: {type(exc).__name__}")
+            continue
+        removed += 1
+    if removed:
+        logger.info(f"Removed {removed} stale temp file(s)")
+
+
+def _parse_document(data: bytes) -> dict[str, Any]:
+    """Parse and validate the envelope; raise _Rejected to quarantine."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _Rejected("utf8") from None
+    try:
+        document = json.loads(
+            text, parse_constant=_reject_constant, parse_float=_finite_float
+        )
+    except _NonFiniteError:
+        raise _Rejected("nan") from None
+    except RecursionError:
+        raise _Rejected("depth") from None
+    except ValueError:
+        raise _Rejected("json") from None
+    if not isinstance(document, dict):
+        raise _Rejected("schema")
+    version = document.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise _Rejected("schema")
+    if version > SCHEMA_VERSION:
+        raise PersistenceLoadError(
+            f"state schema {version} is newer than supported {SCHEMA_VERSION}"
+        )
+    for section in _SECTIONS:
+        if section not in document:
+            logger.warning(f"State file has no {section}; starting it empty")
+            document[section] = {}
+        elif not isinstance(document[section], dict):
+            raise _Rejected("schema")
+    return document
 
 
 def _read_bytes(path: str) -> bytes:
@@ -412,18 +498,81 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             self._loaded = True
 
     def _load_sync(self) -> None:
+        directory, name = os.path.split(self.filepath)
+        if self._require_mount and not os.path.ismount(directory):
+            raise PersistenceLoadError("state directory is not a mount point")
+        if not os.path.isdir(directory):
+            raise PersistenceLoadError("state directory missing")
+        _remove_stale_temps(directory, name)
+        self._last_payload = None
         try:
             data = _read_bytes(self.filepath)
         except FileNotFoundError:
             logger.info("No state file; starting empty")
             self._tree = _empty_tree()
             return
-        document = json.loads(data.decode("utf-8"))
+        except OSError as exc:
+            raise PersistenceLoadError(
+                f"state file unreadable: {type(exc).__name__}"
+            ) from exc
+        try:
+            document = _parse_document(data)
+        except _Rejected as rejected:
+            self._quarantine(rejected.reason)
+            return
         self._decode_dropped = False
-        self._tree = {
-            section: self._decode(document.get(section, {}), (section,), 1)
+        tree = {
+            section: self._decode(document[section], (section,), 1)
             for section in _SECTIONS
         }
+        for key in document:
+            if key != "schema_version" and key not in _SECTIONS:
+                self._decode_dropped = True
+                shown = key if _PLAIN_KEY.fullmatch(key) else "<key>"
+                logger.warning(f"Dropped unknown top-level key: {shown}")
+        if self._decode_dropped:
+            self._keep_copy(data)
+            self._version += 1
+        self._tree = tree
+
+    def _keep_copy(self, data: bytes) -> None:
+        target = f"{self.filepath}.corrupt.{_corrupt_suffix()}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(target, flags, 0o600)
+        except OSError as exc:
+            raise PersistenceLoadError(
+                f"could not copy the state file: {type(exc).__name__}"
+            ) from exc
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(target)
+            raise PersistenceLoadError(
+                f"could not copy the state file: {type(exc).__name__}"
+            ) from exc
+        logger.warning(
+            "State file had invalid entries; the original is kept as "
+            f"{os.path.basename(target)}"
+        )
+
+    def _quarantine(self, reason: str) -> None:
+        target = f"{self.filepath}.corrupt.{_corrupt_suffix()}"
+        try:
+            os.replace(self.filepath, target)
+        except OSError as exc:
+            raise PersistenceLoadError(
+                f"state file could not be quarantined: {type(exc).__name__}"
+            ) from exc
+        logger.error(
+            f"State file quarantined as {os.path.basename(target)} ({reason}); "
+            "starting empty"
+        )
+        self._tree = _empty_tree()
 
     def _envelope(self) -> dict[str, Any]:
         return {"schema_version": SCHEMA_VERSION, **self._tree}

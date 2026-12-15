@@ -4,6 +4,7 @@ import datetime
 import enum
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ from telegram.ext import ApplicationBuilder, CallbackContext, ExtBot
 
 import persistence
 from models import Cache, Event
-from persistence import JsonPersistence
+from persistence import JsonPersistence, PersistenceLoadError
 
 BOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHAT = -100123
@@ -197,7 +198,13 @@ class TestRoundTrip:
         assert chats == {5: {"pending_onboarding": {}, "plain": {"123": 1}}}
         assert (await reader.get_bot_data()) == {"update_timers": {}}
         assert (await reader.get_user_data()) == {}
-        assert logger.warning.call_count == 4 * len(bad)
+        dropped = [
+            call
+            for call in logger.warning.call_args_list
+            if call.args[0].startswith("Dropped non-canonical key")
+        ]
+        assert len(dropped) == 4 * len(bad)
+        assert len(_corrupt_files(tmp_path)) == 1
         text = _logged(logger.warning)
         assert "1_0" not in text and "+1" not in text
 
@@ -542,3 +549,256 @@ class TestMethods:
             text=True,
         )
         assert result.returncode == 0, result.stderr
+
+
+CORRUPT_NAME = r"bot_state\.json\.corrupt\.\d{8}T\d{6}Z-[0-9a-f]{8}"
+VALID = b'{"schema_version":1,"bot_data":{"k":1},"chat_data":{},"user_data":{}}'
+SECTIONS = ',"bot_data":{},"chat_data":{},"user_data":{}}'
+
+
+def _corrupt_files(directory) -> list:
+    return sorted(p for p in directory.iterdir() if re.fullmatch(CORRUPT_NAME, p.name))
+
+
+class TestLoadPolicy:
+    async def test_missing_directory_is_fatal(self, tmp_path):
+        path = tmp_path / "state" / "bot_state.json"
+        store = JsonPersistence(path)
+
+        with pytest.raises(PersistenceLoadError, match="^state directory missing$"):
+            await store.get_bot_data()
+
+        assert not store._loaded
+        path.parent.mkdir()
+        assert await store.get_bot_data() == {}
+
+    async def test_require_mount_not_mounted_is_fatal(self, tmp_path, mocker):
+        ismount = mocker.patch.object(
+            persistence.os.path, "ismount", return_value=False
+        )
+        store = JsonPersistence(tmp_path / "bot_state.json", require_mount=True)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state directory is not a mount point$"
+        ):
+            await store.get_chat_data()
+
+        ismount.assert_called_once_with(str(tmp_path))
+        assert os.listdir(tmp_path) == []
+
+    async def test_require_mount_mounted_loads(self, tmp_path, mocker):
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+
+        store = JsonPersistence(path, require_mount=True)
+
+        assert await store.get_bot_data() == {"k": 1}
+
+    @pytest.mark.parametrize("failure", ["permission", "isdir", "oserror"])
+    async def test_unreadable_file_is_fatal(self, tmp_path, mocker, failure):
+        path = tmp_path / "bot_state.json"
+        if failure == "isdir":
+            path.mkdir()
+        else:
+            path.write_bytes(VALID)
+            error = PermissionError() if failure == "permission" else OSError(5, "x")
+            mocker.patch.object(persistence, "_read_bytes", side_effect=error)
+        before = sorted(os.listdir(tmp_path))
+
+        with pytest.raises(PersistenceLoadError):
+            await JsonPersistence(path).get_bot_data()
+
+        assert sorted(os.listdir(tmp_path)) == before
+
+    @pytest.mark.parametrize(
+        ("data", "reason"),
+        [
+            (b"\xff\xfe{", "utf8"),
+            (b"{", "json"),
+            (b"", "json"),
+            (b"[]", "schema"),
+            (b'{"bot_data":{},"chat_data":{},"user_data":{}}', "schema"),
+            (b'{"schema_version":"1"' + SECTIONS.encode(), "schema"),
+            (b'{"schema_version":true' + SECTIONS.encode(), "schema"),
+            (b'{"schema_version":0' + SECTIONS.encode(), "schema"),
+            (
+                b'{"schema_version":1,"bot_data":{},"chat_data":[],"user_data":{}}',
+                "schema",
+            ),
+            (b'{"schema_version":1,"bot_data":{"x":NaN}}', "nan"),
+            (b'{"schema_version":1,"bot_data":{"x":Infinity}}', "nan"),
+            (b'{"schema_version":1,"bot_data":{"x":-Infinity}}', "nan"),
+            (b'{"schema_version":1,"bot_data":{"x":1e400}}', "nan"),
+            (b"[" * 100_000 + b"]" * 100_000, "depth"),
+        ],
+        ids=[
+            "invalid_utf8",
+            "invalid_json",
+            "empty",
+            "top_level_list",
+            "schema_missing",
+            "schema_str",
+            "schema_bool",
+            "schema_zero",
+            "section_list",
+            "nan",
+            "infinity",
+            "neg_infinity",
+            "huge_float",
+            "deep_nesting",
+        ],
+    )
+    async def test_corrupt_file_is_quarantined(self, tmp_path, mocker, data, reason):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(data)
+        logger = mocker.patch.object(persistence, "logger")
+        store = JsonPersistence(path)
+
+        assert await store.get_bot_data() == {}
+        assert await store.get_chat_data() == {}
+        assert await store.get_user_data() == {}
+
+        quarantined = _corrupt_files(tmp_path)
+        assert len(quarantined) == 1
+        assert quarantined[0].read_bytes() == data
+        assert not path.exists()
+        logger.error.assert_called_once()
+        message = logger.error.call_args.args[0]
+        assert quarantined[0].name in message and f"({reason})" in message
+        if data:
+            assert data.decode("latin-1") not in message
+
+    async def test_quarantine_names_are_unique(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        fixed = datetime.datetime(2026, 12, 14, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        mocker.patch.object(persistence, "_utcnow", return_value=fixed)
+
+        for _ in range(2):
+            path.write_bytes(b"{")
+            assert await JsonPersistence(path).get_bot_data() == {}
+
+        names = [p.name for p in _corrupt_files(tmp_path)]
+        assert len(names) == 2
+        assert all(
+            n.startswith("bot_state.json.corrupt.20261214T000000Z-") for n in names
+        )
+
+    async def test_quarantine_rename_failure_is_fatal(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(b"{")
+        mocker.patch.object(persistence.os, "replace", side_effect=OSError(13, "x"))
+
+        with pytest.raises(PersistenceLoadError):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.read_bytes() == b"{"
+        assert _corrupt_files(tmp_path) == []
+
+    async def test_newer_schema_is_fatal_and_untouched(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        data = b'{"schema_version":2' + SECTIONS.encode()
+        path.write_bytes(data)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state schema 2 is newer than supported 1$"
+        ):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.read_bytes() == data
+        assert _corrupt_files(tmp_path) == []
+
+    @pytest.mark.parametrize(
+        ("sections", "cleaned", "where", "type_name"),
+        [
+            (
+                {"bot_data": {"update_timers": [], "keep": 1}},
+                {"bot_data": {"keep": 1}},
+                "bot_data/update_timers",
+                "list",
+            ),
+            (
+                {"chat_data": {"5": {"pending_onboarding": "x", "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/5/pending_onboarding",
+                "str",
+            ),
+            (
+                {"chat_data": {"5": {"known_members": {"alice": 3, "bob": {}}}}},
+                {"chat_data": {"5": {"known_members": {"bob": {}}}}},
+                "chat_data/5/known_members/<key>",
+                "int",
+            ),
+            (
+                {"chat_data": {"5": {"cache": {"events": {}}, "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/5/cache",
+                "dict",
+            ),
+            (
+                {"chat_data": {"5": {"cache": [], "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/5/cache",
+                "list",
+            ),
+        ],
+        ids=[
+            "update_timers_list",
+            "pending_string",
+            "known_member_int",
+            "events_object",
+            "cache_list",
+        ],
+    )
+    async def test_wrong_container_types_degrade(
+        self, tmp_path, mocker, sections, cleaned, where, type_name
+    ):
+        path = tmp_path / "bot_state.json"
+        data = json.dumps(_envelope(**sections)).encode("ascii")
+        path.write_bytes(data)
+        logger = mocker.patch.object(persistence, "logger")
+        store = JsonPersistence(path)
+
+        await store.get_bot_data()
+
+        messages = [call.args[0] for call in logger.warning.call_args_list]
+        dropped = [m for m in messages if m.startswith("Dropped")]
+        assert len(dropped) == 1
+        assert where in dropped[0] and dropped[0].endswith(f": {type_name}")
+        copies = _corrupt_files(tmp_path)
+        assert len(copies) == 1 and copies[0].read_bytes() == data
+        assert any(copies[0].name in m for m in messages)
+        assert path.read_bytes() == data
+        await store.flush()
+        assert _read_state(path) == _envelope(**cleaned)
+
+    async def test_decode_drop_copy_failure_is_fatal(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        data = json.dumps(_envelope(bot_data={"update_timers": []})).encode("ascii")
+        path.write_bytes(data)
+        mocker.patch.object(persistence.os, "open", side_effect=OSError(28, "x"))
+
+        with pytest.raises(PersistenceLoadError):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.read_bytes() == data
+        assert _corrupt_files(tmp_path) == []
+
+    async def test_stale_temp_cleanup(self, tmp_path, mocker):
+        stale = tmp_path / ".bot_state.json.ab_c9.tmp"
+        kept = [
+            "bot_state.json.corrupt.20261214T000000Z-0123abcd",
+            "other.tmp",
+            ".bot_state.json.x.y.tmp",
+        ]
+        for name in [stale.name, *kept]:
+            (tmp_path / name).write_bytes(b"x")
+        logger = mocker.patch.object(persistence, "logger")
+
+        assert await JsonPersistence(tmp_path / "bot_state.json").get_bot_data() == {}
+
+        assert sorted(os.listdir(tmp_path)) == sorted(kept)
+        assert any(
+            "1" in str(call.args[0]) and "temp" in str(call.args[0])
+            for call in logger.info.call_args_list
+        )
