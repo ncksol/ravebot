@@ -1,29 +1,31 @@
 FROM python:3.11-slim
 
-# Create non-root user
-RUN groupadd -r appuser && useradd -r -g appuser appuser
+ENV PYTHONUNBUFFERED=1 \
+    HEALTHCHECK_FILE=/tmp/ravebot-heartbeat
+
+# Non-root user with a fixed UID/GID matching the Azure Files mountOptions (uid=10001,gid=10001)
+RUN groupadd --gid 10001 appuser \
+ && useradd --uid 10001 --gid 10001 --no-log-init --create-home --home-dir /home/appuser appuser
 
 WORKDIR /home/appuser/app
 
-# Copy requirements first for better layer caching
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
 COPY . .
 
-# Bake version into the image
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
 
-# Change ownership to non-root user
-RUN chown -R appuser:appuser /home/appuser/app
+RUN mkdir -p /home/appuser/data \
+ && chown -R appuser:appuser /home/appuser/app /home/appuser/data \
+ && chmod 0700 /home/appuser/data
 
-# Switch to non-root user
 USER appuser
 
-# Add health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-  CMD python -c "import main, settings, models; print('Health check passed')" || exit 1
+# Liveness heartbeat written by the bot. Azure Container Apps does not run Docker
+# HEALTHCHECKs; this is for docker run / compose and local diagnostics.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python", "healthcheck.py"]
 
 CMD ["python", "main.py"]

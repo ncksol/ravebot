@@ -29,6 +29,11 @@ ENV/
 .coverage
 htmlcov/
 
+# Tests and dev tooling
+tests/
+pytest.ini
+requirements-dev.txt
+
 # Documentation
 *.md
 docs/
@@ -36,8 +41,10 @@ docs/
 # CI/CD
 .github/
 
-# Fly.io
-fly.toml
+# Local state
+bot_data*
+bot_state.json*
+.bot_state.json.*
 
 # Environment variables
 .env
