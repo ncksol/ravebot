@@ -318,15 +318,10 @@ class TestEncoding:
         assert type(bot["kind"]) is str and type(bot["level"]) is int
         assert logger.warning.call_count == 5
         text = _logged(logger.warning)
-        for name, type_name in [
-            ("t", "tuple"),
-            ("s", "set"),
-            ("d", "datetime"),
-            ("o", "object"),
-            ("n", "float"),
-        ]:
-            assert f"bot_data/{name}" in text and type_name in text
-        for leaked in ("(1, 2)", "{3, 4}", "2026", "nan", "object at"):
+        assert text.count("bot_data/<unknown_key>") == 5
+        for type_name in ("tuple", "set", "datetime", "object", "float"):
+            assert type_name in text
+        for leaked in ("bot_data/t", "bot_data/o", "(1, 2)", "{3, 4}", "2026", "nan"):
             assert leaked not in text
 
     async def test_depth_limit(self, tmp_path, mocker):
@@ -369,7 +364,8 @@ class TestEncoding:
         assert document["bot_data"] == {"k": 1}
         logger.error.assert_called_once()
         message = _logged(logger.error)
-        assert "chat_data/5" in message and "TypeError" in message
+        assert "chat_data/<id>:" in message and "TypeError" in message
+        assert "5" not in message
 
         await writer.update_bot_data({"k": 2})
         assert _read_state(path)["bot_data"] == {"k": 2}
@@ -515,6 +511,93 @@ class TestMethods:
         assert len(payloads) == 2
         assert _read_state(path)["chat_data"]["1"] == {"v": 3}
 
+    async def test_cancelled_write_cannot_overwrite_a_newer_one(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        started, release, finished = (threading.Event() for _ in range(3))
+        written = []
+        real_write = store._write_atomic
+
+        def gated(payload):
+            value = json.loads(payload)["bot_data"]["k"]
+            if value == 1:
+                started.set()
+                assert release.wait(5)
+            real_write(payload)
+            written.append(value)
+            if value == 1:
+                finished.set()
+
+        store._write_atomic = gated
+        first = asyncio.create_task(store.update_bot_data({"k": 1}))
+        assert await asyncio.to_thread(started.wait, 5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.create_task(store.update_bot_data({"k": 2}))
+        await asyncio.sleep(0.1)
+        release.set()
+        await second
+        assert await asyncio.to_thread(finished.wait, 5)
+
+        assert written == [1, 2]
+        assert _read_state(path)["bot_data"] == {"k": 2}
+        await store.flush()
+        assert store._written_version == store._version
+        assert store.last_commit_failed is False
+        assert _read_state(path)["bot_data"] == {"k": 2}
+
+    async def test_cancelled_write_failure_is_settled(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        started, release = threading.Event(), threading.Event()
+        real_write = store._write_atomic
+        calls = []
+
+        def gated(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(5)
+                raise OSError(5, "x")
+            real_write(payload)
+
+        store._write_atomic = gated
+        logger = mocker.patch.object(persistence, "logger")
+        first = asyncio.create_task(store.update_bot_data({"k": 1}))
+        assert await asyncio.to_thread(started.wait, 5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+
+        await store.flush()
+
+        logger.error.assert_any_call("State write failed: OSError")
+        assert len(calls) == 2
+        assert _read_state(path)["bot_data"] == {"k": 1}
+        assert store.last_commit_failed is False
+
+    async def test_bool_and_non_int_ids_are_ignored(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = JsonPersistence(path)
+        await store.update_chat_data(1, {"a": 1})
+        await store.update_user_data(1, {"b": 1})
+        logger = mocker.patch.object(persistence, "logger")
+        version = store._version
+
+        await store.update_chat_data(True, {"x": 1})
+        await store.update_user_data("1", {"x": 1})
+        await store.drop_chat_data(True)
+        await store.drop_user_data(1.0)
+
+        assert store._version == version
+        document = _read_state(path)
+        assert document["chat_data"] == {"1": {"a": 1}}
+        assert document["user_data"] == {"1": {"b": 1}}
+        assert logger.warning.call_count == 4
+        assert "bool" in _logged(logger.warning)
+
     async def test_missing_file_starts_empty(self, tmp_path, mocker):
         path = tmp_path / "bot_state.json"
         logger = mocker.patch.object(persistence, "logger")
@@ -532,8 +615,22 @@ class TestMethods:
 
         store = JsonPersistence("bot_state.json")
 
-        assert store.filepath == os.path.join(str(tmp_path), "bot_state.json")
+        expected = os.path.join(os.path.realpath(tmp_path), "bot_state.json")
+        assert store.filepath == expected
         assert store.last_commit_failed is False
+
+    def test_filepath_resolves_a_symlinked_directory(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available")
+
+        store = JsonPersistence(link / "sub" / ".." / "bot_state.json")
+
+        assert store.filepath == os.path.join(os.path.realpath(real), "bot_state.json")
 
     def test_persistence_imports_without_settings(self):
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH") if k in os.environ}
@@ -685,16 +782,133 @@ class TestLoadPolicy:
             n.startswith("bot_state.json.corrupt.20261214T000000Z-") for n in names
         )
 
-    async def test_quarantine_rename_failure_is_fatal(self, tmp_path, mocker):
+    @pytest.mark.parametrize("stage", ["copy", "unlink"])
+    async def test_quarantine_failure_is_fatal(self, tmp_path, mocker, stage):
         path = tmp_path / "bot_state.json"
         path.write_bytes(b"{")
-        mocker.patch.object(persistence.os, "replace", side_effect=OSError(13, "x"))
+        store = JsonPersistence(path)
+        if stage == "copy":
+            mocker.patch.object(persistence.os, "open", side_effect=OSError(13, "x"))
+        else:
+            real_unlink = os.unlink
+
+            def unlink(target, *args, **kwargs):
+                if os.fspath(target) == store.filepath:
+                    raise OSError(13, "x")
+                real_unlink(target, *args, **kwargs)
+
+            mocker.patch.object(persistence.os, "unlink", side_effect=unlink)
+
+        with pytest.raises(PersistenceLoadError):
+            await store.get_bot_data()
+
+        mocker.stopall()
+        assert path.read_bytes() == b"{"
+        assert _corrupt_files(tmp_path) == []
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+    async def test_quarantine_copy_is_private(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(b"{")
+        os.chmod(path, 0o644)
+
+        assert await JsonPersistence(path).get_bot_data() == {}
+
+        quarantined = _corrupt_files(tmp_path)
+        assert len(quarantined) == 1 and quarantined[0].read_bytes() == b"{"
+        assert quarantined[0].stat().st_mode & 0o777 == 0o600
+        assert not path.exists()
+
+    async def test_quarantine_refuses_symlink(self, tmp_path):
+        target = tmp_path / "elsewhere.json"
+        target.write_bytes(b"{")
+        path = tmp_path / "bot_state.json"
+        try:
+            os.symlink(target, path)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available")
 
         with pytest.raises(PersistenceLoadError):
             await JsonPersistence(path).get_bot_data()
 
-        assert path.read_bytes() == b"{"
+        assert path.is_symlink() and target.read_bytes() == b"{"
         assert _corrupt_files(tmp_path) == []
+
+    async def test_oversize_file_is_fatal_and_untouched(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID + b" ")
+        mocker.patch.object(persistence, "MAX_STATE_FILE_BYTES", len(VALID))
+        before = sorted(os.listdir(tmp_path))
+
+        with pytest.raises(PersistenceLoadError, match="larger than"):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.read_bytes() == VALID + b" "
+        assert sorted(os.listdir(tmp_path)) == before
+        path.write_bytes(VALID)
+        assert await JsonPersistence(path).get_bot_data() == {"k": 1}
+
+    async def test_loaded_state_logs_counts(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        _write_state(
+            path,
+            _envelope(
+                bot_data={"a": 1, "b": 2},
+                chat_data={"5": {"x": 1}},
+                user_data={"7": {"y": 1}, "8": {"z": 1}},
+            ),
+        )
+        logger = mocker.patch.object(persistence, "logger")
+
+        await JsonPersistence(path).get_bot_data()
+
+        logger.info.assert_any_call(
+            "Loaded bot state (bot_data_keys=2, chats=1, users=2)"
+        )
+
+    async def test_unknown_top_level_key_is_not_logged(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        data = json.dumps(_envelope(secret_name=1)).encode("ascii")
+        path.write_bytes(data)
+        logger = mocker.patch.object(persistence, "logger")
+
+        await JsonPersistence(path).get_bot_data()
+
+        assert "secret_name" not in _logged(logger.warning)
+        assert "<unknown_key>" in _logged(logger.warning)
+        assert [p.read_bytes() for p in _corrupt_files(tmp_path)] == [data]
+
+    @pytest.mark.parametrize(
+        "cache",
+        [
+            {"last_update": None, "events": [], "extra": 1},
+            {"last_update": None, "events": [{"event_id": "1", "secret": "x"}]},
+            {"last_update": None, "events": [{"event_id": "1", "title": 5}]},
+            {"last_update": 5, "events": []},
+            {"last_update": "nope", "events": []},
+        ],
+        ids=["cache_key", "event_key", "event_field", "update_type", "update_text"],
+    )
+    async def test_lossy_cache_decode_keeps_a_copy(self, tmp_path, mocker, cache):
+        path = tmp_path / "bot_state.json"
+        data = json.dumps(_envelope(chat_data={"5": {"cache": cache}})).encode()
+        path.write_bytes(data)
+        logger = mocker.patch.object(persistence, "logger")
+        store = JsonPersistence(path)
+
+        loaded = (await store.get_chat_data())[5]["cache"]
+
+        assert isinstance(loaded, Cache)
+        copies = _corrupt_files(tmp_path)
+        assert [p.read_bytes() for p in copies] == [data]
+        text = _logged(logger.warning)
+        assert "Dropped invalid cache fields at chat_data/<id>/cache" in text
+        assert "secret" not in text and "nope" not in text
+        assert path.read_bytes() == data
+        await store.flush()
+        stored = _read_state(path)["chat_data"]["5"]["cache"]
+        assert set(stored) == {"last_update", "events"}
+        assert all(list(event) == list(EVENT_FIELDS) for event in stored["events"])
 
     async def test_newer_schema_is_fatal_and_untouched(self, tmp_path):
         path = tmp_path / "bot_state.json"
@@ -721,26 +935,50 @@ class TestLoadPolicy:
             (
                 {"chat_data": {"5": {"pending_onboarding": "x", "keep": 1}}},
                 {"chat_data": {"5": {"keep": 1}}},
-                "chat_data/5/pending_onboarding",
+                "chat_data/<id>/pending_onboarding",
                 "str",
             ),
             (
                 {"chat_data": {"5": {"known_members": {"alice": 3, "bob": {}}}}},
                 {"chat_data": {"5": {"known_members": {"bob": {}}}}},
-                "chat_data/5/known_members/<key>",
+                "chat_data/<id>/known_members/<key>",
                 "int",
             ),
             (
                 {"chat_data": {"5": {"cache": {"events": {}}, "keep": 1}}},
                 {"chat_data": {"5": {"keep": 1}}},
-                "chat_data/5/cache",
+                "chat_data/<id>/cache",
                 "dict",
             ),
             (
                 {"chat_data": {"5": {"cache": [], "keep": 1}}},
                 {"chat_data": {"5": {"keep": 1}}},
-                "chat_data/5/cache",
+                "chat_data/<id>/cache",
                 "list",
+            ),
+            (
+                {"bot_data": {"update_timers": {"5": "false", "6": True}}},
+                {"bot_data": {"update_timers": {"6": True}}},
+                "bot_data/update_timers/<id>",
+                "str",
+            ),
+            (
+                {"chat_data": {"5": {"announcement_id": "9", "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/<id>/announcement_id",
+                "str",
+            ),
+            (
+                {"chat_data": {"5": {"announcement_id": True, "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/<id>/announcement_id",
+                "bool",
+            ),
+            (
+                {"chat_data": {"5": {"last_announcement_update": "x", "keep": 1}}},
+                {"chat_data": {"5": {"keep": 1}}},
+                "chat_data/<id>/last_announcement_update",
+                "str",
             ),
         ],
         ids=[
@@ -749,6 +987,10 @@ class TestLoadPolicy:
             "known_member_int",
             "events_object",
             "cache_list",
+            "timer_string",
+            "announcement_id_string",
+            "announcement_id_bool",
+            "last_update_string",
         ],
     )
     async def test_wrong_container_types_degrade(
@@ -971,31 +1213,101 @@ class TestCommit:
         assert _temps(tmp_path) == []
         assert path.read_bytes() == VALID
 
+    async def test_write_requires_the_mount(self, tmp_path, mocker):
+        ismount = mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+        store = JsonPersistence(path, require_mount=True)
+        await store.get_bot_data()
+        ismount.return_value = False
+        logger = mocker.patch.object(persistence, "logger")
+
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": 2})
+
+        assert path.read_bytes() == VALID and _temps(tmp_path) == []
+        assert store.last_commit_failed is True
+        logger.error.assert_called_once_with("State write failed: StateNotMountedError")
+        ismount.return_value = True
+        await store.flush()
+        assert _read_state(path)["bot_data"] == {"k": 2}
+
+    async def test_oversize_state_is_not_written(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        before = path.read_bytes()
+        mocker.patch.object(persistence, "MAX_STATE_FILE_BYTES", len(before))
+
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": "x" * 10})
+
+        assert path.read_bytes() == before
+        assert store.last_commit_failed is True
+
+    async def test_failed_write_forgets_the_last_payload(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": "A"})
+        real_write = store._write_atomic
+
+        def partial(payload):
+            real_write(payload)
+            raise OSError(5, "x")
+
+        store._write_atomic = partial
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": "B"})
+        assert _read_state(path)["bot_data"] == {"k": "B"}
+        store._write_atomic = real_write
+
+        await store.update_bot_data({"k": "A"})
+        await store.flush()
+
+        assert _read_state(path)["bot_data"] == {"k": "A"}
+        assert store.last_commit_failed is False
+
     @pytest.mark.skipif(os.name == "nt", reason="directory fsync is POSIX only")
-    async def test_directory_fsync_failure_is_logged_not_raised(self, tmp_path, mocker):
+    @pytest.mark.parametrize("stage", ["fsync", "close"])
+    async def test_directory_fsync_failure_is_logged_not_raised(
+        self, tmp_path, mocker, stage
+    ):
         path = tmp_path / "bot_state.json"
         store = await _loaded_store(path)
-        real_fsync = os.fsync
-        synced = []
+        directory = os.path.dirname(store.filepath)
+        real_open, real_fsync, real_close = os.open, os.fsync, os.close
+        directory_fds, closed = [], []
+
+        def open_(target, *args, **kwargs):
+            fd = real_open(target, *args, **kwargs)
+            if os.fspath(target) == directory:
+                directory_fds.append(fd)
+            return fd
 
         def fsync(fd):
-            synced.append(fd)
-            if len(synced) == 2:
+            if stage == "fsync" and fd in directory_fds:
                 raise OSError(5, "x")
             real_fsync(fd)
 
+        def close(fd):
+            real_close(fd)
+            if fd in directory_fds:
+                closed.append(fd)
+                if stage == "close":
+                    raise OSError(5, "x")
+
+        mocker.patch.object(persistence.os, "open", side_effect=open_)
         mocker.patch.object(persistence.os, "fsync", side_effect=fsync)
-        close = mocker.spy(persistence.os, "close")
+        mocker.patch.object(persistence.os, "close", side_effect=close)
         logger = mocker.patch.object(persistence, "logger")
 
         await store.update_bot_data({"k": 1})
 
+        mocker.stopall()
         assert _read_state(path)["bot_data"] == {"k": 1}
         assert store.last_commit_failed is False
+        logger.error.assert_not_called()
         logger.warning.assert_called_once()
         assert "OSError" in logger.warning.call_args.args[0]
-        assert len(synced) == 2
-        close.assert_any_call(synced[1])
+        assert len(directory_fds) == 1 and closed == directory_fds
 
     async def test_directory_fsync_skipped_on_windows(self, tmp_path, mocker):
         path = tmp_path / "bot_state.json"

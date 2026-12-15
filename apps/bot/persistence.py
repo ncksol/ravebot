@@ -13,7 +13,9 @@ import logging
 import math
 import os
 import re
+import stat
 import tempfile
+import threading
 import time
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -29,6 +31,7 @@ logger = logging.getLogger("utils.persistence")
 
 SCHEMA_VERSION = 1
 MAX_DEPTH = 32
+MAX_STATE_FILE_BYTES = 32 * 1024 * 1024
 
 _RETRY_BACKOFF_SECONDS = 5
 _REPLACE_ATTEMPTS = 5
@@ -45,11 +48,44 @@ _EVENT_FIELDS = (
     "url",
     "description",
 )
+_CACHE_FIELDS = frozenset({"last_update", "events"})
 _OBJECT_MAPS = frozenset(
     {"pending_onboarding", "known_members", "pending_duplicate_events"}
 )
 _FREE_FORM_MAPS = frozenset({"known_members", "pending_duplicate_events"})
-_PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]*")
+# Key names that may appear in logs. Anything else is shown as <unknown_key>.
+_LABELS = frozenset(
+    {
+        "update_timers",
+        "cache",
+        "announcement_id",
+        "last_announcement_update",
+        "pending_onboarding",
+        "known_members",
+        "pending_duplicate_events",
+        "last_update",
+        "events",
+        *_EVENT_FIELDS,
+        "timestamp",
+        "outcome",
+        "reason",
+        "generation",
+        "name",
+        "username",
+        "welcome_msg_id",
+        "warn_msg_id",
+        "joined_msg_id",
+        "joined_at",
+        "chat_type",
+        "warned_at",
+        "user_id",
+        "owner_user_id",
+        "message_id",
+        "created_at",
+        "event",
+        "new_member",
+    }
+)
 _STALE_UPDATE = datetime.datetime(1970, 1, 1)
 
 
@@ -58,6 +94,14 @@ class PersistenceLoadError(RuntimeError):
 
     Starting empty would risk overwriting it.
     """
+
+
+class StateNotMountedError(OSError):
+    """The state directory stopped being a mount point."""
+
+
+class StateTooLargeError(OSError):
+    """The state would exceed MAX_STATE_FILE_BYTES and could not be loaded."""
 
 
 class _NonFiniteError(ValueError):
@@ -150,7 +194,25 @@ def _parse_document(data: bytes) -> dict[str, Any]:
 
 def _read_bytes(path: str) -> bytes:
     with open(path, "rb") as fh:
-        return fh.read()
+        data = fh.read(MAX_STATE_FILE_BYTES + 1)
+    if len(data) > MAX_STATE_FILE_BYTES:
+        raise PersistenceLoadError(
+            f"state file is larger than {MAX_STATE_FILE_BYTES} bytes"
+        )
+    return data
+
+
+def _retrieve(job: "asyncio.Future[Any]") -> None:
+    """Mark a worker's outcome as seen, even if its awaiter was cancelled."""
+    if not job.cancelled():
+        job.exception()
+
+
+def _valid_id(key: object, section: str) -> bool:
+    if isinstance(key, int) and not isinstance(key, bool):
+        return True
+    logger.warning(f"Ignored a {section} id of type {type(key).__name__}")
+    return False
 
 
 def _dumps(value: object) -> bytes:
@@ -188,30 +250,54 @@ def _object_path(path: tuple[str, ...]) -> bool:
         return True
     if path[0] != "chat_data":
         return False
+    if len(path) == 3 and path[2] == "last_announcement_update":
+        return True
     return (len(path) == 3 and path[2] in _OBJECT_MAPS) or (
         len(path) == 4 and path[2] in _OBJECT_MAPS
     )
 
 
+def _valid_scalar(path: tuple[str, ...], value: object) -> bool:
+    """Type rules for the loaded scalars the bot relies on."""
+    if len(path) == 3 and path[:2] == ("bot_data", "update_timers"):
+        return value is True
+    if len(path) == 3 and path[0] == "chat_data" and path[2] == "announcement_id":
+        return value is None or (isinstance(value, int) and not isinstance(value, bool))
+    return True
+
+
 def _display(path: tuple[str, ...]) -> str:
+    """A log-safe path: ids, member names and unknown keys are never shown."""
     parts = []
     for index, part in enumerate(path):
         parent = path[:index]
         if index == 0 or part == _ITEM:
             parts.append(part)
         elif _int_key_path(parent):
-            parts.append(part if _canonical_int(part) else "<key>")
+            parts.append("<id>")
         elif parent[-1] in _FREE_FORM_MAPS:
             parts.append("<key>")
-        elif _PLAIN_KEY.fullmatch(part):
+        elif part in _LABELS:
             parts.append(part)
         else:
-            parts.append("<key>")
+            parts.append("<unknown_key>")
     return "/".join(parts)
 
 
 def _text_or_none(value: object) -> str | None:
     return str.__str__(value) if isinstance(value, str) else None
+
+
+def _iso_or_none(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_last_update(value: object) -> datetime.datetime:
@@ -244,12 +330,20 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             ),
             update_interval=update_interval,
         )
-        self.filepath: str = os.path.abspath(os.fspath(filepath))
+        directory, name = os.path.split(os.path.abspath(os.fspath(filepath)))
+        # Resolve the directory but keep the file name, so a symlinked state
+        # file is still seen (and refused) by the quarantine check.
+        self.filepath: str = os.path.join(os.path.realpath(directory), name)
         self.last_commit_failed = False
         self._require_mount = require_mount
         self._tree = _empty_tree()
         self._loaded = False
         self._lock: asyncio.Lock | None = None
+        # Serialises every filesystem operation, including a worker thread
+        # whose awaiting coroutine was cancelled.
+        self._io_lock = threading.Lock()
+        self._loading: asyncio.Future[None] | None = None
+        self._inflight: asyncio.Future[None] | None = None
         self._version = 0
         self._written_version = 0
         self._last_payload: bytes | None = None
@@ -283,12 +377,16 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         return None
 
     async def update_user_data(self, user_id: int, data: dict[Any, Any]) -> None:
+        if not _valid_id(user_id, "user_data"):
+            return
         await self._ensure_loaded()
         self._store("user_data", user_id, data)
         self._version += 1
         await self._commit()
 
     async def update_chat_data(self, chat_id: int, data: dict[Any, Any]) -> None:
+        if not _valid_id(chat_id, "chat_data"):
+            return
         await self._ensure_loaded()
         self._store("chat_data", chat_id, data)
         self._version += 1
@@ -333,6 +431,8 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             self._tree[section].pop(name, None)
 
     async def _drop(self, section: str, key: int) -> None:
+        if not _valid_id(key, section):
+            return
         await self._ensure_loaded()
         name = str(int(key))
         if name in self._tree[section]:
@@ -417,6 +517,9 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         if _object_path(path) and not isinstance(value, dict):
             self._decode_dropped = True
             return self._drop_value(path, value)
+        if not _valid_scalar(path, value):
+            self._decode_dropped = True
+            return self._drop_value(path, value)
         if isinstance(value, list):
             items = (self._decode(item, path + (_ITEM,), depth + 1) for item in value)
             return [item for item in items if item is not _DROP]
@@ -441,20 +544,31 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
                 f"Dropped malformed cache at {_display(path)}: {type(value).__name__}"
             )
             return _DROP
+        lossy = any(key not in _CACHE_FIELDS for key in value)
         events = []
         for item in value["events"]:
             if not isinstance(item, dict):
                 self._decode_dropped = True
                 self._drop_value(path + ("events", _ITEM), item)
                 continue
-            events.append(
-                {field: _text_or_none(item.get(field)) for field in _EVENT_FIELDS}
-            )
+            if any(key not in _EVENT_FIELDS for key in item):
+                lossy = True
+            event = {}
+            for field in _EVENT_FIELDS:
+                text = item.get(field)
+                if text is not None and not isinstance(text, str):
+                    lossy = True
+                    text = None
+                event[field] = text
+            events.append(event)
         last_update = value.get("last_update")
-        return {
-            "last_update": last_update if isinstance(last_update, str) else None,
-            "events": events,
-        }
+        if not _iso_or_none(last_update):
+            lossy = True
+            last_update = None
+        if lossy:
+            self._decode_dropped = True
+            logger.warning(f"Dropped invalid cache fields at {_display(path)}")
+        return {"last_update": last_update, "events": events}
 
     def _materialise(self, value: Any, path: tuple[str, ...]) -> Any:
         if _cache_path(path):
@@ -500,10 +614,26 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         async with self._get_lock():
             if self._loaded:
                 return
-            await asyncio.to_thread(self._load_sync)
+            job = self._loading
+            if job is None:
+                job = asyncio.ensure_future(asyncio.to_thread(self._load_sync))
+                job.add_done_callback(_retrieve)
+                self._loading = job
+            try:
+                await asyncio.shield(job)
+            except BaseException:
+                # A cancelled caller leaves the load running for the next one.
+                if job.done():
+                    self._loading = None
+                raise
+            self._loading = None
             self._loaded = True
 
     def _load_sync(self) -> None:
+        with self._io_lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         directory, name = os.path.split(self.filepath)
         if self._require_mount and not os.path.ismount(directory):
             raise PersistenceLoadError("state directory is not a mount point")
@@ -524,24 +654,32 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         try:
             document = _parse_document(data)
         except _Rejected as rejected:
-            self._quarantine(rejected.reason)
+            self._quarantine(rejected.reason, data)
             return
         self._decode_dropped = False
         tree = {
             section: self._decode(document[section], (section,), 1)
             for section in _SECTIONS
         }
-        for key in document:
-            if key != "schema_version" and key not in _SECTIONS:
-                self._decode_dropped = True
-                shown = key if _PLAIN_KEY.fullmatch(key) else "<key>"
-                logger.warning(f"Dropped unknown top-level key: {shown}")
+        unknown = [
+            key for key in document if key != "schema_version" and key not in _SECTIONS
+        ]
+        if unknown:
+            self._decode_dropped = True
+            logger.warning(
+                f"Dropped {len(unknown)} unknown top-level key(s): <unknown_key>"
+            )
         if self._decode_dropped:
             self._keep_copy(data)
             self._version += 1
         self._tree = tree
+        logger.info(
+            f"Loaded bot state (bot_data_keys={len(tree['bot_data'])}, "
+            f"chats={len(tree['chat_data'])}, users={len(tree['user_data'])})"
+        )
 
-    def _keep_copy(self, data: bytes) -> None:
+    def _write_backup(self, data: bytes) -> str:
+        """Write data to a new private {path}.corrupt.* file and return its path."""
         target = f"{self.filepath}.corrupt.{_corrupt_suffix()}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         try:
@@ -561,16 +699,32 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             raise PersistenceLoadError(
                 f"could not copy the state file: {type(exc).__name__}"
             ) from exc
+        return target
+
+    def _keep_copy(self, data: bytes) -> None:
+        target = self._write_backup(data)
         logger.warning(
             "State file had invalid entries; the original is kept as "
             f"{os.path.basename(target)}"
         )
 
-    def _quarantine(self, reason: str) -> None:
-        target = f"{self.filepath}.corrupt.{_corrupt_suffix()}"
+    def _quarantine(self, reason: str, data: bytes) -> None:
         try:
-            os.replace(self.filepath, target)
+            mode = os.lstat(self.filepath).st_mode
         except OSError as exc:
+            raise PersistenceLoadError(
+                f"state file could not be quarantined: {type(exc).__name__}"
+            ) from exc
+        if not stat.S_ISREG(mode):
+            raise PersistenceLoadError(
+                "state file could not be quarantined: not a regular file"
+            )
+        target = self._write_backup(data)
+        try:
+            os.unlink(self.filepath)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(target)
             raise PersistenceLoadError(
                 f"state file could not be quarantined: {type(exc).__name__}"
             ) from exc
@@ -603,6 +757,7 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
 
     async def _commit(self, *, final: bool = False) -> None:
         async with self._get_lock():
+            await self._settle_inflight()
             # Let the other gathered update_* calls land first.
             await asyncio.sleep(0)
             if self._version == self._written_version:
@@ -615,22 +770,84 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
                 self._written_version = version
                 self.last_commit_failed = False
                 return
+            job = asyncio.ensure_future(
+                asyncio.to_thread(self._write_job, version, payload)
+            )
+            job.add_done_callback(_retrieve)
+            # Kept until settled, so a cancelled caller can't let a newer
+            # write start while this worker thread is still running.
+            self._inflight = job
             try:
-                await asyncio.to_thread(self._write_atomic, payload)
+                await asyncio.shield(job)
             except OSError as exc:
-                self.last_commit_failed = True
-                self._retry_not_before = time.monotonic() + _RETRY_BACKOFF_SECONDS
+                self._inflight = None
+                self._record_failure(exc, final)
                 if final:
-                    logger.error(
-                        f"Final state write failed: {type(exc).__name__}; "
-                        "changes since the last successful write are not persisted"
-                    )
                     return
-                logger.error(f"State write failed: {type(exc).__name__}")
+                raise
+            except BaseException:
+                if job.done():
+                    self._inflight = None
+                raise
+            self._inflight = None
+            self.last_commit_failed = False
+
+    async def _settle_inflight(self) -> None:
+        """Wait for a write whose caller was cancelled, and record its outcome."""
+        job = self._inflight
+        if job is None:
+            return
+        try:
+            await asyncio.shield(job)
+        except asyncio.CancelledError:
+            if not job.cancelled():
+                raise
+            self._inflight = None
+            self._last_payload = None
+            self.last_commit_failed = True
+            return
+        except OSError as exc:
+            self._inflight = None
+            self._record_failure(exc, False)
+            return
+        except BaseException:
+            self._inflight = None
+            raise
+        self._inflight = None
+        self.last_commit_failed = False
+
+    def _record_failure(self, exc: BaseException, final: bool) -> None:
+        self.last_commit_failed = True
+        self._last_payload = None
+        self._retry_not_before = time.monotonic() + _RETRY_BACKOFF_SECONDS
+        if final:
+            logger.error(
+                f"Final state write failed: {type(exc).__name__}; "
+                "changes since the last successful write are not persisted"
+            )
+        else:
+            logger.error(f"State write failed: {type(exc).__name__}")
+
+    def _write_job(self, version: int, payload: bytes) -> None:
+        """Worker thread: write payload unless a newer version is on disk."""
+        with self._io_lock:
+            if version <= self._written_version:
+                return
+            try:
+                if len(payload) > MAX_STATE_FILE_BYTES:
+                    raise StateTooLargeError(
+                        f"state is larger than {MAX_STATE_FILE_BYTES} bytes"
+                    )
+                directory = os.path.dirname(self.filepath)
+                if self._require_mount and not os.path.ismount(directory):
+                    raise StateNotMountedError("state directory is not a mount point")
+                self._write_atomic(payload)
+            except BaseException:
+                # The disk may now hold this payload, the old one or neither.
+                self._last_payload = None
                 raise
             self._last_payload = payload
             self._written_version = version
-            self.last_commit_failed = False
 
     def _write_atomic(self, payload: bytes) -> None:
         directory, name = os.path.split(self.filepath)
@@ -658,11 +875,12 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             self._warn_directory_fsync(exc)
             return
         try:
-            os.fsync(dfd)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         except OSError as exc:
             self._warn_directory_fsync(exc)
-        finally:
-            os.close(dfd)
 
     def _warn_directory_fsync(self, exc: OSError) -> None:
         if not self._directory_fsync_warned:
