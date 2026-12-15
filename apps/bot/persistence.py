@@ -7,12 +7,14 @@ payloads, so conversations and callback data are not stored.
 import asyncio
 import contextlib
 import datetime
+import errno
 import json
 import logging
 import math
 import os
 import re
 import tempfile
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +30,9 @@ logger = logging.getLogger("utils.persistence")
 SCHEMA_VERSION = 1
 MAX_DEPTH = 32
 
+_RETRY_BACKOFF_SECONDS = 5
+_REPLACE_ATTEMPTS = 5
+_REPLACE_RETRY_SECONDS = 0.05
 _SECTIONS = ("bot_data", "chat_data", "user_data")
 _ITEM = "[]"
 _DROP = object()
@@ -250,6 +255,7 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         self._last_payload: bytes | None = None
         self._retry_not_before = 0.0
         self._decode_dropped = False
+        self._directory_fsync_warned = False
 
     # PTB interface
 
@@ -597,18 +603,80 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
 
     async def _commit(self, *, final: bool = False) -> None:
         async with self._get_lock():
+            # Let the other gathered update_* calls land first.
+            await asyncio.sleep(0)
             if self._version == self._written_version:
+                return
+            if not final and time.monotonic() < self._retry_not_before:
                 return
             version = self._version
             payload = self._serialise()
-            await asyncio.to_thread(self._write_atomic, payload)
+            if payload == self._last_payload:
+                self._written_version = version
+                self.last_commit_failed = False
+                return
+            try:
+                await asyncio.to_thread(self._write_atomic, payload)
+            except OSError as exc:
+                self.last_commit_failed = True
+                self._retry_not_before = time.monotonic() + _RETRY_BACKOFF_SECONDS
+                if final:
+                    logger.error(
+                        f"Final state write failed: {type(exc).__name__}; "
+                        "changes since the last successful write are not persisted"
+                    )
+                    return
+                logger.error(f"State write failed: {type(exc).__name__}")
+                raise
+            self._last_payload = payload
             self._written_version = version
+            self.last_commit_failed = False
 
     def _write_atomic(self, payload: bytes) -> None:
         directory, name = os.path.split(self.filepath)
         fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.filepath)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _replace_with_retry(tmp, self.filepath)
+            tmp = None
+            self._fsync_directory(directory)
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+
+    def _fsync_directory(self, directory: str) -> None:
+        """Best effort only: the new bytes may already be visible."""
+        if os.name == "nt":
+            return
+        try:
+            dfd = os.open(directory, os.O_RDONLY)
+        except OSError as exc:
+            self._warn_directory_fsync(exc)
+            return
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            self._warn_directory_fsync(exc)
+        finally:
+            os.close(dfd)
+
+    def _warn_directory_fsync(self, exc: OSError) -> None:
+        if not self._directory_fsync_warned:
+            self._directory_fsync_warned = True
+            logger.warning(f"State directory fsync failed: {type(exc).__name__}")
+
+
+def _replace_with_retry(source: str, target: str) -> None:
+    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            retryable = isinstance(exc, PermissionError) or exc.errno == errno.EBUSY
+            if not retryable or attempt == _REPLACE_ATTEMPTS:
+                raise
+            time.sleep(_REPLACE_RETRY_SECONDS)

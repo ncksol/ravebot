@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import datetime
 import enum
+import errno
 import json
 import os
 import re
@@ -802,3 +803,249 @@ class TestLoadPolicy:
             "1" in str(call.args[0]) and "temp" in str(call.args[0])
             for call in logger.info.call_args_list
         )
+
+
+def _temps(directory) -> list:
+    return [p.name for p in directory.iterdir() if p.name.endswith(".tmp")]
+
+
+async def _loaded_store(path, data=None) -> JsonPersistence:
+    store = JsonPersistence(path)
+    if data is None:
+        await store.get_bot_data()
+    else:
+        await store.update_bot_data(data)
+    return store
+
+
+def _counting(store, fail_on=()):
+    real_write = store._write_atomic
+    calls = []
+
+    def write(payload):
+        calls.append(payload)
+        if len(calls) in fail_on:
+            raise OSError(5, "x")
+        real_write(payload)
+
+    store._write_atomic = write
+    return calls
+
+
+class _FailingWriter:
+    def __init__(self, fh):
+        self._fh = fh
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self._fh.close()
+
+    def write(self, payload):
+        raise OSError(28, "x")
+
+
+class TestCommit:
+    async def test_concurrent_updates_are_serialised_and_coalesced(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path)
+        calls = _counting(store)
+
+        await asyncio.gather(
+            store.update_bot_data({"k": 1}),
+            store.update_chat_data(1, {"a": 1}),
+            store.update_chat_data(2, {"b": 2}),
+            store.update_chat_data(3, {"c": 3}),
+        )
+
+        assert len(calls) <= 1
+        document = _read_state(path)
+        assert document["bot_data"] == {"k": 1}
+        assert document["chat_data"] == {"1": {"a": 1}, "2": {"b": 2}, "3": {"c": 3}}
+        assert _temps(tmp_path) == []
+
+    async def test_unchanged_payload_skips_write(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path)
+        calls = _counting(store)
+
+        await store.update_bot_data({"k": 1})
+        await store.update_bot_data({"k": 1})
+
+        assert len(calls) == 1
+        assert store.last_commit_failed is False
+
+    async def test_write_failure_keeps_dirty_and_retries(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        before = path.read_bytes()
+        calls = _counting(store, fail_on=(1,))
+        fake_time = mocker.patch.object(persistence, "time")
+        logger = mocker.patch.object(persistence, "logger")
+        fake_time.monotonic.return_value = 1000.0
+
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": 1})
+
+        assert path.read_bytes() == before
+        assert store.last_commit_failed is True
+        logger.error.assert_called_once_with("State write failed: OSError")
+        fake_time.monotonic.return_value = 1004.0
+        await store.update_bot_data({"k": 1})
+        assert len(calls) == 1 and path.read_bytes() == before
+        fake_time.monotonic.return_value = 1006.0
+        await store.update_bot_data({"k": 1})
+        assert len(calls) == 2
+        assert _read_state(path)["bot_data"] == {"k": 1}
+        assert store.last_commit_failed is False
+
+    async def test_flush_failure_is_recorded_not_raised(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        _counting(store, fail_on=(1,))
+        logger = mocker.patch.object(persistence, "logger")
+        store._tree["bot_data"]["k"] = 1
+        store._version += 1
+
+        await store.flush()
+
+        assert store.last_commit_failed is True
+        logger.error.assert_called_once()
+        assert "Final state write failed" in logger.error.call_args.args[0]
+
+    async def test_flush_failure_does_not_break_application_shutdown(
+        self, tmp_path, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        logger = mocker.patch.object(persistence, "logger")
+        failing = mocker.patch.object(
+            JsonPersistence, "_write_atomic", side_effect=OSError(5, "x")
+        )
+        async with running_app(path) as app:
+            app.bot_data["k"] = 1
+
+        assert app.persistence.last_commit_failed is True
+        assert failing.call_count == 2
+        assert any(
+            "Final state write failed" in call.args[0]
+            for call in logger.error.call_args_list
+        )
+        assert not path.exists()
+
+    async def test_flush_ignores_retry_window(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        calls = _counting(store, fail_on=(1,))
+        fake_time = mocker.patch.object(persistence, "time")
+        fake_time.monotonic.return_value = 1000.0
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": 1})
+        fake_time.monotonic.return_value = 1001.0
+
+        await store.flush()
+
+        assert len(calls) == 2
+        assert _read_state(path)["bot_data"] == {"k": 1}
+        assert store.last_commit_failed is False
+
+    @pytest.mark.parametrize("stage", ["write", "fsync", "replace"])
+    def test_atomic_write_cleans_temp_on_error(self, tmp_path, mocker, stage):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+        store = JsonPersistence(path)
+        if stage == "write":
+            real_fdopen = os.fdopen
+            mocker.patch.object(
+                persistence.os,
+                "fdopen",
+                side_effect=lambda fd, mode: _FailingWriter(real_fdopen(fd, mode)),
+            )
+        else:
+            mocker.patch.object(persistence.os, stage, side_effect=OSError(5, "x"))
+
+        with pytest.raises(OSError):
+            store._write_atomic(b'{"schema_version":1}')
+
+        mocker.stopall()
+        assert _temps(tmp_path) == []
+        assert path.read_bytes() == VALID
+
+    @pytest.mark.skipif(os.name == "nt", reason="directory fsync is POSIX only")
+    async def test_directory_fsync_failure_is_logged_not_raised(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path)
+        real_fsync = os.fsync
+        synced = []
+
+        def fsync(fd):
+            synced.append(fd)
+            if len(synced) == 2:
+                raise OSError(5, "x")
+            real_fsync(fd)
+
+        mocker.patch.object(persistence.os, "fsync", side_effect=fsync)
+        close = mocker.spy(persistence.os, "close")
+        logger = mocker.patch.object(persistence, "logger")
+
+        await store.update_bot_data({"k": 1})
+
+        assert _read_state(path)["bot_data"] == {"k": 1}
+        assert store.last_commit_failed is False
+        logger.warning.assert_called_once()
+        assert "OSError" in logger.warning.call_args.args[0]
+        assert len(synced) == 2
+        close.assert_any_call(synced[1])
+
+    async def test_directory_fsync_skipped_on_windows(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path)
+        mocker.patch.object(persistence.os, "name", "nt")
+        opened = mocker.spy(persistence.os, "open")
+
+        store._write_atomic(b'{"schema_version":1}')
+
+        mocker.stopall()
+        assert path.read_bytes() == b'{"schema_version":1}'
+        assert all(call.args[0] != str(tmp_path) for call in opened.call_args_list)
+
+    @pytest.mark.parametrize(
+        "error",
+        [PermissionError(13, "x"), OSError(errno.EBUSY, "x")],
+        ids=["permission", "ebusy"],
+    )
+    def test_replace_retries_permission_error(self, tmp_path, mocker, error):
+        path = tmp_path / "bot_state.json"
+        store = JsonPersistence(path)
+        real_replace = os.replace
+        attempts = []
+
+        def replace(source, target):
+            attempts.append(source)
+            if len(attempts) <= 2:
+                raise error
+            real_replace(source, target)
+
+        mocker.patch.object(persistence.os, "replace", side_effect=replace)
+        fake_time = mocker.patch.object(persistence, "time")
+
+        store._write_atomic(b"{}")
+
+        assert path.read_bytes() == b"{}"
+        assert fake_time.sleep.call_args_list == [mocker.call(0.05)] * 2
+
+    def test_replace_gives_up_after_five_attempts(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = JsonPersistence(path)
+        replace = mocker.patch.object(
+            persistence.os, "replace", side_effect=PermissionError(13, "x")
+        )
+        fake_time = mocker.patch.object(persistence, "time")
+
+        with pytest.raises(PermissionError):
+            store._write_atomic(b"{}")
+
+        mocker.stopall()
+        assert replace.call_count == 5
+        assert fake_time.sleep.call_count == 4
+        assert not path.exists() and _temps(tmp_path) == []
