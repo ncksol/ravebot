@@ -19,10 +19,24 @@ def default_heartbeat_file() -> str:
     return os.path.join(tempfile.gettempdir(), "ravebot-heartbeat")
 
 
+def canonical_path(path: "str | os.PathLike[str]") -> str:
+    """The absolute path the OS opens for ``path``.
+
+    The directory is resolved with ``realpath`` without a lexical ``abspath``
+    first, so ``link/..`` follows ``link`` the way the kernel does. The file
+    name is kept, so a symlinked file is still seen as a symlink.
+    """
+    raw = os.fspath(path)
+    directory, name = os.path.split(raw)
+    if name in ("", os.curdir, os.pardir):
+        return os.path.realpath(raw)
+    return os.path.join(os.path.realpath(directory or os.curdir), name)
+
+
 def heartbeat_path() -> str:
-    return (
-        os.environ.get("HEALTHCHECK_FILE") or ""
-    ).strip() or default_heartbeat_file()
+    return canonical_path(
+        (os.environ.get("HEALTHCHECK_FILE") or "").strip() or default_heartbeat_file()
+    )
 
 
 def write_heartbeat(path: str) -> None:

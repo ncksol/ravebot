@@ -200,14 +200,19 @@ def test_parse_int_env_suppresses_context(monkeypatch):
     assert exc.value.__suppress_context__
 
 
-def test_persistence_defaults(monkeypatch):
+def test_persistence_defaults(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     settings = reload_settings(monkeypatch)
 
     config = settings.PersistenceConfiguration
-    assert config.path == "bot_state.json"
+    assert config.path == os.path.join(os.path.realpath(tmp_path), "bot_state.json")
     assert config.require_mount is False
-    assert config.healthcheck_file == healthcheck.default_heartbeat_file()
+    assert config.healthcheck_file == healthcheck.canonical_path(
+        healthcheck.default_heartbeat_file()
+    )
     assert not hasattr(config, "require_mount_value")
+    assert not hasattr(config, "raw_path")
+    assert not hasattr(config, "raw_healthcheck_file")
 
 
 def test_persistence_overrides_strip_whitespace(monkeypatch):
@@ -216,8 +221,12 @@ def test_persistence_overrides_strip_whitespace(monkeypatch):
         env={"PERSISTENCE_PATH": " /x/state.json ", "HEALTHCHECK_FILE": " /y/hb "},
     )
 
-    assert settings.PersistenceConfiguration.path == "/x/state.json"
-    assert settings.PersistenceConfiguration.healthcheck_file == "/y/hb"
+    assert settings.PersistenceConfiguration.path == healthcheck.canonical_path(
+        "/x/state.json"
+    )
+    assert settings.PersistenceConfiguration.healthcheck_file == (
+        healthcheck.canonical_path("/y/hb")
+    )
 
 
 @pytest.mark.parametrize(
@@ -297,3 +306,48 @@ def test_persistence_and_heartbeat_paths_through_a_symlink_clash(monkeypatch, tm
 
     with pytest.raises(ValueError, match="must be different files"):
         reload_settings(monkeypatch, env=env)
+
+
+def _link_to_other_subdir(tmp_path):
+    """/base/link -> /other/subdir, as in the round-3 review."""
+    base = tmp_path / "base"
+    base.mkdir()
+    other = tmp_path / "other" / "subdir"
+    other.mkdir(parents=True)
+    try:
+        os.symlink(other, base / "link", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+    return base
+
+
+def test_persistence_and_heartbeat_paths_that_look_the_same_clash(
+    monkeypatch, tmp_path
+):
+    base = _link_to_other_subdir(tmp_path)
+    env = {
+        "PERSISTENCE_PATH": os.path.join(str(base), "link", "..", "hb"),
+        "HEALTHCHECK_FILE": os.path.join(str(base), "hb"),
+    }
+
+    with pytest.raises(ValueError, match="must be different files"):
+        reload_settings(monkeypatch, env=env)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX follows a symlink before ..")
+def test_persistence_path_resolves_like_the_state_store(monkeypatch, tmp_path):
+    from persistence import JsonPersistence
+
+    base = _link_to_other_subdir(tmp_path)
+    raw = os.path.join(str(base), "link", "..", "bot_state.json")
+    settings = reload_settings(
+        monkeypatch,
+        env={"PERSISTENCE_PATH": raw, "HEALTHCHECK_FILE": str(base / "hb")},
+    )
+
+    expected = os.path.join(os.path.realpath(tmp_path / "other"), "bot_state.json")
+    assert settings.PersistenceConfiguration.path == expected
+    assert JsonPersistence(raw).filepath == expected
+    assert settings.PersistenceConfiguration.healthcheck_file == os.path.join(
+        os.path.realpath(base), "hb"
+    )

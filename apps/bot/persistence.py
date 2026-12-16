@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from telegram.ext import BasePersistence, PersistenceInput
 
+from healthcheck import canonical_path
 from models import Cache, Event
 
 if TYPE_CHECKING:
@@ -158,6 +159,32 @@ def _remove_stale_temps(directory: str, name: str) -> None:
         logger.info(f"Removed {removed} stale temp file(s)")
 
 
+def _probe_writable(directory: str, name: str) -> None:
+    """Create and remove a temp file, so a read-only mount fails at startup.
+
+    The name matches the stale-temp pattern, so a probe left by a crash is
+    removed at the next start.
+    """
+    try:
+        fd, probe = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
+    except OSError as exc:
+        raise PersistenceLoadError(
+            f"state directory is not writable: {type(exc).__name__}"
+        ) from exc
+    try:
+        try:
+            os.write(fd, b"0")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise PersistenceLoadError(
+            f"state directory is not writable: {type(exc).__name__}"
+        ) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(probe)
+
+
 def _parse_document(data: bytes) -> dict[str, Any]:
     """Parse and validate the envelope; raise _Rejected to quarantine."""
     try:
@@ -192,14 +219,34 @@ def _parse_document(data: bytes) -> dict[str, Any]:
     return document
 
 
-def _read_bytes(path: str) -> bytes:
-    with open(path, "rb") as fh:
+_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+def _read_state_file(path: str) -> tuple[bytes, tuple[int, int]]:
+    """Read a regular state file; return its bytes and (st_dev, st_ino).
+
+    Symlinks, FIFOs, sockets, devices and directories are refused before they
+    are opened. O_NOFOLLOW and O_NONBLOCK, with a regular-file check on the
+    open descriptor, cover a swap between the lstat and the open.
+    """
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise PersistenceLoadError("state file is not a regular file")
+    fd = os.open(path, _READ_FLAGS)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise PersistenceLoadError("state file is not a regular file")
         data = fh.read(MAX_STATE_FILE_BYTES + 1)
     if len(data) > MAX_STATE_FILE_BYTES:
         raise PersistenceLoadError(
             f"state file is larger than {MAX_STATE_FILE_BYTES} bytes"
         )
-    return data
+    return data, (st.st_dev, st.st_ino)
 
 
 def _retrieve(job: "asyncio.Future[Any]") -> None:
@@ -330,10 +377,9 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             ),
             update_interval=update_interval,
         )
-        directory, name = os.path.split(os.path.abspath(os.fspath(filepath)))
-        # Resolve the directory but keep the file name, so a symlinked state
-        # file is still seen (and refused) by the quarantine check.
-        self.filepath: str = os.path.join(os.path.realpath(directory), name)
+        # Same form as settings and the heartbeat; the file name is kept, so a
+        # symlinked state file is still seen (and refused) when it is read.
+        self.filepath: str = canonical_path(filepath)
         self.last_commit_failed = False
         self._require_mount = require_mount
         self._tree = _empty_tree()
@@ -639,10 +685,12 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             raise PersistenceLoadError("state directory is not a mount point")
         if not os.path.isdir(directory):
             raise PersistenceLoadError("state directory missing")
+        if self._require_mount:
+            _probe_writable(directory, name)
         _remove_stale_temps(directory, name)
         self._last_payload = None
         try:
-            data = _read_bytes(self.filepath)
+            data, identity = _read_state_file(self.filepath)
         except FileNotFoundError:
             logger.info("No state file; starting empty")
             self._tree = _empty_tree()
@@ -654,7 +702,7 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         try:
             document = _parse_document(data)
         except _Rejected as rejected:
-            self._quarantine(rejected.reason, data)
+            self._quarantine(rejected.reason, data, identity)
             return
         self._decode_dropped = False
         tree = {
@@ -708,18 +756,25 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
             f"{os.path.basename(target)}"
         )
 
-    def _quarantine(self, reason: str, data: bytes) -> None:
+    def _quarantine(self, reason: str, data: bytes, identity: tuple[int, int]) -> None:
+        target = self._write_backup(data)
         try:
-            mode = os.lstat(self.filepath).st_mode
+            st = os.lstat(self.filepath)
         except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(target)
             raise PersistenceLoadError(
                 f"state file could not be quarantined: {type(exc).__name__}"
             ) from exc
-        if not stat.S_ISREG(mode):
-            raise PersistenceLoadError(
-                "state file could not be quarantined: not a regular file"
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+            # Someone replaced the file after it was read; keep their copy.
+            with contextlib.suppress(OSError):
+                os.unlink(target)
+            logger.warning(
+                "State file was replaced while being quarantined; "
+                "the new file is left in place"
             )
-        target = self._write_backup(data)
+            raise PersistenceLoadError("state file changed while being quarantined")
         try:
             os.unlink(self.filepath)
         except OSError as exc:

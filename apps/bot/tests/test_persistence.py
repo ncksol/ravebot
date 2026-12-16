@@ -15,6 +15,7 @@ import pytest
 from telegram.constants import ChatType
 from telegram.ext import ApplicationBuilder, CallbackContext, ExtBot
 
+import healthcheck
 import persistence
 from models import Cache, Event
 from persistence import JsonPersistence, PersistenceLoadError
@@ -632,6 +633,26 @@ class TestMethods:
 
         assert store.filepath == os.path.join(os.path.realpath(real), "bot_state.json")
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX follows a symlink before ..")
+    def test_filepath_follows_a_symlink_before_dotdot(self, tmp_path):
+        base = tmp_path / "base"
+        base.mkdir()
+        other = tmp_path / "other" / "subdir"
+        other.mkdir(parents=True)
+        try:
+            os.symlink(other, base / "link", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available")
+        raw = os.path.join(str(base), "link", "..", "hb")
+
+        store = JsonPersistence(raw)
+
+        expected = os.path.join(os.path.realpath(tmp_path / "other"), "hb")
+        assert store.filepath == expected == healthcheck.canonical_path(raw)
+        with open(raw, "w") as fh:
+            fh.write("x")
+        assert os.path.exists(expected) and not (base / "hb").exists()
+
     def test_persistence_imports_without_settings(self):
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH") if k in os.environ}
         result = subprocess.run(
@@ -656,6 +677,25 @@ SECTIONS = ',"bot_data":{},"chat_data":{},"user_data":{}}'
 
 def _corrupt_files(directory) -> list:
     return sorted(p for p in directory.iterdir() if re.fullmatch(CORRUPT_NAME, p.name))
+
+
+def _fail_backup_open(mocker, code):
+    """Fail only the os.open that creates the .corrupt.* copy."""
+    real_open = os.open
+
+    def open_(target, *args, **kwargs):
+        if ".corrupt." in os.fspath(target):
+            raise OSError(code, "x")
+        return real_open(target, *args, **kwargs)
+
+    return mocker.patch.object(persistence.os, "open", side_effect=open_)
+
+
+def _symlink_or_skip(target, link):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
 
 
 class TestLoadPolicy:
@@ -692,6 +732,69 @@ class TestLoadPolicy:
         store = JsonPersistence(path, require_mount=True)
 
         assert await store.get_bot_data() == {"k": 1}
+        assert sorted(os.listdir(tmp_path)) == ["bot_state.json"]
+
+    async def test_require_mount_probes_that_the_mount_is_writable(
+        self, tmp_path, mocker
+    ):
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        probe = mocker.spy(persistence.tempfile, "mkstemp")
+        store = JsonPersistence(tmp_path / "bot_state.json", require_mount=True)
+
+        assert await store.get_bot_data() == {}
+
+        probe.assert_called_once()
+        assert probe.call_args.kwargs["dir"] == os.path.dirname(store.filepath)
+        assert os.listdir(tmp_path) == []
+
+    async def test_no_write_probe_without_require_mount(self, tmp_path, mocker):
+        probe = mocker.spy(persistence.tempfile, "mkstemp")
+
+        assert await JsonPersistence(tmp_path / "bot_state.json").get_bot_data() == {}
+
+        probe.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("code", "kind"),
+        [(errno.EROFS, "OSError"), (errno.EACCES, "PermissionError")],
+        ids=["read-only", "denied"],
+    )
+    async def test_require_mount_read_only_is_fatal(self, tmp_path, mocker, code, kind):
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        mocker.patch.object(
+            persistence.tempfile, "mkstemp", side_effect=OSError(code, "x")
+        )
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+        store = JsonPersistence(path, require_mount=True)
+
+        with pytest.raises(
+            PersistenceLoadError, match=f"^state directory is not writable: {kind}$"
+        ):
+            await store.get_bot_data()
+
+        assert path.read_bytes() == VALID
+        assert sorted(os.listdir(tmp_path)) == ["bot_state.json"]
+        assert not store._loaded
+
+    @pytest.mark.skipif(
+        os.name == "nt" or os.geteuid() == 0, reason="POSIX modes as non-root"
+    )
+    async def test_require_mount_unwritable_directory_is_fatal(self, tmp_path, mocker):
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        directory = tmp_path / "data"
+        directory.mkdir()
+        os.chmod(directory, 0o555)
+        try:
+            with pytest.raises(
+                PersistenceLoadError, match="^state directory is not writable"
+            ):
+                await JsonPersistence(
+                    directory / "bot_state.json", require_mount=True
+                ).get_bot_data()
+        finally:
+            os.chmod(directory, 0o755)
+        assert os.listdir(directory) == []
 
     @pytest.mark.parametrize("failure", ["permission", "isdir", "oserror"])
     async def test_unreadable_file_is_fatal(self, tmp_path, mocker, failure):
@@ -701,7 +804,7 @@ class TestLoadPolicy:
         else:
             path.write_bytes(VALID)
             error = PermissionError() if failure == "permission" else OSError(5, "x")
-            mocker.patch.object(persistence, "_read_bytes", side_effect=error)
+            mocker.patch.object(persistence, "_read_state_file", side_effect=error)
         before = sorted(os.listdir(tmp_path))
 
         with pytest.raises(PersistenceLoadError):
@@ -788,7 +891,7 @@ class TestLoadPolicy:
         path.write_bytes(b"{")
         store = JsonPersistence(path)
         if stage == "copy":
-            mocker.patch.object(persistence.os, "open", side_effect=OSError(13, "x"))
+            _fail_backup_open(mocker, errno.EACCES)
         else:
             real_unlink = os.unlink
 
@@ -833,6 +936,115 @@ class TestLoadPolicy:
 
         assert path.is_symlink() and target.read_bytes() == b"{"
         assert _corrupt_files(tmp_path) == []
+
+    async def test_symlink_to_valid_state_is_refused(self, tmp_path):
+        target = tmp_path / "elsewhere.json"
+        target.write_bytes(VALID)
+        path = tmp_path / "bot_state.json"
+        _symlink_or_skip(target, path)
+        store = JsonPersistence(path)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file is not a regular file$"
+        ):
+            await store.get_bot_data()
+
+        assert path.is_symlink() and target.read_bytes() == VALID
+        assert _corrupt_files(tmp_path) == []
+        assert not store._loaded
+
+    async def test_dangling_symlink_is_refused(self, tmp_path):
+        missing = tmp_path / "missing.json"
+        path = tmp_path / "bot_state.json"
+        _symlink_or_skip(missing, path)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file is not a regular file$"
+        ):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.is_symlink() and not missing.exists()
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+    async def test_fifo_is_refused_without_blocking(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        os.mkfifo(path)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file is not a regular file$"
+        ):
+            await asyncio.wait_for(JsonPersistence(path).get_bot_data(), 5)
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs os.mkfifo")
+    async def test_fifo_swapped_in_after_lstat_is_refused(self, tmp_path, mocker):
+        regular = tmp_path / "regular.json"
+        regular.write_bytes(VALID)
+        path = tmp_path / "bot_state.json"
+        os.mkfifo(path)
+        real_lstat = os.lstat
+        mocker.patch.object(
+            persistence.os,
+            "lstat",
+            side_effect=lambda p: real_lstat(
+                regular if os.fspath(p) == str(path) else p
+            ),
+        )
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file is not a regular file$"
+        ):
+            await asyncio.wait_for(JsonPersistence(path).get_bot_data(), 5)
+
+    @pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs O_NOFOLLOW")
+    async def test_symlink_swapped_in_after_lstat_is_refused(self, tmp_path, mocker):
+        target = tmp_path / "elsewhere.json"
+        target.write_bytes(VALID)
+        path = tmp_path / "bot_state.json"
+        _symlink_or_skip(target, path)
+        real_lstat = os.lstat
+        mocker.patch.object(
+            persistence.os,
+            "lstat",
+            side_effect=lambda p: real_lstat(
+                target if os.fspath(p) == str(path) else p
+            ),
+        )
+
+        with pytest.raises(PersistenceLoadError, match="^state file unreadable"):
+            await JsonPersistence(path).get_bot_data()
+
+        assert path.is_symlink() and target.read_bytes() == VALID
+
+    async def test_quarantine_keeps_a_file_replaced_before_unlink(
+        self, tmp_path, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(b"{")
+        real_backup = JsonPersistence._write_backup
+
+        def backup_then_replace(store, data):
+            target = real_backup(store, data)
+            fresh = tmp_path / "fresh.json"
+            fresh.write_bytes(VALID)
+            os.replace(fresh, path)
+            return target
+
+        mocker.patch.object(JsonPersistence, "_write_backup", backup_then_replace)
+        logger = mocker.patch.object(persistence, "logger")
+        store = JsonPersistence(path)
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file changed while being quarantined$"
+        ):
+            await store.get_bot_data()
+
+        assert path.read_bytes() == VALID
+        assert _corrupt_files(tmp_path) == []
+        logger.warning.assert_called_once()
+        assert "left in place" in logger.warning.call_args.args[0]
+        logger.error.assert_not_called()
+        mocker.stopall()
+        assert await JsonPersistence(path).get_bot_data() == {"k": 1}
 
     async def test_oversize_file_is_fatal_and_untouched(self, tmp_path, mocker):
         path = tmp_path / "bot_state.json"
@@ -1019,7 +1231,7 @@ class TestLoadPolicy:
         path = tmp_path / "bot_state.json"
         data = json.dumps(_envelope(bot_data={"update_timers": []})).encode("ascii")
         path.write_bytes(data)
-        mocker.patch.object(persistence.os, "open", side_effect=OSError(28, "x"))
+        _fail_backup_open(mocker, errno.ENOSPC)
 
         with pytest.raises(PersistenceLoadError):
             await JsonPersistence(path).get_bot_data()

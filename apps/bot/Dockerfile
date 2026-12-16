@@ -17,9 +17,13 @@ COPY main.py models.py settings.py persistence.py onboarding.py handler_utils.py
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
 
+# The Azure Files mount (uid=10001, dir_mode=0700) covers /home/appuser/data. The
+# image directory under it is root-owned and read-only, so if the share is missing
+# or drops, appuser can't write state into the container's own filesystem.
 RUN mkdir -p /home/appuser/data \
- && chown -R appuser:appuser /home/appuser/app /home/appuser/data \
- && chmod 0700 /home/appuser/data
+ && chown -R appuser:appuser /home/appuser/app \
+ && chown root:root /home/appuser/data \
+ && chmod 0555 /home/appuser/data
 
 USER appuser
 

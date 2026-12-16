@@ -91,15 +91,64 @@ def test_main_reads_env(tmp_path, monkeypatch, fresh, code):
     assert healthcheck.main() == code
 
 
-def test_heartbeat_path_strips_and_falls_back(monkeypatch):
+def test_heartbeat_path_strips_and_falls_back(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    default = healthcheck.canonical_path(healthcheck.default_heartbeat_file())
+
     monkeypatch.setenv("HEALTHCHECK_FILE", "  x  ")
-    assert healthcheck.heartbeat_path() == "x"
+    assert healthcheck.heartbeat_path() == os.path.join(os.path.realpath(tmp_path), "x")
 
     monkeypatch.setenv("HEALTHCHECK_FILE", "   ")
-    assert healthcheck.heartbeat_path() == healthcheck.default_heartbeat_file()
+    assert healthcheck.heartbeat_path() == default
 
     monkeypatch.delenv("HEALTHCHECK_FILE")
-    assert healthcheck.heartbeat_path() == healthcheck.default_heartbeat_file()
+    assert healthcheck.heartbeat_path() == default
+
+
+def _symlink_or_skip(target, link, *, directory=True):
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+
+
+def test_canonical_path_is_absolute(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+    assert healthcheck.canonical_path("hb") == os.path.join(
+        os.path.realpath(tmp_path), "hb"
+    )
+    assert healthcheck.canonical_path(str(tmp_path / "a" / "..")) == (
+        os.path.realpath(tmp_path)
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX follows a symlink before ..")
+def test_canonical_path_follows_a_symlink_before_dotdot(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    other = tmp_path / "other" / "subdir"
+    other.mkdir(parents=True)
+    _symlink_or_skip(other, base / "link")
+    raw = os.path.join(str(base), "link", "..", "hb")
+
+    resolved = healthcheck.canonical_path(raw)
+
+    assert resolved == os.path.join(os.path.realpath(tmp_path / "other"), "hb")
+    with open(raw, "w") as fh:
+        fh.write("x")
+    assert os.path.exists(resolved) and not (base / "hb").exists()
+
+
+def test_canonical_path_keeps_a_symlinked_file_name(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("x")
+    link = tmp_path / "hb"
+    _symlink_or_skip(target, link, directory=False)
+
+    assert healthcheck.canonical_path(str(link)) == os.path.join(
+        os.path.realpath(tmp_path), "hb"
+    )
 
 
 @pytest.mark.parametrize("os_name", ["posix", "nt"])

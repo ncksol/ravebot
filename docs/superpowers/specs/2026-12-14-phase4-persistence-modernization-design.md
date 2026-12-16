@@ -125,7 +125,8 @@ Revision 2 was approved and built as written, except for the changes below. Text
 - **Cancellation-safe I/O.** A `threading.Lock` serialises every filesystem operation, and the write in flight is tracked until it settles. A cancelled caller can't let a newer write start while an older worker thread still runs, and an older snapshot never replaces a newer committed version.
 - **Failed writes.** Any error during an atomic write clears the cached payload, so an unchanged payload is written again. A failure while closing the directory handle after `os.replace` is only a warning.
 - **Read bound.** The loader reads at most 32 MiB + 1 byte. A larger file fails the load and isn't touched. Writes above 32 MiB fail too.
-- **Quarantine copy.** A corrupt file is copied byte for byte into a new `{path}.corrupt.<suffix>` file, created with `O_CREAT | O_EXCL` and mode `0600` and fsynced, and then the original is unlinked. It's never renamed, so its old permissions aren't kept and an existing backup is never overwritten. A state path that isn't a regular file, such as a symlink, fails the load without being moved.
+- **Quarantine copy.** A corrupt file is copied byte for byte into a new `{path}.corrupt.<suffix>` file, created with `O_CREAT | O_EXCL` and mode `0600` and fsynced, and then the original is unlinked. It's never renamed, so its old permissions aren't kept and an existing backup is never overwritten. A state path that isn't a regular file, such as a symlink (valid or dangling), a FIFO or a directory, fails the load before it is opened and isn't moved. The unlink happens only if the path still has the device and inode that were read; a file replaced in between is left in place and the load fails.
+- **Read-only mount.** With `PERSISTENCE_REQUIRE_MOUNT=1`, the load creates and removes a probe file in the state directory, so a read-only share fails at startup.
 - **Lossy decode.** Dropped unknown keys or malformed known fields in a `Cache` or `Event` also keep a private copy before the next commit. So do invalid `update_timers` values (anything but `true`), a non-integer or boolean `announcement_id`, and a `last_announcement_update` that isn't an object.
 - **Log privacy.** Logs name only fixed schema labels. Unknown keys are logged as `<unknown_key>`.
 - **Clean load log.** A successful load logs `Loaded bot state (bot_data_keys=N, chats=N, users=N)` at INFO. §9.4 checks this line.
@@ -139,7 +140,7 @@ Revision 2 was approved and built as written, except for the changes below. Text
 
 **Runtime** (§6, §7):
 - `main.py`: a cached timestamp that can't be converted counts as stale. Message sizing replaces unpaired surrogates. `/status` and `update_announcement` tolerate a malformed `announcement_id` or `last_announcement_update`, and `/status` HTML-escapes what it shows.
-- `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` are compared with `os.path.normcase(os.path.realpath(...))` (§6.2), and `healthcheck.is_fresh` accepts only a regular file (§7.3).
+- `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` go through one shared `healthcheck.canonical_path` (directory `realpath`, file name kept), which `JsonPersistence` and the heartbeat use too, and are refused when their canonical or lexical (`abspath`) forms match under `normcase` (§6.2). `healthcheck.is_fresh` accepts only a regular file (§7.3).
 - The Dockerfile copies named runtime files only (§7.2).
 
 ## 1. Intent, goals, non-goals, anti-goals and constraints
@@ -429,7 +430,7 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
         )
 ```
 
-- **`filepath`** is stored as an absolute path (`os.path.abspath`). The temp-file prefix and the quarantine names come from its basename.
+- **`filepath`** is stored as an absolute path. (Rev 2.1) It is `healthcheck.canonical_path(filepath)`: the directory goes through `os.path.realpath` with no `abspath` first, so `link/..` follows `link` as the kernel does, and the file name is kept, so a symlinked state file is still refused on load. `settings` uses the same helper (§6.2). The temp-file prefix and the quarantine names come from its basename.
 - **`require_mount=True`**: production passes it from `PersistenceConfiguration.require_mount` (§6.2). Loading then fails closed unless the state file's directory is a mount point (§3.6).
 - **`update_interval=60`** is PTB's default (`BasePersistence.__init__(store_data=None, update_interval=60)`). It sets the **healthy-path cadence**: state is written at the next 60 s persistence cycle and at graceful shutdown.
   - It is **not** a recovery-point guarantee.
@@ -639,11 +640,14 @@ No other `fsync` or `replace` error is special-cased (recon).
    - `ismount` proves only that *something* is mounted there, not which share. The workflow's JSON guard checks the configured share (§4.3).
    - Locally and in tests the flag is off.
 2. **Directory check.** If the parent directory doesn't exist, raise `PersistenceLoadError("state directory missing")`. That's misconfiguration, and the bot never silently falls back to local disk.
+   - (Rev 2.1) **Write probe.** If `require_mount`, create a temp file in the directory with `tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp")`, write one byte, close and unlink it. An `OSError` raises `PersistenceLoadError("state directory is not writable: <type>")`, so a `ReadOnly` share fails at startup instead of at the first write. The probe name matches the stale-temp pattern in step 3.
 3. **Stale temp cleanup.** Unlink files in the directory matching `^\.{re.escape(name)}\.[a-z0-9_]+\.tmp$` (`mkstemp` uses the alphabet `a-z0-9_`).
    - Log the count at INFO. An unlink error becomes a WARNING and the load continues.
    - This is safe because the CI drain guarantees a single process on deploys (§4.2).
    - In an unplanned overlap, deleting the other process's in-flight temp file makes its `os.replace` fail with `FileNotFoundError`. That process retries next cycle, and no file is torn.
 4. **Read the bytes.**
+   - (Rev 2.1) `os.lstat` the path first. Anything but a regular file (a symlink, valid or dangling, a FIFO, a socket, a device or a directory) raises `PersistenceLoadError("state file is not a regular file")` before anything is opened, and nothing is moved.
+   - (Rev 2.1) Open with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (each where the platform has it) and check `stat.S_ISREG(os.fstat(fd).st_mode)`, so a swap between the `lstat` and the open can't follow a symlink or block on a FIFO. Keep the descriptor's `(st_dev, st_ino)` for step 8.
    - `FileNotFoundError`: start empty (INFO `"No state file; starting empty"`).
    - **Any other `OSError`, including `IsADirectoryError` and `PermissionError`, raises `PersistenceLoadError` and is fatal.** Starting empty on a transient SMB error, or on an unreadable file, would overwrite good state 60 s later.
    - (Rev 2.1) At most `MAX_STATE_FILE_BYTES + 1` bytes (32 MiB + 1) are read. A larger file raises `PersistenceLoadError` and is left untouched.
@@ -667,8 +671,9 @@ No other `fsync` or `replace` error is special-cased (recon).
    - If decoding dropped any nested value, first write the original bytes to a private copy named `{path}.corrupt.<suffix>`, using `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)`. Then set `_version += 1`, so the next commit writes the cleaned state.
    - If that copy fails, raise `PersistenceLoadError`. Never overwrite bytes that weren't set aside.
 8. **Quarantine** (only for a file that was read successfully and whose content failed steps 5–6).
-   - (Rev 2.1) If the state path isn't a regular file (checked with `lstat`, so a symlink is refused), raise `PersistenceLoadError` without moving anything.
-   - (Rev 2.1) Otherwise copy the bytes that were read into a new `{path}.corrupt.{suffix}` file, created with `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)` and fsynced, then unlink the original. It isn't renamed, so local `0644` permissions aren't carried over and an existing backup is never overwritten. The suffix is **always** `f"{utc:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"`.
+   - (Rev 2.1) Step 4 has already refused anything that isn't a regular file, so nothing else reaches quarantine.
+   - (Rev 2.1) Copy the bytes that were read into a new `{path}.corrupt.{suffix}` file, created with `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)` and fsynced. It isn't renamed, so local `0644` permissions aren't carried over and an existing backup is never overwritten. The suffix is **always** `f"{utc:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"`.
+   - (Rev 2.1) Right before the unlink, `os.lstat` the path again. Unlink it only if it is still a regular file with the `(st_dev, st_ino)` read in step 4. If someone replaced it in between, remove the new backup, log a WARNING that the new file is left in place and raise `PersistenceLoadError("state file changed while being quarantined")`; the next start loads the replacement.
    - Then start empty. Log one ERROR naming the quarantine file's basename and the reason class only (for example `json`, `schema`, `nan`), never content.
    - If the copy or the unlink fails, raise `PersistenceLoadError` (fatal).
    - Quarantine files stay private: `file_mode=0600` on the share, `0600` locally. The bot never deletes them (README).
@@ -1133,7 +1138,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
    The checker loads the document with `json.load(sys.stdin)`; there's no TSV parsing. With `-o tsv`, `knack` prints a 3-element list as 3 lines, not one row. It fails with `::error::` lines and exit code 1 unless all of these hold:
    - **Volume.** Exactly one `data` volume, with `storageType == "AzureFile"` and `storageName == "ravebot-data"`.
    - **Mount options.** `mountOptions`, split on `,` with whitespace trimmed, equals **exactly** `{"uid=10001", "gid=10001", "dir_mode=0700", "file_mode=0600"}`, with no duplicates. That rejects `nobrl`, conflicting modes and extra options.
-   - **Mount.** Exactly one mount, with `mountPath == "/home/appuser/data"` and no `subPath`.
+   - **Mount.** Exactly one mount, with `mountPath == "/home/appuser/data"`, no `subPath`, and (Rev 2.1) `readOnly` absent, `null` or `false`.
 
    On failure it prints `::error::Run the one-time provisioning in docs/superpowers/specs/2026-12-14-phase4-persistence-modernization-design.md §4.1`.
    - The projection holds no secrets.
@@ -1502,7 +1507,17 @@ def default_heartbeat_file() -> str:
 
 
 def heartbeat_path() -> str:
-    return (os.environ.get("HEALTHCHECK_FILE") or "").strip() or default_heartbeat_file()
+    raw = (os.environ.get("HEALTHCHECK_FILE") or "").strip() or default_heartbeat_file()
+    return canonical_path(raw)
+
+
+def canonical_path(path) -> str:
+    # (Rev 2.1) realpath on the directory only, with no abspath first, so `link/..`
+    # follows `link` as the kernel does and a symlinked file name is kept.
+    directory, name = os.path.split(os.fspath(path))
+    if name in ("", os.curdir, os.pardir):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(directory or os.curdir), name)
 ```
 
 - **No import-time side effects.** These are functions, not constants. `tempfile.gettempdir()` probes the filesystem on first call, so it isn't called at import.
@@ -1515,19 +1530,22 @@ _FALSE = {"", "0", "false", "no"}
 
 
 class PersistenceConfiguration:
-    path = (config_env.get("PERSISTENCE_PATH") or "").strip() or "bot_state.json"
+    raw_path = (config_env.get("PERSISTENCE_PATH") or "").strip() or "bot_state.json"
     require_mount_value = (config_env.get("PERSISTENCE_REQUIRE_MOUNT") or "").strip().lower()
     if require_mount_value not in _TRUE | _FALSE:
         raise ValueError("PERSISTENCE_REQUIRE_MOUNT must be one of 1, 0, true, false, yes, no")
     require_mount = require_mount_value in _TRUE
-    healthcheck_file = (
+    raw_healthcheck_file = (
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
-    if os.path.normcase(os.path.realpath(path)) == os.path.normcase(
-        os.path.realpath(healthcheck_file)
+    path = canonical_path(raw_path)
+    healthcheck_file = canonical_path(raw_healthcheck_file)
+    if os.path.normcase(path) == os.path.normcase(healthcheck_file) or (
+        os.path.normcase(os.path.abspath(raw_path))
+        == os.path.normcase(os.path.abspath(raw_healthcheck_file))
     ):
         raise ValueError("PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files")
-    del require_mount_value
+    del require_mount_value, raw_path, raw_healthcheck_file
 ```
 
 - **`path`.**
@@ -1536,7 +1554,9 @@ class PersistenceConfiguration:
 - **`require_mount`.** Production sets `PERSISTENCE_REQUIRE_MOUNT=1` from the workflow. Local runs leave it unset.
   - `[author call]` Unknown values raise. A typo such as `ture` must not quietly disable the mount check.
 - **Disjoint paths.** `os.path.realpath` normalises the paths, resolves `..` and follows symlinks for the parts that exist. Equal resolved paths raise. So `post_shutdown`'s heartbeat cleanup (§7.1) can never delete the state file.
-  - (Rev 2.1) Both are also passed through `os.path.normcase`, so `bot_state.json` and `BOT_STATE.JSON` count as the same file on Windows. `JsonPersistence` resolves its directory with `realpath` too, so the file it writes is the one that was compared.
+  - (Rev 2.1) Both are also passed through `os.path.normcase`, so `bot_state.json` and `BOT_STATE.JSON` count as the same file on Windows.
+  - (Rev 2.1) **One canonical form.** `healthcheck.canonical_path` resolves the directory with `realpath` and keeps the file name, with no `abspath` first: `abspath` would collapse `link/..` before following `link`, while the kernel follows `link` first. `settings` stores the canonical `path` and `healthcheck_file`, and `JsonPersistence.filepath` and `healthcheck.heartbeat_path()` use the same helper, so the file each one opens is the one that was compared. On POSIX, with `/base/link -> /other/subdir`, `/base/link/../hb` is `/other/hb` everywhere.
+  - (Rev 2.1) The lexical forms (`normcase(abspath(raw))`) must differ too. `/base/link/../hb` next to a heartbeat at `/base/hb` is two files on POSIX, but it reads as one, so it is refused rather than left to the reader.
 - **`healthcheck_file` and `healthcheck.py` agree** in the container. The image doesn't contain `.env`, because `.dockerignore` excludes `.env` and `.env.*`. So there both read only the process environment:
   - `settings` merges `.env` with `os.environ`, with `os.environ` taking precedence (`settings.py:5-8`);
   - `healthcheck.heartbeat_path()` reads `os.environ` only.
@@ -1616,7 +1636,7 @@ def run() -> int:
     config = PersistenceConfiguration
     persistence = JsonPersistence(config.path, require_mount=config.require_mount)
     logger.info(
-        f"State file: {os.path.abspath(config.path)} (require_mount={config.require_mount})"
+        f"State file: {canonical_path(config.path)} (require_mount={config.require_mount})"
     )
     application = build_application(persistence, heartbeat_path=config.healthcheck_file)
     try:
@@ -1677,9 +1697,13 @@ COPY main.py models.py settings.py persistence.py onboarding.py handler_utils.py
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
 
+# The Azure Files mount (uid=10001, dir_mode=0700) covers /home/appuser/data. The
+# image directory under it is root-owned and read-only, so if the share is missing
+# or drops, appuser can't write state into the container's own filesystem.
 RUN mkdir -p /home/appuser/data \
- && chown -R appuser:appuser /home/appuser/app /home/appuser/data \
- && chmod 0700 /home/appuser/data
+ && chown -R appuser:appuser /home/appuser/app \
+ && chown root:root /home/appuser/data \
+ && chmod 0555 /home/appuser/data
 
 USER appuser
 
@@ -1693,7 +1717,8 @@ CMD ["python", "main.py"]
 
 - **`PYTHONUNBUFFERED=1`** sends log lines to ACA console logs immediately.
 - **`HEALTHCHECK_FILE`** is set in the image environment. The bot (through `settings`) and `healthcheck.py` (through `os.environ`) then read the same value. `.env` is never in the image (§6.2).
-- **The fixed IDs match `mountOptions`** (§4.1). At runtime the Azure Files mount overlays `/home/appuser/data`, and its ownership comes from the mount options. The `mkdir` and `chmod` make the unmounted path usable too.
+- **The fixed IDs match `mountOptions`** (§4.1). At runtime the Azure Files mount overlays `/home/appuser/data`, and its ownership comes from the mount options.
+- (Rev 2.1) **The unmounted `/home/appuser/data` is `root:root` with mode `0555`.** With the share mounted, `appuser` owns the mount and can write. If the share is missing or drops at runtime, the image directory underneath can't be written by `appuser`, so state can't land in the container's ephemeral filesystem. `PERSISTENCE_REQUIRE_MOUNT=1` also makes the startup load create and remove a probe file in the directory (§6.1), so a read-only share fails at startup, not at the first write. A local `docker run` that wants state under `/home/appuser/data` needs a bind mount writable by uid 10001; a named Docker volume would copy the read-only directory.
 - **`--start-period=60s`** covers normal startup:
   - imports, plus `get_me`, plus the state load, plus `post_init`, which writes the first heartbeat;
   - then the updater bootstrap and `start()`.
@@ -1713,7 +1738,8 @@ MAX_AGE_SECONDS = 90
 MAX_FUTURE_SKEW_SECONDS = 30
 
 def default_heartbeat_file() -> str: ...   # §6.2: "/tmp/ravebot-heartbeat" on POSIX; tempfile.gettempdir() on Windows (lazy)
-def heartbeat_path() -> str: ...           # os.environ HEALTHCHECK_FILE (stripped) or default_heartbeat_file()
+def heartbeat_path() -> str: ...           # canonical_path(os.environ HEALTHCHECK_FILE (stripped) or default_heartbeat_file())
+def canonical_path(path) -> str: ...       # §6.2 (Rev 2.1): realpath of the directory + the file name; no abspath first
 def write_heartbeat(path: str) -> None: ...  # atomic: mkstemp in the same dir, write str(time.time()), close, os.replace; no fsync
 def remove_heartbeat(path: str) -> None: ... # os.remove; FileNotFoundError suppressed; other OSError -> logging.getLogger("utils.healthcheck").warning(type name)
 def is_fresh(path: str, *, max_age: float = MAX_AGE_SECONDS, now: float | None = None) -> bool: ...
@@ -1893,7 +1919,13 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 | `test_missing_file_starts_empty` | Empty trees and an INFO log |
 | `test_missing_directory_is_fatal` | Raises `PersistenceLoadError` |
 | `test_require_mount_not_mounted_is_fatal` | `require_mount=True` with `os.path.ismount` patched to `False` raises `PersistenceLoadError`, and nothing is created |
-| `test_require_mount_mounted_loads` | `require_mount=True` with `ismount` patched to `True` loads normally |
+| `test_require_mount_mounted_loads` | `require_mount=True` with `ismount` patched to `True` loads normally, and the write probe leaves only the state file behind |
+| (Rev 2.1) `test_require_mount_probes_that_the_mount_is_writable`, `test_no_write_probe_without_require_mount` | The probe is a `.bot_state.json.*.tmp` `mkstemp` in the state directory, made only with `require_mount` |
+| (Rev 2.1) `test_require_mount_read_only_is_fatal[read-only/denied]`, `test_require_mount_unwritable_directory_is_fatal` | `EROFS`/`EACCES` from the probe, or a real `0555` directory (POSIX, not root), raise `PersistenceLoadError`, and nothing is read or created |
+| (Rev 2.1) `test_symlink_to_valid_state_is_refused`, `test_dangling_symlink_is_refused`, `test_fifo_is_refused_without_blocking` | POSIX. A symlink (valid or dangling) or a FIFO at the state path raises `PersistenceLoadError` before any open, and nothing is moved |
+| (Rev 2.1) `test_fifo_swapped_in_after_lstat_is_refused`, `test_symlink_swapped_in_after_lstat_is_refused` | POSIX. A swap between the `lstat` and the open is refused by the `fstat` check or `O_NOFOLLOW`, without blocking |
+| (Rev 2.1) `test_quarantine_keeps_a_file_replaced_before_unlink` | A file replaced between the read and the unlink is kept with its new bytes, the backup is removed, a WARNING is logged and the load fails |
+| (Rev 2.1) `test_filepath_follows_a_symlink_before_dotdot` | POSIX. `JsonPersistence("base/link/../x").filepath` is `other/x` for `link -> other/subdir`, matching `healthcheck.canonical_path` |
 | `test_unreadable_file_is_fatal[permission/isdir/oserror]` | A read raising `PermissionError`, a directory at the path, or a generic `OSError` raises `PersistenceLoadError`. Nothing is renamed or written |
 | `test_corrupt_file_is_quarantined[...]` | One case each:<br>- invalid UTF-8;<br>- invalid JSON;<br>- an empty file;<br>- a top-level list;<br>- `schema_version` missing, `"1"`, `true` or `0`;<br>- a section that's a list;<br>- **`NaN`**, **`Infinity`** and **`-Infinity`** literals;<br>- **`1e400`**;<br>- nesting deep enough to raise `RecursionError`.<br>**Each leads to:**<br>- a `bot_state.json.corrupt.<UTC>-<8 hex>` file with the original bytes;<br>- empty trees;<br>- one ERROR log with the reason class and no content |
 | `test_quarantine_names_are_unique` | Two quarantines in the same second (clock patched) give two distinct files |
@@ -2037,7 +2069,8 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
   - overrides, including whitespace stripping;
   - `PERSISTENCE_REQUIRE_MOUNT` values `1`, `true`, `YES`, `0`, `no` and `""` map correctly;
   - `"ture"` raises;
-  - `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` resolving to the same file (`tmp_path/x` and `tmp_path/./x`) raise `"PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"`.
+  - `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` resolving to the same file (`tmp_path/x` and `tmp_path/./x`) raise `"PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"`;
+  - (Rev 2.1) POSIX, with `base/link -> other/subdir`: `base/link/../hb` next to a heartbeat at `base/hb` is refused (the lexical forms match), and `base/link/../bot_state.json` is stored as `other/bot_state.json`, equal to `JsonPersistence(raw).filepath`.
 
 **Protected tests** (`test_ra.py`, `test_dice.py`, `test_events_calendar.py`, `test_utils.py`) are unchanged and must pass as they are on PTB 22.6. They did in recon.
 

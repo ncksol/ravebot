@@ -31,7 +31,7 @@ from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
 from dice import process_dice_event
-from healthcheck import remove_heartbeat, write_heartbeat
+from healthcheck import canonical_path, remove_heartbeat, write_heartbeat
 from models import Cache, Event
 from persistence import JsonPersistence, PersistenceLoadError
 from settings import (
@@ -1216,7 +1216,7 @@ def run() -> int:
     config = PersistenceConfiguration
     persistence = JsonPersistence(config.path, require_mount=config.require_mount)
     logger.info(
-        f"State file: {os.path.abspath(config.path)} "
+        f"State file: {canonical_path(config.path)} "
         f"(require_mount={config.require_mount})"
     )
     application = build_application(persistence, heartbeat_path=config.healthcheck_file)

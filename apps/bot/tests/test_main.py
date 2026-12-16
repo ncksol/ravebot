@@ -4108,7 +4108,8 @@ class TestRun:
         )
         patched.remove.assert_called_once_with(config.healthcheck_file)
         info.assert_any_call(
-            f"State file: {os.path.abspath(config.path)} (require_mount=False)"
+            f"State file: {healthcheck.canonical_path(config.path)} "
+            "(require_mount=False)"
         )
 
     def test_run_returns_1_on_load_error(self, config, patched):

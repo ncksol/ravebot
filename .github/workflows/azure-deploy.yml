@@ -440,6 +440,8 @@ jobs:
                       found.append("The data volume must be mounted at /home/appuser/data")
                   if mount.get("subPath") not in (None, ""):
                       found.append("The data volume mount must not use a subPath")
+                  if mount.get("readOnly") not in (None, False):
+                      found.append("The data volume mount must not be read-only")
               return found
 
 

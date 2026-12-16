@@ -1,7 +1,7 @@
 import os
 from dotenv import dotenv_values
 
-from healthcheck import default_heartbeat_file
+from healthcheck import canonical_path, default_heartbeat_file
 
 # Python Environment Variable setup required on System or .env file
 config_env = {
@@ -98,7 +98,7 @@ _FALSE = {"", "0", "false", "no"}
 
 
 class PersistenceConfiguration:
-    path = (config_env.get("PERSISTENCE_PATH") or "").strip() or "bot_state.json"
+    raw_path = (config_env.get("PERSISTENCE_PATH") or "").strip() or "bot_state.json"
     require_mount_value = (
         (config_env.get("PERSISTENCE_REQUIRE_MOUNT") or "").strip().lower()
     )
@@ -107,13 +107,18 @@ class PersistenceConfiguration:
             "PERSISTENCE_REQUIRE_MOUNT must be one of 1, 0, true, false, yes, no"
         )
     require_mount = require_mount_value in _TRUE
-    healthcheck_file = (
+    raw_healthcheck_file = (
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
-    if os.path.normcase(os.path.realpath(path)) == os.path.normcase(
-        os.path.realpath(healthcheck_file)
+    # The same canonical form that JsonPersistence and the heartbeat use, plus
+    # a lexical check so two spellings that look like one file are refused too.
+    path = canonical_path(raw_path)
+    healthcheck_file = canonical_path(raw_healthcheck_file)
+    if os.path.normcase(path) == os.path.normcase(healthcheck_file) or (
+        os.path.normcase(os.path.abspath(raw_path))
+        == os.path.normcase(os.path.abspath(raw_healthcheck_file))
     ):
         raise ValueError(
             "PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"
         )
-    del require_mount_value
+    del require_mount_value, raw_path, raw_healthcheck_file
