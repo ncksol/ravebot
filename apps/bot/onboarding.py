@@ -2,7 +2,7 @@
 
 Pending entries survive restarts in the persisted chat_data. A bootstrap job
 (``restore_onboarding_job``) re-creates the lost warn/kick timers once the job
-queue has started and getUpdates has returned a short page, so the startup
+queue has started and getUpdates has returned an empty page, so the startup
 backlog is already queued. Accepted edges:
 
 - A warning that failed to send is sent again after a restart, and the kick

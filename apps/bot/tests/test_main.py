@@ -3874,18 +3874,19 @@ class TestBuildApplication:
         ("limit", "count", "caught_up"),
         [
             (None, 0, True),
-            (None, 1, True),
-            (None, 99, True),
+            (None, 1, False),
+            (None, 50, False),
+            (None, 99, False),
             (None, 100, False),
-            (5, 4, True),
-            (5, 5, False),
-            (500, 99, True),
-            (500, 100, False),
+            (5, 0, True),
+            (5, 4, False),
         ],
     )
-    async def test_only_a_short_page_means_the_backlog_is_fetched(
+    async def test_only_an_empty_page_means_the_backlog_is_fetched(
         self, tmp_path, limit, count, caught_up
     ):
+        # Telegram can return a short page while more updates are pending,
+        # for example when the response reaches its size cap.
         _, app = self._build(tmp_path)
 
         with self._page(count):
@@ -3895,7 +3896,7 @@ class TestBuildApplication:
         assert onboarding._has_polled(app) is caught_up
 
     @pytest.mark.asyncio
-    async def test_a_full_page_waits_for_the_next_short_page(self, tmp_path):
+    async def test_pages_with_updates_wait_for_the_next_empty_page(self, tmp_path):
         _, app = self._build(tmp_path)
 
         with self._page(100):
@@ -3907,9 +3908,12 @@ class TestBuildApplication:
             with pytest.raises(NetworkError):
                 await app.bot.get_updates(offset=101, timeout=10)
         assert onboarding._has_polled(app) is False
-
         with self._page(3):
             await app.bot.get_updates(offset=101, timeout=10)
+        assert onboarding._has_polled(app) is False
+
+        with self._page(0):
+            await app.bot.get_updates(offset=104, timeout=10)
         assert onboarding._has_polled(app) is True
         with self._page(100):
             await app.bot.get_updates(offset=104, timeout=10)

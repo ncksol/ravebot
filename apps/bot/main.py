@@ -27,7 +27,7 @@ from telegram.ext import (
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ChatType, MessageLimit, ParseMode, PollingLimit
+from telegram.constants import ChatType, MessageLimit, ParseMode
 from telegram.constants import MessageEntityType
 
 from ra import process_ra_event
@@ -1140,10 +1140,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 class StartupCatchupBot(ExtBot):
     """An ``ExtBot`` that records when ``getUpdates`` has fetched the backlog.
 
-    ``caught_up`` turns true once a call has returned and decoded a page that
-    is shorter than its limit, so every update queued while the bot was down
-    is already in PTB's update queue. A failed call, a decoding error or a
-    full page leaves it as it was.
+    ``caught_up`` turns true once a call has returned and decoded an empty
+    page, so every update queued while the bot was down is already in PTB's
+    update queue. A short page doesn't prove that: Telegram can cut a page
+    short, for example at its response size cap, while more updates wait. A
+    failed call, a decoding error or a page with updates leaves it as it was.
     """
 
     __slots__ = ("_caught_up",)
@@ -1162,11 +1163,7 @@ class StartupCatchupBot(ExtBot):
         updates = await super().get_updates(
             offset, limit, timeout, allowed_updates, **kwargs
         )
-        # Telegram returns at most 100 updates, which is also its default.
-        page = PollingLimit.MAX_LIMIT
-        if isinstance(limit, int) and PollingLimit.MIN_LIMIT <= limit < page:
-            page = limit
-        if len(updates) < page:
+        if not updates:
             self._caught_up = True
         return updates
 
