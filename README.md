@@ -106,7 +106,7 @@ Production announcement updates are configured at deployment time. The deploy wo
 
 ## State and storage
 
-The bot keeps its state, such as the chats enabled with `/set`, the weekly events cache and pending new-member checks, in one schema-versioned JSON file that is written atomically. `PERSISTENCE_PATH` sets its location; the default is `bot_state.json` in the working directory.
+The bot keeps its state, such as the chats enabled with `/set`, the weekly events cache and pending new-member checks, in one schema-versioned JSON file that is written atomically. `PERSISTENCE_PATH` sets its location; the default is `bot_state.json` in the working directory. The repository's `.gitignore` covers the default `bot_state.json` and its temporary files, but not a file with another name, so if you set a custom `PERSISTENCE_PATH` for local runs, put it outside the git repository or under a git-ignored path, so that the community data in it is never picked up by `git add`.
 
 In production an Azure Files share is mounted at `/home/appuser/data`. The deploy workflow points `PERSISTENCE_PATH` at `/home/appuser/data/bot_state.json` and sets `PERSISTENCE_REQUIRE_MOUNT=1`, so the bot refuses to start without the share. Because each deploy stops the old replica before it starts the new one, only one instance ever writes the file. Avoid editing the Container App in the Azure Portal while the bot is running: a change that creates a new revision can start a second replica next to the first.
 
