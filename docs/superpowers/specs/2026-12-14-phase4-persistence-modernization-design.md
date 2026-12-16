@@ -1607,7 +1607,7 @@ WORKDIR /home/appuser/app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY main.py models.py settings.py persistence.py onboarding.py handler_utils.py healthcheck.py events_calendar.py ra.py dice.py text.py utils.py graphql_query_template.json ./
 
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
@@ -1639,6 +1639,7 @@ CMD ["python", "main.py"]
   - An image run without the volume uses `bot_state.json` in the workdir, which is obviously ephemeral.
   - The deployed value and `PERSISTENCE_REQUIRE_MOUNT=1` come from the workflow (§4.3).
 - `APP_VERSION` and the `COPY` order are unchanged (`Dockerfile:9-17`). The old `HEALTHCHECK` (`:26-27`) imported `main`, which needs every secret. It's replaced.
+- (Rev 2.1) **The runtime `COPY` names each runtime file** instead of `COPY . .`. A local state file, a `.corrupt.*` backup or any other stray file under `apps/bot/` then can't end up in the image, even when its name isn't in `.dockerignore`. A new runtime module must be added to this list.
 
 ### 7.3 `apps/bot/healthcheck.py` (new, stdlib only)
 
@@ -1676,6 +1677,7 @@ if __name__ == "__main__":
 - **Root `.gitignore`:**
   - keep `/bot_data` and `bot_data` (`:135-136`);
   - add `bot_state.json*` and `.bot_state.json.*`, which cover the state, quarantine and temp files.
+- (Rev 2.1) Both files also ignore `*.corrupt.*`, so quarantine backups of a custom `PERSISTENCE_PATH` (`<path>.corrupt.<UTC time>-<hex>`) are ignored too.
 
 ## 8. Section F: tooling and documentation sync
 

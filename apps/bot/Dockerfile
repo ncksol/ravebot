@@ -12,7 +12,7 @@ WORKDIR /home/appuser/app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY main.py models.py settings.py persistence.py onboarding.py handler_utils.py healthcheck.py events_calendar.py ra.py dice.py text.py utils.py graphql_query_template.json ./
 
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}

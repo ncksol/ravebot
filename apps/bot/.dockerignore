@@ -45,6 +45,7 @@ docs/
 bot_data*
 bot_state.json*
 .bot_state.json.*
+*.corrupt.*
 
 # Environment variables
 .env
