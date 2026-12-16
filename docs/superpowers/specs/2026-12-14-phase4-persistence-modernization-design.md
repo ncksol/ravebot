@@ -113,10 +113,11 @@ Revision 2 was approved and built as written, except for the changes below. Text
 - **Operation polling.** After a 202, `arm_action.py` polls the `Azure-AsyncOperation` URL, or else the `Location` URL, until it finishes, before any other ARM call.
   - A 202 with neither header fails the step.
   - On `Azure-AsyncOperation`, the body must be JSON with a string `status`.
-  - On `Location`, a terminal 200 with an empty body, or a JSON object without `status`, counts as done, which is what the rehearsal returned. The Stop API reference likewise documents only `Location` and `Retry-After` on the 202 and a container app body on the 200.
+  - On `Location`, a terminal 2xx (200, 201 or 204) with an empty body, or a JSON object without `status`, counts as done, which is what the rehearsal returned (a 200). The Stop API reference likewise documents only `Location` and `Retry-After` on the 202 and a container app body on the 200.
   - Invalid JSON, a non-object body and a `status` that isn't a string fail the step on both.
-  - **Strict JSON.** Every ARM body is parsed with `parse_constant` and `parse_float` hooks. `NaN`, `Infinity` and `-Infinity` aren't JSON. A number such as `1e999` is valid JSON syntax, but it overflows to a non-finite float, so it's rejected as out of range. Either way the body is invalid: an operation body fails the step, and an error body reads as "no error code". An empty `Location` 200 body, or a JSON object without `status`, still counts as done.
-- **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It polls the stop operation to a terminal 200, then records the runner's monotonic uptime (the first field of `/proc/uptime`) as `stop_mono`. Then it checks `Stopped` and the replica counts:
+  - **Strict UTF-8.** An operation body must be UTF-8 with no byte order mark; UTF-16, a lone surrogate or any other invalid byte fails the step. Only JSON's own whitespace (space, tab, CR and LF) makes a body empty, so a vertical tab, a form feed or U+00A0 doesn't.
+  - **Strict JSON.** Every ARM body is parsed with `parse_constant` and `parse_float` hooks. `NaN`, `Infinity` and `-Infinity` aren't JSON. A number such as `1e999` is valid JSON syntax, but it overflows to a non-finite float, so it's rejected as out of range. Either way the body is invalid: an operation body fails the step, and an error body reads as "no error code". An empty `Location` 2xx body, or a JSON object without `status`, still counts as done.
+- **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It polls the stop operation to a terminal 2xx, then records the runner's monotonic uptime (the first field of `/proc/uptime`) as `stop_mono`. Then it checks `Stopped` and the replica counts:
   - every active revision must report an integer `replicas == 0`;
   - `check_revisions.py` deliberately skips an inactive older revision that reports `replicas: null`: Azure doesn't run replicas for an inactive revision, so a missing count there can't hide a running one. The rehearsal saw a literal `0` for drained revisions. An inactive revision that does report a count must report 0.
 
@@ -932,7 +933,7 @@ try {
   - `[author call]` Restricting the firewall to the environment's outbound IPs isn't viable on Consumption without a VNet.
   - Share-level backup or snapshots are an operator option and out of scope.
 
-**Step 5: stop the bot and wait for zero replicas.** This uses the same mechanism as the workflow drain (§4.2). (Rev 2.1) As in the workflow, poll the stop operation to a terminal HTTP 200 before any other ARM call, check that the app is stopped, then wait `max(grace, 60) + 5` s from the moment the operation finished. `az rest` returns no response headers, so this step reads the operation URL with `Invoke-WebRequest`. The helpers apply the same rules as the workflow's `arm_action.py` and `check_revisions.py`.
+**Step 5: stop the bot and wait for zero replicas.** This uses the same mechanism as the workflow drain (§4.2). (Rev 2.1) As in the workflow, poll the stop operation to a terminal 2xx answer (200, 201 or 204) before any other ARM call, check that the app is stopped, then wait `max(grace, 60) + 5` s from the moment the operation finished. `az rest` returns no response headers, so this step sends the stop and the polls with .NET's `HttpClient`, not `Invoke-WebRequest`: in PowerShell 7.4 and later, `-TimeoutSec` is only the connection timeout and doesn't bound reading the body (with PowerShell 7.6, `-TimeoutSec 3` waited 30 s on a body that stalled). Each request gets a cancellation token armed for the time left of 180 s, which covers the headers and the body. The helpers apply the same rules as the workflow's `arm_action.py` and `check_revisions.py`.
 
 ```powershell
 $APP_ID = az containerapp show -g $RG -n $APP --query id -o tsv; Assert-Az "show id"
@@ -946,8 +947,8 @@ function Get-ArmUri([string]$url, [string]$header) {
   return $u
 }
 function Test-FiniteJson([Text.Json.JsonElement]$e) {
-  # NaN and Infinity aren't JSON, and JsonDocument rejects them. 1e999 is JSON but
-  # reads as infinity, so it's refused as out of range, as in CI.
+  # NaN and Infinity aren't JSON, and JsonDocument rejects them. 1e999 is valid JSON
+  # syntax, but the number is out of range and reads as infinity, so it's refused, as in CI.
   switch ($e.ValueKind) {
     "Number" { $x = 0.0; return ($e.TryGetDouble([ref]$x) -and [double]::IsFinite($x)) }
     "Object" { foreach ($p in $e.EnumerateObject()) { if (-not (Test-FiniteJson $p.Value)) { return $false } } }
@@ -957,14 +958,15 @@ function Test-FiniteJson([Text.Json.JsonElement]$e) {
 }
 function Get-OperationState([string]$body, [string]$header) {
   # Azure-AsyncOperation: the body must carry a string status. Location: an empty body,
-  # or a JSON object without status, is the finished result.
-  if ([string]::IsNullOrWhiteSpace($body)) {
+  # or a JSON object without status, is the finished result. Only JSON's own whitespace
+  # (space, tab, CR and LF) makes a body empty, so U+00A0 doesn't.
+  if ($body -match '^[ \t\r\n]*$') {
     if ($header -eq "Location") { return "done" }
     throw "the stop operation returned an empty body"
   }
   try { $doc = [Text.Json.JsonDocument]::Parse($body) } catch { throw "the stop operation returned a body that is not JSON" }
   try {
-    if (-not (Test-FiniteJson $doc.RootElement)) { throw "the stop operation returned a body that is not JSON" }
+    if (-not (Test-FiniteJson $doc.RootElement)) { throw "the stop operation returned a number out of range" }
     if ($doc.RootElement.ValueKind -ne "Object") { throw "the stop operation returned a body that is not a JSON object" }
     $s = [Text.Json.JsonElement]::new()
     if (-not $doc.RootElement.TryGetProperty("status", [ref]$s)) {
@@ -981,35 +983,61 @@ function Get-OperationState([string]$body, [string]$header) {
 $TOKEN = az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv
 Assert-Az "token"
 $clock = [Diagnostics.Stopwatch]::StartNew()   # 180 s for the POST and the whole poll
-function Get-TimeoutSec {
+$strict = New-Object System.Text.UTF8Encoding($false, $true)   # invalid UTF-8 throws instead of becoming U+FFFD
+function Send-Arm([System.Net.Http.HttpMethod]$method, [Uri]$uri) {
+  # The token cancels the whole request, body included, when the 180 s run out.
   $rem = 180 - $clock.Elapsed.TotalSeconds
   if ($rem -le 0) { throw "the stop operation did not finish within 180 s" }
-  return [math]::Max(1, [int][math]::Ceiling($rem))
+  $cts = [System.Threading.CancellationTokenSource]::new()
+  $cts.CancelAfter([TimeSpan]::FromSeconds($rem))
+  $req = [System.Net.Http.HttpRequestMessage]::new($method, $uri)
+  try {
+    $req.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $TOKEN)
+    $resp = $http.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token).GetAwaiter().GetResult()
+    try {
+      $bytes = $resp.Content.ReadAsByteArrayAsync($cts.Token).GetAwaiter().GetResult()
+      $found = @{}
+      foreach ($name in "Azure-AsyncOperation", "Location") {
+        $values = $null
+        if ($resp.Headers.TryGetValues($name, [ref]$values)) { $found[$name] = @($values | Where-Object { $_ })[0] }
+      }
+      return [pscustomobject]@{ Status = [int]$resp.StatusCode; Headers = $found; Bytes = $bytes }
+    } finally { $resp.Dispose() }
+  } catch {
+    if ($cts.IsCancellationRequested) { throw "the stop operation did not finish within 180 s" }
+    throw
+  } finally { $req.Dispose(); $cts.Dispose() }
 }
+$http = $null
 try {
-  $auth = @{ Authorization = "Bearer $TOKEN" }
-  $r = Invoke-WebRequest -UseBasicParsing -Method Post -Headers $auth -MaximumRedirection 0 `
-    -TimeoutSec (Get-TimeoutSec) -Uri "https://management.azure.com$APP_ID/stop?api-version=2025-01-01"
-  if ($r.StatusCode -eq 202) {
+  $handler = [System.Net.Http.HttpClientHandler]::new()
+  $handler.AllowAutoRedirect = $false   # a redirect is an error, never followed
+  $http = [System.Net.Http.HttpClient]::new($handler)
+  $http.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan   # each request has its own deadline
+  $r = Send-Arm ([System.Net.Http.HttpMethod]::Post) "https://management.azure.com$APP_ID/stop?api-version=2025-01-01"
+  if ($r.Status -eq 202) {
     $op = $null; $kind = $null
     foreach ($header in "Azure-AsyncOperation", "Location") {
-      $value = if ($r.Headers.ContainsKey($header)) { @($r.Headers[$header]) | Where-Object { $_ } | Select-Object -First 1 }
-      if ($value) { $op = Get-ArmUri $value $header; $kind = $header; break }
+      if ($r.Headers[$header]) { $op = Get-ArmUri $r.Headers[$header] $header; $kind = $header; break }
     }
     if (-not $op) { throw "stop returned 202 with no operation URL" }
     do {
       if ($clock.Elapsed.TotalSeconds + 5 -gt 180) { throw "the stop operation did not finish within 180 s" }
       Start-Sleep -Seconds 5
-      $p = Invoke-WebRequest -UseBasicParsing -Method Get -Headers $auth -MaximumRedirection 0 `
-        -TimeoutSec (Get-TimeoutSec) -Uri $op
+      $p = Send-Arm ([System.Net.Http.HttpMethod]::Get) $op
       $state = "running"
-      if ($p.StatusCode -in 200, 201, 204) {
-        $body = if ($p.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($p.Content) } else { [string]$p.Content }
+      if ($p.Status -in 200, 201, 204) {
+        try { $body = $strict.GetString($p.Bytes) } catch { throw "the stop operation returned a body that is not UTF-8" }
         $state = Get-OperationState $body $kind
-      } elseif ($p.StatusCode -ne 202) { throw "polling the stop operation returned HTTP $($p.StatusCode)" }
+      } elseif ($p.Status -ne 202) { throw "polling the stop operation returned HTTP $($p.Status)" }
     } until ($state -eq "done")
-  } elseif ($r.StatusCode -notin 200, 204) { throw "stop returned HTTP $($r.StatusCode)" }
-} finally { Remove-Variable TOKEN, auth -ErrorAction SilentlyContinue }
+  } elseif ($r.Status -notin 200, 204) { throw "stop returned HTTP $($r.Status)" }
+  # An answer that arrives when the 180 s are over doesn't count.
+  if ($clock.Elapsed.TotalSeconds -ge 180) { throw "the stop operation did not finish within 180 s" }
+} finally {
+  if ($http) { $http.Dispose() }
+  Remove-Variable TOKEN, http, handler -ErrorAction SilentlyContinue
+}
 $stopped = [Diagnostics.Stopwatch]::StartNew()   # the grace period counts from here
 $live = az rest --method get --url "https://management.azure.com$APP_ID`?api-version=2025-01-01" `
   --query "{runningStatus: properties.runningStatus, grace: properties.template.terminationGracePeriodSeconds}" -o json
@@ -1036,9 +1064,9 @@ if ($left -gt 0) { Start-Sleep -Seconds ([math]::Ceiling($left)) }
 - (Rev 2.1) **Wait at least `max(grace, 60) + 5` s after the stop operation finished before step 6** (65 s unless the live grace is longer; the snippet ends with this wait). The live app may still have ACA's 30 s default, and step 6 sets 60 s, so the wait covers whichever is longer. Azure reports `Stopped` with 0 replicas about 1 s after the stop, before the old process has exited and before the stop operation has finished (rehearsal, Revision 2.1 addendum). An ARM call made while the operation runs fails with 409 `ContainerAppOperationInProgress`.
 - (Rev 2.1) **Every failure throws**, and `$ErrorActionPreference = "Stop"` ends the runbook before step 6:
   - an operation URL that isn't `https://management.azure.com` on port 443 with no user info is refused before the token is sent to it;
-  - a 409 or any other error status, a 202 with no operation URL, or an operation that ends `Failed` or `Canceled`;
-  - an operation body that breaks the `arm_action.py` rules for its header: on `Azure-AsyncOperation`, a 200 needs a JSON object with a string `status`, so `{}` and `{"status": null}` throw; on `Location`, an empty body or a JSON object without `status` is done, but a `status` that isn't a string throws. `NaN`, `Infinity` and `1e999` make the body invalid on both;
-  - no terminal 200 within 180 s of the POST. Every request's `-TimeoutSec` is the time left, so a hung request can't outlast that budget;
+  - a 409 or any other error status, a 3xx (a redirect isn't followed), a 202 with no operation URL, or an operation that ends `Failed` or `Canceled`;
+  - an operation body that breaks the `arm_action.py` rules for its header: on `Azure-AsyncOperation`, a terminal 2xx needs a JSON object with a string `status`, so `{}` and `{"status": null}` throw; on `Location`, an empty body or a JSON object without `status` is done, but a `status` that isn't a string throws. On both, the body must be strict UTF-8 with no byte order mark, and only space, tab, CR and LF make it empty (U+00A0 doesn't), as in CI. `NaN` and `Infinity` aren't JSON, and `1e999` is a JSON number out of range: each makes the body invalid on both;
+  - no terminal 2xx within 180 s of the POST. Each request, body included, is cancelled when the 180 s run out, and an answer that arrives at or after 180 s doesn't count;
   - a failed `az` query, a `runningStatus` other than `Stopped`, or a revision that doesn't report 0 replicas. An inactive revision may report `null`, as in `check_revisions.py`.
 
   If step 5 throws, don't go on to step 6. Find the cause, then run step 5 again: a `stop` on a stopped app is accepted (rehearsal).

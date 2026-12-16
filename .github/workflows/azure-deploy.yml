@@ -599,6 +599,7 @@ jobs:
           )
           RETRY = {409, 429, 500, 502, 503, 504}
           NETWORK_ERRORS = (OSError, http.client.HTTPException)
+          JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -676,8 +677,9 @@ jobs:
 
 
           def parse_json(text):
-              # Python's json accepts NaN, Infinity and numbers such as 1e999 that
-              # overflow to infinity; none of them is JSON, so the body is invalid.
+              # Python's json accepts NaN and Infinity, which aren't JSON, and reads a
+              # JSON number such as 1e999 as infinity, out of range: each makes the
+              # body invalid.
               return json.loads(text, parse_constant=reject_constant, parse_float=finite_float)
 
 
@@ -722,9 +724,14 @@ jobs:
           def operation_state(body, kind):
               # An Azure-AsyncOperation status resource always has a status. A
               # Location result is the finished resource or an empty body, with
-              # no status to read: the rehearsal's terminal 200 had none.
-              text = (body or b"").strip()
-              if not text:
+              # no status to read: the rehearsal's terminal 200 had none. The body
+              # is strict UTF-8 with no BOM (json.loads on bytes would also take
+              # UTF-16 and lone surrogates), and only JSON's own whitespace is empty.
+              try:
+                  text = (body or b"").decode("utf-8")
+              except UnicodeDecodeError:
+                  return "invalid", "a body that is not UTF-8"
+              if JSON_SPACE.fullmatch(text):
                   if kind == "Location":
                       return "done", "no body"
                   return "invalid", "an empty body"
