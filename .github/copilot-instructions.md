@@ -31,7 +31,7 @@ The bot runs in long-polling mode (no webhooks).
 
 ## Testing
 
-The test suite lives in `apps/bot/tests/` (1247 tests: 966 at `9bb4e6d` plus 281 Phase 4 tests). Install everything with `pip install -r requirements-dev.txt` from the repository root, then run pytest from `apps/bot`:
+The test suite lives in `apps/bot/tests/` (1281 tests: 966 at `9bb4e6d` plus 315 Phase 4 tests). Install everything with `pip install -r requirements-dev.txt` from the repository root, then run pytest from `apps/bot`:
 
 ```bash
 cd apps/bot
