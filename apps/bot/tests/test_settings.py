@@ -325,6 +325,41 @@ def test_two_names_for_one_existing_file_clash(monkeypatch, tmp_path):
         reload_settings(monkeypatch, env=env)
 
 
+@pytest.mark.parametrize("parents", ["same", "vanished"])
+def test_names_differing_in_case_under_one_directory_spelled_twice(
+    monkeypatch, tmp_path, parents
+):
+    # Stands in for /mnt/share/Group and /mnt/share/GROUP on a case-insensitive
+    # SMB mount, before either file exists.
+    group, upper = tmp_path / "Group", tmp_path / "GROUP-alias"
+    group.mkdir()
+    upper.mkdir()
+    pair = {os.path.normcase(os.path.realpath(p)) for p in (group, upper)}
+    real_samefile = os.path.samefile
+
+    def samefile(a, b):
+        if {os.path.normcase(os.path.realpath(p)) for p in (a, b)} == pair:
+            if parents == "vanished":
+                raise FileNotFoundError(a)
+            return True
+        return real_samefile(a, b)
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    env = {
+        "PERSISTENCE_PATH": str(group / "state.json"),
+        "HEALTHCHECK_FILE": str(upper / "STATE.JSON"),
+    }
+
+    if parents == "same":
+        with pytest.raises(ValueError, match="must be different files"):
+            reload_settings(monkeypatch, env=env)
+    else:
+        settings = reload_settings(monkeypatch, env=env)
+        assert settings.PersistenceConfiguration.path.endswith("state.json")
+    assert not (group / "state.json").exists()
+    assert not (upper / "STATE.JSON").exists()
+
+
 @pytest.mark.parametrize("name", ["PERSISTENCE_PATH", "HEALTHCHECK_FILE"])
 @pytest.mark.parametrize(
     "suffix",

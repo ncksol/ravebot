@@ -42,6 +42,18 @@ def _file_path(name: str, raw: str) -> str:
         raise ValueError(f"{name} must name a file, not a directory") from None
 
 
+def _same_existing(path: str, other: str) -> bool:
+    """Whether two existing paths are one file or directory; False if gone."""
+    try:
+        return (
+            os.path.exists(path)
+            and os.path.exists(other)
+            and os.path.samefile(path, other)
+        )
+    except OSError:
+        return False
+
+
 def _may_be_one_file(path: str, raw: str, other: str, raw_other: str) -> bool:
     """Whether two configured paths could open the same file."""
     if os.path.normcase(path) == os.path.normcase(other):
@@ -51,18 +63,17 @@ def _may_be_one_file(path: str, raw: str, other: str, raw_other: str) -> bool:
     ):
         return True
     # A case-insensitive mount, such as Azure Files over SMB, can make two
-    # names in one directory one file on any OS.
+    # names in one directory one file on any OS. The directory itself may be
+    # spelled two ways, such as Group and GROUP, before either file exists.
     directory, name = os.path.split(path)
     other_directory, other_name = os.path.split(other)
-    if (
+    if name.casefold() == other_name.casefold() and (
         os.path.normcase(directory) == os.path.normcase(other_directory)
-        and name.casefold() == other_name.casefold()
+        or _same_existing(directory, other_directory)
     ):
         return True
     # Hard links and Windows short names are other names for an existing file.
-    return (
-        os.path.exists(path) and os.path.exists(other) and os.path.samefile(path, other)
-    )
+    return _same_existing(path, other)
 
 
 class RAConfiguration:
