@@ -482,7 +482,7 @@ jobs:
           # the image changes. Azure reports Stopped with zero replicas within
           # seconds, while the old process can still be flushing state until its
           # grace period ends, so the start step always waits until grace + 5 s
-          # after the stop was accepted.
+          # after the stop operation finished, timed on the monotonic clock.
           cat > "$RUNNER_TEMP/check_revisions.py" <<'PY'
           import json
           import sys
@@ -586,7 +586,6 @@ jobs:
           import urllib.parse
           import urllib.request
           from time import monotonic, sleep
-          from time import time as wall_time
 
           HOST = "management.azure.com"
           API = "api-version=2025-01-01"
@@ -663,9 +662,26 @@ jobs:
               return min(max(seconds, 1), 15)
 
 
+          def reject_constant(name):
+              raise ValueError(f"{name} is not valid JSON")
+
+
+          def finite_float(text):
+              value = float(text)
+              if not math.isfinite(value):
+                  raise ValueError("a number out of range")
+              return value
+
+
+          def parse_json(text):
+              # Python's json accepts NaN, Infinity and numbers such as 1e999 that
+              # overflow to infinity; none of them is JSON, so the body is invalid.
+              return json.loads(text, parse_constant=reject_constant, parse_float=finite_float)
+
+
           def error_code(body):
               try:
-                  code = json.loads(body)["error"]["code"]
+                  code = parse_json(body)["error"]["code"]
               except (ValueError, TypeError, KeyError, RecursionError):
                   return "no error code"
               if isinstance(code, str) and re.fullmatch(r"[\w.]{1,100}", code):
@@ -711,7 +727,7 @@ jobs:
                       return "done", "no body"
                   return "invalid", "an empty body"
               try:
-                  doc = json.loads(text)
+                  doc = parse_json(text)
               except (ValueError, RecursionError):
                   return "invalid", "a body that is not JSON"
               if not isinstance(doc, dict):
@@ -736,7 +752,6 @@ jobs:
               parser.add_argument("action", choices=("stop", "start"))
               parser.add_argument("app_id")
               parser.add_argument("--timeout", type=int, required=True)
-              parser.add_argument("--epoch-file")
               args = parser.parse_args(argv)
               action = args.action
               if not APP_ID.fullmatch(args.app_id):
@@ -762,11 +777,6 @@ jobs:
                       fail(f"POST {action} was not accepted within {args.timeout} s ({reason})")
                   print(f"POST {action}: {reason}; retrying in {wait} s", flush=True)
                   sleep(wait)
-              # The old replica gets SIGTERM once the stop is accepted; record the
-              # acceptance time, rounded up, as the start of its grace period.
-              if args.epoch_file:
-                  with open(args.epoch_file, "w", encoding="ascii") as f:
-                      f.write(f"{math.ceil(wall_time())}\n")
               print(f"POST {action}: HTTP {status} after {monotonic() - begun:.1f} s", flush=True)
               if status != 202:
                   return 0
@@ -804,6 +814,87 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           PY
+          # Every step of this job runs on the same runner, so the kernel's
+          # monotonic uptime is one clock across steps: NTP never steps it, unlike
+          # the wall clock (date, bash SECONDS).
+          cat > "$RUNNER_TEMP/clock.py" <<'PY'
+          import math
+          import re
+          import sys
+          from time import monotonic, sleep
+
+          UPTIME = "/proc/uptime"
+          GRACE = re.compile(r"0|[1-9][0-9]{0,3}")
+          MARK = re.compile(r"(0|[1-9][0-9]{0,11})(\.[0-9]{1,9})?")
+
+
+          def uptime():
+              try:
+                  with open(UPTIME, encoding="ascii") as f:
+                      value = float(f.read().split()[0])
+              except (OSError, ValueError, IndexError):
+                  return None
+              if not math.isfinite(value) or value < 0:
+                  return None
+              return value
+
+
+          def pause(seconds):
+              end = monotonic() + seconds
+              while True:
+                  left = end - monotonic()
+                  if left <= 0:
+                      return
+                  sleep(left)
+
+
+          def wait(grace_text, mark_text):
+              # Start no sooner than grace + 5 s after the stop operation finished.
+              # Without a usable mark, wait the whole grace + 5 s from now.
+              grace = int(grace_text) if GRACE.fullmatch(grace_text) else 60
+              limit = grace + 5
+              remaining = limit
+              now = uptime()
+              if MARK.fullmatch(mark_text) and now is not None:
+                  mark = float(mark_text)
+                  if now >= mark:
+                      remaining = max(0, math.ceil(limit - (now - mark)))
+              if remaining > 0:
+                  print(f"Waiting {remaining} s for the old replica's {grace} s grace period to end", flush=True)
+                  pause(remaining)
+              return 0
+
+
+          def left(start_text, budget_text):
+              now = uptime()
+              if not MARK.fullmatch(start_text) or not GRACE.fullmatch(budget_text) or now is None:
+                  return 1
+              start = float(start_text)
+              if now < start:
+                  return 1
+              print(max(0, math.floor(start + int(budget_text) - now)))
+              return 0
+
+
+          def main(argv=None):
+              args = sys.argv[1:] if argv is None else argv
+              if args == ["now"]:
+                  now = uptime()
+                  if now is None:
+                      return 1
+                  print(f"{now:.2f}")
+                  return 0
+              if len(args) == 3 and args[0] == "wait":
+                  return wait(args[1], args[2])
+              if len(args) == 3 and args[0] == "left":
+                  return left(args[1], args[2])
+              print("usage: clock.py now | wait <grace> <mark> | left <start> <budget>", file=sys.stderr)
+              return 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
           APP_ID="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query id -o tsv --only-show-errors)"
           if [ -z "$APP_ID" ]; then
             echo "::error::Could not read the container app ID"
@@ -833,13 +924,19 @@ jobs:
           fi
           rc=0
           python3 "$RUNNER_TEMP/arm_action.py" stop "$APP_ID" \
-            --timeout "$((deadline - SECONDS))" --epoch-file "$RUNNER_TEMP/stop_epoch" || rc=$?
-          if [ -s "$RUNNER_TEMP/stop_epoch" ]; then
-            echo "stop_epoch=$(cat "$RUNNER_TEMP/stop_epoch")" >> "$GITHUB_OUTPUT"
-          fi
+            --timeout "$((deadline - SECONDS))" || rc=$?
           if [ "$rc" -ne 0 ]; then
             echo "::error::The app did not stop; the image was not updated"
             exit 1
+          fi
+          # The grace period is counted from here, once the stop operation has
+          # finished. The old replica got SIGTERM no later than this: in the
+          # rehearsal it came about 0.1 s after the POST, and the operation
+          # finished at 6.6 s. With no mark, the start waits the whole grace + 5 s.
+          if stop_mono="$(python3 "$RUNNER_TEMP/clock.py" now)"; then
+            echo "stop_mono=${stop_mono}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::/proc/uptime is unreadable; the start waits the full grace period"
           fi
           drained() {
             local state revisions
@@ -897,26 +994,16 @@ jobs:
         env:
           APP_ID: ${{ steps.drain.outputs.app_id }}
           GRACE: ${{ steps.drain.outputs.grace }}
-          STOP_EPOCH: ${{ steps.drain.outputs.stop_epoch }}
+          STOP_MONO: ${{ steps.drain.outputs.stop_mono }}
         run: |
           set -euo pipefail
           # The old replica is killed at the latest when its grace period ends.
           # Start only after that, so the new replica loads the old one's final
           # state write instead of racing it. The wait is never skipped: with no
-          # known stop time it is the full grace period + 5 s.
+          # usable stop mark it is the full grace period + 5 s.
           grace="${GRACE:-}"
           if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
-          limit=$((grace + 5))
-          remaining="$limit"
-          if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
-            elapsed=$(($(date +%s) - STOP_EPOCH))
-            if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
-            remaining=$((limit - elapsed))
-          fi
-          if [ "$remaining" -gt 0 ]; then
-            echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
-            sleep "$remaining"
-          fi
+          python3 "$RUNNER_TEMP/clock.py" wait "$grace" "${STOP_MONO:-}"
           python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180
           ARM="https://management.azure.com${APP_ID}"
           API="api-version=2025-01-01"
@@ -1068,7 +1155,7 @@ jobs:
         env:
           APP_ID: ${{ steps.drain.outputs.app_id }}
           GRACE: ${{ steps.drain.outputs.grace }}
-          STOP_EPOCH: ${{ steps.drain.outputs.stop_epoch }}
+          STOP_MONO: ${{ steps.drain.outputs.stop_mono }}
         run: |
           set -euo pipefail
           echo "::error::Deploy failed after the app was stopped; starting the latest revision"
@@ -1077,16 +1164,9 @@ jobs:
           # never skipped.
           grace="${GRACE:-}"
           if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
-          limit=$((grace + 5))
-          remaining="$limit"
-          if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
-            elapsed=$(($(date +%s) - STOP_EPOCH))
-            if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
-            remaining=$((limit - elapsed))
-          fi
-          if [ "$remaining" -gt 0 ]; then
-            echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
-            sleep "$remaining"
+          if ! python3 "$RUNNER_TEMP/clock.py" wait "$grace" "${STOP_MONO:-}"; then
+            echo "Waiting $((grace + 5)) s for the old replica's ${grace} s grace period to end"
+            sleep "$((grace + 5))"
           fi
           # arm_action.py retries while another operation is still in flight (HTTP 409).
           if ! python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180; then
@@ -1098,8 +1178,12 @@ jobs:
           state=""
           latest=""
           healthy=false
-          # 36 checks 5 s apart: at least 180 s.
-          for ((attempt = 1; attempt <= 36; attempt++)); do
+          # Check for 180 s on the monotonic clock, however long each az call
+          # takes. bash SECONDS follows the wall clock, so it is only the fallback
+          # for a runner without /proc/uptime.
+          begun="$(python3 "$RUNNER_TEMP/clock.py" now)" || begun=""
+          fallback=$((SECONDS + 180))
+          while true; do
             if ! state="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
               state=""
             fi
@@ -1125,12 +1209,17 @@ jobs:
               healthy=true
               break
             fi
-            if [ "$attempt" -lt 36 ]; then
-              sleep 5
+            if [ -z "$begun" ] || ! left="$(python3 "$RUNNER_TEMP/clock.py" left "$begun" 180)"; then
+              left=$((fallback - SECONDS))
             fi
+            [[ "$left" =~ ^-?[0-9]+$ ]] || left=0
+            if [ "$left" -le 0 ]; then
+              break
+            fi
+            sleep "$((left < 5 ? left : 5))"
           done
           echo "Recovery finished: runningStatus=${state:-unknown} latestRevisionName=${latest:-unknown}"
           if [ "$healthy" != "true" ]; then
-            echo "::error::Recovery could not confirm that the bot is running. Check the revisions: az containerapp revision list -g \"${RESOURCE_GROUP}\" -n \"${CONTAINER_APP_NAME}\" --all -o table. If the app is stopped, start it: az rest --method post --url \"${start_url}\" (or Portal → Start). If the latest revision keeps failing, re-run this workflow for the last good commit."
+            echo "::error::Recovery could not confirm that the bot is running. Check the revisions: az containerapp revision list -g \"${RESOURCE_GROUP}\" -n \"${CONTAINER_APP_NAME}\" --all -o table. If the app is stopped, start it: az rest --method post --url \"${start_url}\" (or Portal → Start). If the latest revision keeps failing, push a revert or a fix to main as a new commit, so that this workflow deploys the new main tip, or stop the app, update its image and start it by hand."
             exit 1
           fi

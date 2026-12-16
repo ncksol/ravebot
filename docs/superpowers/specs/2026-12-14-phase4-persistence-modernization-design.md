@@ -115,10 +115,21 @@ Revision 2 was approved and built as written, except for the changes below. Text
   - On `Azure-AsyncOperation`, the body must be JSON with a string `status`.
   - On `Location`, a terminal 200 with an empty body, or a JSON object without `status`, counts as done, which is what the rehearsal returned. The Stop API reference likewise documents only `Location` and `Retry-After` on the 202 and a container app body on the 200.
   - Invalid JSON, a non-object body and a `status` that isn't a string fail the step on both.
-- **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It records the time the stop was accepted, polls the operation, then checks `Stopped` with integer `replicas == 0` on every revision. It reads `properties.template.terminationGracePeriodSeconds`, treating a missing value as 60.
-- **The grace wait is never skipped.** Before `start`, both the start step and the recovery step wait until `grace + 5` s have passed since the stop was accepted. A negative elapsed time counts as 0, and a missing or invalid stop time means the full `grace + 5` s. The image update runs during this wait, not after it.
+  - **Strict JSON.** Every ARM body is parsed with `parse_constant` and `parse_float` hooks. `NaN`, `Infinity`, `-Infinity` and numbers that overflow to infinity, such as `1e999`, aren't JSON, so such a body is invalid: an operation body fails the step, and an error body reads as "no error code". An empty `Location` 200 body, or a JSON object without `status`, still counts as done.
+- **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It polls the stop operation to a terminal 200, then records the runner's monotonic uptime (the first field of `/proc/uptime`) as `stop_mono`. Then it checks `Stopped` and the replica counts:
+  - every active revision must report an integer `replicas == 0`;
+  - `check_revisions.py` deliberately skips an inactive older revision that reports `replicas: null`: Azure doesn't run replicas for an inactive revision, so a missing count there can't hide a running one. The rehearsal saw a literal `0` for drained revisions. An inactive revision that does report a count must report 0.
+
+  It reads `properties.template.terminationGracePeriodSeconds`, treating a missing value as 60.
+- **The grace wait is never skipped.** Before `start`, both the start step and the recovery step wait until `grace + 5` s have passed since the stop operation finished. They time this with `clock.py` on `/proc/uptime`. Every step of the job runs on the same runner, so that clock is shared across steps, and NTP never steps it, unlike `date` or bash `SECONDS`.
+  - If the mark is missing or invalid, the clock is unreadable, or the mark is in the future, they wait the full `grace + 5` s.
+  - In recovery, a failing `clock.py` falls back to a bash `sleep` of `grace + 5` s.
+  - The image update runs during this wait, not after it.
+  - Counting from the operation's completion rather than from the POST is conservative: in the rehearsal, SIGTERM came about 0.1 s after the POST, and the operation finished at 6.6 s.
 - **A healthy revision.** After `start`, the latest revision must report a `runningState` of `Running` or `RunningAtMaxScale` with exactly one replica, and every other revision 0. `Failed` or `ActivationFailed` fails at once. Any other state, such as `Provisioning`, `Degraded` or none, means "not yet".
-- **Recovery fails loudly.** It checks the same healthy-revision condition for up to 180 s. If it can't confirm it, it prints `::error::` lines with the manual steps and exits 1. It never ends with an unknown state.
+- **Recovery fails loudly.** It checks the same healthy-revision condition until a 180 s deadline on the monotonic clock, however long each `az` call takes. If `/proc/uptime` is unreadable, it uses bash `SECONDS` instead. If it can't confirm a healthy revision, it prints `::error::` lines with the manual steps and exits 1. It never ends with an unknown state.
+  - The steps are: start the app if it's stopped; if the latest revision keeps failing, push a revert or a fix to `main` as a new commit, so the workflow deploys the new `main` tip, or stop the app, update its image and start it by hand.
+  - Re-running an older run doesn't help: the deploy job skips any commit that is no longer the `main` HEAD.
 - **Validation bounds.** Before the drain, `ANNOUNCEMENT_INTERVAL_SECONDS` must be ≥ 1 and `ANNOUNCEMENT_FIRST_RUN_SECONDS` ≥ 0, as in `settings.py`, so a deploy that can't start never stops the bot.
 
 **Persistence** (`persistence.py`, §3):
@@ -914,18 +925,39 @@ try {
   - `[author call]` Restricting the firewall to the environment's outbound IPs isn't viable on Consumption without a VNet.
   - Share-level backup or snapshots are an operator option and out of scope.
 
-**Step 5: stop the bot and wait for zero replicas.** This uses the same mechanism as the workflow drain (§4.2).
+**Step 5: stop the bot and wait for zero replicas.** This uses the same mechanism as the workflow drain (§4.2). (Rev 2.1) As in the workflow, poll the stop operation to a terminal HTTP 200 before any other ARM call, then wait `grace + 5` s from the moment it finished. `az rest` returns no response headers, so this step reads the operation URL with `Invoke-WebRequest`.
 
 ```powershell
 $APP_ID = az containerapp show -g $RG -n $APP --query id -o tsv; Assert-Az "show id"
-az rest --method post --url "https://management.azure.com$APP_ID/stop?api-version=2025-01-01" --output none
-Assert-Az "stop"
-# Poll every 5 s until runningStatus is Stopped and no revision reports replicas > 0
+$TOKEN = az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv
+Assert-Az "token"
+try {
+  $auth = @{ Authorization = "Bearer $TOKEN" }
+  $r = Invoke-WebRequest -UseBasicParsing -Method Post -Headers $auth -MaximumRedirection 0 `
+    -Uri "https://management.azure.com$APP_ID/stop?api-version=2025-01-01"
+  if ($r.StatusCode -eq 202) {
+    $op = @($r.Headers["Azure-AsyncOperation"]) + @($r.Headers["Location"]) |
+      Where-Object { $_ } | Select-Object -First 1
+    if (-not $op) { throw "stop returned 202 with no operation URL" }
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      if ($deadline.Elapsed.TotalSeconds -gt 180) { throw "the stop operation did not finish within 180 s" }
+      Start-Sleep -Seconds 5
+      $p = Invoke-WebRequest -UseBasicParsing -Method Get -Headers $auth -MaximumRedirection 0 -Uri $op
+      $status = if ($p.Content) { ($p.Content | ConvertFrom-Json).status } else { $null }
+    } until ($p.StatusCode -eq 200 -and $status -in @($null, "Succeeded", "Failed", "Canceled"))
+    if ($status -in @("Failed", "Canceled")) { throw "the stop operation ended $status" }
+  } elseif ($r.StatusCode -ne 200) { throw "stop returned HTTP $($r.StatusCode)" }
+} finally { Remove-Variable TOKEN, auth -ErrorAction SilentlyContinue }
+$stopped = [Diagnostics.Stopwatch]::StartNew()   # the grace period counts from here
+# Check that runningStatus is Stopped and every active revision reports replicas 0
 az rest --method get --url "https://management.azure.com$APP_ID`?api-version=2025-01-01" --query properties.runningStatus -o tsv
 az containerapp revision list -g $RG -n $APP --all --query "[].{name:name,active:properties.active,replicas:properties.replicas}" -o table
+$left = 65 - $stopped.Elapsed.TotalSeconds
+if ($left -gt 0) { Start-Sleep -Seconds ([Math]::Ceiling($left)) }
 ```
 
-- (Rev 2.1) **Then wait at least 65 s after the stop before step 6.** Azure reports `Stopped` with 0 replicas about 1 s after the stop, before the old process has exited and before the stop operation has finished (rehearsal, Revision 2.1 addendum). `az rest` doesn't wait for the operation, and an ARM call made while it runs fails with 409 `ContainerAppOperationInProgress`.
+- (Rev 2.1) **Wait at least 65 s after the stop operation finished before step 6** (`grace + 5` s with the 60 s grace; the snippet ends with this wait). Azure reports `Stopped` with 0 replicas about 1 s after the stop, before the old process has exited and before the stop operation has finished (rehearsal, Revision 2.1 addendum). An ARM call made while the operation runs fails with 409 `ContainerAppOperationInProgress`. A 409 or any other error status throws, and `$ErrorActionPreference = "Stop"` ends the runbook.
 
 **Step 6: add the volume, the mount and the grace period while the app is stopped.** This is a controlled YAML update with secure handling of the temporary file.
 
@@ -1021,7 +1053,7 @@ The operator records the storage account name in the PR description. It isn't a 
 4. **Start** the app with one replica.
 5. **Recover** with a start if anything fails after step 1.
 
-(Rev 2.1) The rehearsal showed that step 2 alone doesn't prove the old process has exited. So the workflow also polls each ARM operation to completion, and before step 4 it always waits until `grace + 5` s have passed since the stop was accepted (Revision 2.1 addendum).
+(Rev 2.1) The rehearsal showed that step 2 alone doesn't prove the old process has exited. So the workflow also polls each ARM operation to completion, and before step 4 it always waits until `grace + 5` s have passed since the stop operation finished, timed on the runner's monotonic clock (Revision 2.1 addendum).
 
 There is no lease, no lock file and no probe.
 
@@ -1190,7 +1222,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
 
    (Rev 2.1) The built step differs from the sketch above:
    - It always sends `stop`, even when `runningStatus` is already `Stopped`, so the grace period counts from a known time.
-   - `arm_action.py` sends the POST, writes the time it was accepted to a file, and polls the operation URL until the operation finishes (Revision 2.1 addendum).
+   - `arm_action.py` sends the POST and polls the operation URL until the operation finishes (Revision 2.1 addendum). The step then records `stop_mono`, the runner's monotonic uptime from `/proc/uptime`, with `clock.py now`. If the clock is unreadable, it prints a `::warning::` and records no mark, so the start waits the full `grace + 5` s.
    - It outputs `grace`, read from `properties.template.terminationGracePeriodSeconds` with 60 when it isn't set, for the start and recovery steps.
 4. **Deploy** (`:383-406`), changed:
    ```bash
@@ -1221,7 +1253,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
      - no other revision reports replicas > 0.
    - Fail early if the latest revision's `properties.runningState` is `Failed`.
    - On success, `echo "started=true" >> "$GITHUB_OUTPUT"`.
-   - (Rev 2.1) Before the POST, wait until `grace + 5` s have passed since the stop was accepted, or the full `grace + 5` s if that time is unknown. The POST's operation is polled to completion. "Running" also requires the latest revision's `runningState` to be `Running` or `RunningAtMaxScale`, and `ActivationFailed` fails early like `Failed`.
+   - (Rev 2.1) Before the POST, `clock.py wait` waits until `grace + 5` s have passed since the stop operation finished, on the monotonic clock. Without a usable `stop_mono` it waits the full `grace + 5` s. The POST's operation is polled to completion. "Running" also requires the latest revision's `runningState` to be `Running` or `RunningAtMaxScale`, and `ActivationFailed` fails early like `Failed`.
 6. **New step "Verify state volume after deploy".** It re-runs the step 2 checker, then a second projection filtered by name:
    ```bash
    az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
@@ -1239,7 +1271,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
    - If the image update didn't happen, the latest revision is the previous one, so the bot returns to the old version. Otherwise it runs the new image.
    - If the start POST itself fails, it prints `::error::The bot is STOPPED. Start it: az rest --method post --url "https://management.azure.com<app id>/start?api-version=2025-01-01" (or Portal → Start)`.
    - The job still fails, so promotion and release are skipped.
-   - (Rev 2.1) It waits out `grace + 5` s from the stop as the start step does, and polls the start operation. The 180 s check is no longer best effort: it needs app-level `Running` and a healthy latest revision, as in step 5. If it can't confirm them, it prints the manual steps and exits 1.
+   - (Rev 2.1) It waits out `grace + 5` s from the stop as the start step does, and if `clock.py` fails it sleeps the full `grace + 5` s. It polls the start operation. The 180 s check is no longer best effort, and its deadline is on the monotonic clock, with bash `SECONDS` as the fallback, so slow `az` calls can't stretch it. It needs app-level `Running` and a healthy latest revision, as in step 5. If it can't confirm them, it prints the manual steps and exits 1. Those steps are: start the app if it's stopped; otherwise push a revert or a fix to `main` as a new commit, so the workflow deploys the new `main` tip, or stop the app, update its image and start it by hand.
 8. **CI permissions.**
    - The identity needs `Microsoft.App/containerApps/read`, `write`, `stop/action` and `start/action`, plus `revisions/read`. `Contributor` at the resource group covers all of them.
    - No storage rights are needed in CI.
@@ -2203,7 +2235,7 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 11. **Revision handover survival.** It must be a **real new revision**, so never use a same-SHA `workflow_dispatch`: it reuses the image digest and may create no new revision. Use either:
     - **(a) Preferred.** The next ordinary CI deploy of a **new commit** on `main`, for example the first post-Phase-4 change, or a docs-only commit if one is due. Confirm `latestRevisionName` changed (record it before and after).
     - **(b) Owner, on demand.** POST `stop`, wait for `Stopped`, run `az containerapp update -g ravebot-rg -n ravebot --revision-suffix p4verify1 --output none` (a revision-scope change with the same image), POST `start`, and wait for one replica on the new revision.
-      - (Rev 2.1) As in the workflow, wait for each operation to finish before the next call (or 409 `ContainerAppOperationInProgress`), and send `start` only once at least `grace + 5` s (65 s) have passed since the stop.
+      - (Rev 2.1) As in the workflow, wait for each operation to finish before the next call (or 409 `ContainerAppOperationInProgress`), and send `start` only once at least `grace + 5` s (65 s) have passed since the stop operation finished.
 
     Then confirm:
     - a new revision name;
