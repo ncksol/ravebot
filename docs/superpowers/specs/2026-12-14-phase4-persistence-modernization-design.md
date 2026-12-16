@@ -2,7 +2,7 @@
 
 - Date: 2026-12-14
 - Repo: ncksol/ravebot. Base: `origin/main` at `9bb4e6d889f63fcd2a10dd97f1b774cd6082f8d0`, which includes Phases 1–3.
-- Status: **Revision 2**, which applies the user's confirmed decisions and the fact-check. It is ready for user review and not yet approved for build.
+- Status: **Revision 2**, which applies the user's confirmed decisions and the fact-check, was approved and built. The Revision 2.1 addendum below records what changed after the drain rehearsal and the PR review.
 - Committed location during implementation: `docs/superpowers/specs/2026-12-14-phase4-persistence-modernization-design.md`.
 - Line numbers refer to `9bb4e6d`. They were checked by viewing the files and running `Select-String`.
 - Library citations:
@@ -94,6 +94,53 @@ Revision 1 SHA-256: `94f426ffb1fc3d0994cecd91676108a28ac548fe11dc89688aa709958c9
   - `copilot-instructions.md` already says "no external database";
   - `register_handlers` is already standalone at `main.py:1064`;
   - the ban `until_date` applies to supergroups only.
+
+### Revision 2.1 addendum (build, rehearsal and review)
+
+Revision 2 was approved and built as written, except for the changes below. Text changed for this addendum elsewhere in the spec is marked "(Rev 2.1)". Where the two disagree, the workflow and the code win.
+
+**Drain rehearsal** (Owner, 2026-12-15, throwaway `ravebot-drain-test` in `ravebot-env`, Azure CLI 2.83.0; results in the orchestrator's `p4-azure-rehearse.md`, not committed). The app was created and deleted cleanly, and the live `ravebot` app wasn't touched.
+- `POST /stop` and `POST /start` both returned **202**. Polling the operation URL returned a terminal **200 with no `status` field** after 6.5–8.2 s.
+- `stop` sent SIGTERM, and the test process finished its 20.5 s drain under `terminationGracePeriodSeconds: 60`.
+- **`runningStatus == Stopped` and `replicas == 0` on every revision appeared 1.1 s after the stop**, and the stop operation finished at 6.6 s. The old process logged `drained` 19.6 s after that state check. So neither signal proves the old process has exited.
+- An image update while stopped took 14.2 s and created a new revision that stayed `Stopped` with 0 replicas for 60.2 s of polling (expectation 2 holds).
+- `start` ran exactly one replica, on the newest revision.
+- `stop` on a stopped app and `start` on a running app were accepted (202) and finished normally.
+- An earlier attempt that sent `stop` straight after an accepted `start`, without polling the operation, got **409 `ContainerAppOperationInProgress`**.
+- `revision list --all` reported a literal `0`, not `null`, for drained revisions.
+
+**Deploy workflow** (`azure-deploy.yml`, §4.2, §4.3):
+- **Operation polling.** After a 202, `arm_action.py` polls the `Azure-AsyncOperation` URL, or else the `Location` URL, until it finishes, before any other ARM call.
+  - A 202 with neither header fails the step.
+  - On `Azure-AsyncOperation`, the body must be JSON with a string `status`.
+  - On `Location`, a terminal 200 with an empty body, or a JSON object without `status`, counts as done, which is what the rehearsal returned. The Stop API reference likewise documents only `Location` and `Retry-After` on the 202 and a container app body on the 200.
+  - Invalid JSON, a non-object body and a `status` that isn't a string fail the step on both.
+- **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It records the time the stop was accepted, polls the operation, then checks `Stopped` with integer `replicas == 0` on every revision. It reads `properties.template.terminationGracePeriodSeconds`, treating a missing value as 60.
+- **The grace wait is never skipped.** Before `start`, both the start step and the recovery step wait until `grace + 5` s have passed since the stop was accepted. A negative elapsed time counts as 0, and a missing or invalid stop time means the full `grace + 5` s. The image update runs during this wait, not after it.
+- **A healthy revision.** After `start`, the latest revision must report a `runningState` of `Running` or `RunningAtMaxScale` with exactly one replica, and every other revision 0. `Failed` or `ActivationFailed` fails at once. Any other state, such as `Provisioning`, `Degraded` or none, means "not yet".
+- **Recovery fails loudly.** It checks the same healthy-revision condition for up to 180 s. If it can't confirm it, it prints `::error::` lines with the manual steps and exits 1. It never ends with an unknown state.
+- **Validation bounds.** Before the drain, `ANNOUNCEMENT_INTERVAL_SECONDS` must be ≥ 1 and `ANNOUNCEMENT_FIRST_RUN_SECONDS` ≥ 0, as in `settings.py`, so a deploy that can't start never stops the bot.
+
+**Persistence** (`persistence.py`, §3):
+- **Cancellation-safe I/O.** A `threading.Lock` serialises every filesystem operation, and the write in flight is tracked until it settles. A cancelled caller can't let a newer write start while an older worker thread still runs, and an older snapshot never replaces a newer committed version.
+- **Failed writes.** Any error during an atomic write clears the cached payload, so an unchanged payload is written again. A failure while closing the directory handle after `os.replace` is only a warning.
+- **Read bound.** The loader reads at most 32 MiB + 1 byte. A larger file fails the load and isn't touched. Writes above 32 MiB fail too.
+- **Quarantine copy.** A corrupt file is copied byte for byte into a new `{path}.corrupt.<suffix>` file, created with `O_CREAT | O_EXCL` and mode `0600` and fsynced, and then the original is unlinked. It's never renamed, so its old permissions aren't kept and an existing backup is never overwritten. A state path that isn't a regular file, such as a symlink, fails the load without being moved.
+- **Lossy decode.** Dropped unknown keys or malformed known fields in a `Cache` or `Event` also keep a private copy before the next commit. So do invalid `update_timers` values (anything but `true`), a non-integer or boolean `announcement_id`, and a `last_announcement_update` that isn't an object.
+- **Log privacy.** Logs name only fixed schema labels. Unknown keys are logged as `<unknown_key>`.
+- **Clean load log.** A successful load logs `Loaded bot state (bot_data_keys=N, chats=N, users=N)` at INFO. §9.4 checks this line.
+- **Mount check on write.** With `PERSISTENCE_REQUIRE_MOUNT=1`, each write checks the mount again, so a mount that drops mid-run doesn't send writes to the container layer.
+- **Key types.** `update_chat_data`, `drop_chat_data`, `update_user_data` and `drop_user_data` reject `bool` and non-`int` IDs.
+
+**Onboarding** (`onboarding.py`, §3.8):
+- `#whois` and `/guestlist` save the removal of the pending entry at once, before replying. A crash inside the 60 s save interval can't bring the entry back and kick an approved member.
+- A kick is deferred, without limit, every 10 s while the update queue still holds the startup backlog. The restore waits for polling to start before it counts its 60 s backlog floor.
+- A timestamp too large to convert to a float counts as invalid, so one bad entry can't stop the restore of the others.
+
+**Runtime** (§6, §7):
+- `main.py`: a cached timestamp that can't be converted counts as stale. Message sizing replaces unpaired surrogates. `/status` and `update_announcement` tolerate a malformed `announcement_id` or `last_announcement_update`, and `/status` HTML-escapes what it shows.
+- `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` are compared with `os.path.normcase(os.path.realpath(...))` (§6.2), and `healthcheck.is_fresh` accepts only a regular file (§7.3).
+- The Dockerfile copies named runtime files only (§7.2).
 
 ## 1. Intent, goals, non-goals, anti-goals and constraints
 
@@ -580,6 +627,7 @@ async def _commit(self, *, final: bool = False) -> None:
      - The replace has already happened, so the **new bytes may already be visible**. Writing the same payload again wouldn't make the directory entry more durable.
      - On Linux CIFS, directory `fsync` can return 0 without flushing remote metadata, so even success isn't a durability guarantee on the share.
    - Nothing here claims the old bytes survive a post-replace failure.
+   - (Rev 2.1) `os.close(dfd)` is inside the same warning-only handling, so an error closing the handle can't fail a commit whose replace has already happened.
 5. **`finally`:** if `tmp` is still set, `os.unlink(tmp)` with `OSError` suppressed.
 
 No other `fsync` or `replace` error is special-cased (recon).
@@ -598,6 +646,7 @@ No other `fsync` or `replace` error is special-cased (recon).
 4. **Read the bytes.**
    - `FileNotFoundError`: start empty (INFO `"No state file; starting empty"`).
    - **Any other `OSError`, including `IsADirectoryError` and `PermissionError`, raises `PersistenceLoadError` and is fatal.** Starting empty on a transient SMB error, or on an unreadable file, would overwrite good state 60 s later.
+   - (Rev 2.1) At most `MAX_STATE_FILE_BYTES + 1` bytes (32 MiB + 1) are read. A larger file raises `PersistenceLoadError` and is left untouched.
 5. **Strict parse.**
    - Decode as UTF-8 (strict).
    - Then `json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)`:
@@ -618,10 +667,11 @@ No other `fsync` or `replace` error is special-cased (recon).
    - If decoding dropped any nested value, first write the original bytes to a private copy named `{path}.corrupt.<suffix>`, using `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)`. Then set `_version += 1`, so the next commit writes the cleaned state.
    - If that copy fails, raise `PersistenceLoadError`. Never overwrite bytes that weren't set aside.
 8. **Quarantine** (only for a file that was read successfully and whose content failed steps 5–6).
-   - Rename it with `os.replace(path, f"{path}.corrupt.{suffix}")`. The suffix is **always** `f"{utc:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"`, so the name is unique without an existence check.
+   - (Rev 2.1) If the state path isn't a regular file (checked with `lstat`, so a symlink is refused), raise `PersistenceLoadError` without moving anything.
+   - (Rev 2.1) Otherwise copy the bytes that were read into a new `{path}.corrupt.{suffix}` file, created with `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)` and fsynced, then unlink the original. It isn't renamed, so local `0644` permissions aren't carried over and an existing backup is never overwritten. The suffix is **always** `f"{utc:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"`.
    - Then start empty. Log one ERROR naming the quarantine file's basename and the reason class only (for example `json`, `schema`, `nan`), never content.
-   - If the rename fails, raise `PersistenceLoadError` (fatal).
-   - Quarantine files stay private: `file_mode=0600` on the share, `0600` locally.
+   - If the copy or the unlink fails, raise `PersistenceLoadError` (fatal).
+   - Quarantine files stay private: `file_mode=0600` on the share, `0600` locally. The bot never deletes them (README).
 
 **What happens on `PersistenceLoadError`:**
 1. It propagates out of `Application.initialize()`.
@@ -803,9 +853,8 @@ $SHARE = "ravebot-data"
 
 **Step 0: prepare. This changes nothing in Azure.**
 - Have the Phase 4 PR reviewed and ready to merge, so that steps 5–7 run in one sitting.
-- Ask the admin, and record the answers in the PR:
-  - which chats use `/set` manual timers;
-  - which members joined in the last 2 hours and haven't posted `#whois`. Their timers are reset by the clean cutover (§3.7), so the admin handles them by hand.
+- Ask the admin which chats use `/set` manual timers, and which members joined in the last 2 hours and haven't posted `#whois`. Their timers are reset by the clean cutover (§3.7), so the admin handles them by hand.
+  - (Rev 2.1) Record the chats and members in **private admin notes** only. Never put member names, user IDs or chat IDs in the PR, which is public; record only that step 0 is done and the counts.
 - Warn the admin about two things that will happen once:
   - a fresh announcement gets pinned after the cutover, and the old one needs unpinning;
   - `/set` has to be re-run in those chats.
@@ -856,6 +905,8 @@ Assert-Az "stop"
 az rest --method get --url "https://management.azure.com$APP_ID`?api-version=2025-01-01" --query properties.runningStatus -o tsv
 az containerapp revision list -g $RG -n $APP --all --query "[].{name:name,active:properties.active,replicas:properties.replicas}" -o table
 ```
+
+- (Rev 2.1) **Then wait at least 65 s after the stop before step 6.** Azure reports `Stopped` with 0 replicas about 1 s after the stop, before the old process has exited and before the stop operation has finished (rehearsal, Revision 2.1 addendum). `az rest` doesn't wait for the operation, and an ARM call made while it runs fails with 409 `ContainerAppOperationInProgress`.
 
 **Step 6: add the volume, the mount and the grace period while the app is stopped.** This is a controlled YAML update with secure handling of the temporary file.
 
@@ -913,7 +964,7 @@ try {
 **Step 7: merge the Phase 4 PR.** No other merge to `main` may happen until the deploy finishes.
 - After `Test and Lint` passes, the automatic deploy runs:
   1. the guard (it passes now);
-  2. the drain (already stopped, so it returns at once);
+  2. the drain. (Rev 2.1) It stops the app again, which Azure accepts, so the start in item 4 waits `grace + 5` s from a known stop time;
   3. the image update with `PERSISTENCE_PATH` and `PERSISTENCE_REQUIRE_MOUNT=1`;
   4. the start;
   5. the post-deploy verification.
@@ -923,7 +974,7 @@ try {
 
 **If step 7 fails:**
 - **Recovery start.** The workflow's recovery step (§4.3) starts the latest revision. If the image update hadn't happened, that's the old image with the mount, which ignores it and uses its ephemeral pickle as before. Otherwise, fix forward with a new commit.
-- **Recovery start failed too.** If the bot is still stopped, the operator runs the start command from §4.2 or starts the app in the Portal.
+- **Recovery start failed too.** If the bot is still stopped, the operator runs the start command from §4.2 or starts the app in the Portal. (Rev 2.1) The recovery step prints these steps and fails the run whenever it can't confirm a healthy replica.
 
 **Rollback caveat.**
 - Rolling back to a pre-Phase-4 image means going back to the old code, which doesn't read or write the shared JSON.
@@ -951,6 +1002,8 @@ The operator records the storage account name in the PR description. It isn't a 
 4. **Start** the app with one replica.
 5. **Recover** with a start if anything fails after step 1.
 
+(Rev 2.1) The rehearsal showed that step 2 alone doesn't prove the old process has exited. So the workflow also polls each ARM operation to completion, and before step 4 it always waits until `grace + 5` s have passed since the stop was accepted (Revision 2.1 addendum).
+
 There is no lease, no lock file and no probe.
 
 **Why the ARM stop/start actions** `[author call]`:
@@ -962,10 +1015,10 @@ There is no lease, no lock file and no probe.
   - `POST https://management.azure.com{appId}/stop?api-version=2025-01-01`;
   - `POST .../start?api-version=2025-01-01`.
 
-  Both return 200, or 202 as a long-running operation. `az rest` doesn't poll long-running operations, so the workflow polls state itself. The `GET` in `2025-01-01` includes `properties.runningStatus`.
+  Both return 200, or 202 as a long-running operation. `az rest` doesn't poll long-running operations, so the workflow polls state itself. The `GET` in `2025-01-01` includes `properties.runningStatus`. (Rev 2.1) Both returned 202 in the rehearsal, and the workflow polls the operation URL from the 202's headers until it finishes.
 - **No overlap is possible.** Stop is app-level, and the image update happens while nothing runs. Start then runs only the latest revision.
 
-**Unverified until rehearsed.** These are platform behaviours that no document read for this spec states explicitly:
+**Unverified until rehearsed.** These are platform behaviours that no document read for this spec states explicitly. (Rev 2.1) The 2026-12-15 rehearsal confirmed 1–5 and measured 6; see the Revision 2.1 addendum.
 1. `stop` sends SIGTERM to the replica and honours `terminationGracePeriodSeconds` before SIGKILL.
 2. An image update (PATCH) while the app is stopped creates the new revision **without starting it**.
 3. `start` runs exactly one replica of the **latest** revision, and none of the older ones.
@@ -1015,6 +1068,8 @@ Steps:
 - the start takes about 15–60 s, including the image pull.
 
 That's roughly 0.5–2 minutes, to be measured in the rehearsal. Telegram queues updates sent meanwhile (§5.3).
+
+(Rev 2.1) With the fixed `grace + 5` s wait, the time from the stop to the start is always at least `grace + 5` s (65 s with the 60 s grace), and the image update runs within it. The start took about 1–9 s in the rehearsal, so a deploy keeps the bot down for about 1–2 minutes.
 
 **Scope: what the drain covers.**
 
@@ -1068,6 +1123,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
            print("::error::ANNOUNCEMENT_CHAT_ID must be a non-zero chat ID")
            failed = True
    ```
+   (Rev 2.1) It also requires `ANNOUNCEMENT_INTERVAL_SECONDS >= 1` and `ANNOUNCEMENT_FIRST_RUN_SECONDS >= 0`, printing `::error::{name} must be an integer >= {minimum}` as `settings.py` does.
 2. **New step "Verify state volume is configured"** (read-only), before the drain. It writes a checker once to `$RUNNER_TEMP/check_state_volume.py`, then pipes a filtered JSON projection into it:
    ```bash
    az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
@@ -1112,6 +1168,11 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
    **Drain timeout.** `[author call]` It's 180 s: the 60 s grace period plus platform overhead. The brief suggested about 90 s.
    - A timeout fails the job **before** the image update.
    - Recovery (step 7) then starts the previous revision again.
+
+   (Rev 2.1) The built step differs from the sketch above:
+   - It always sends `stop`, even when `runningStatus` is already `Stopped`, so the grace period counts from a known time.
+   - `arm_action.py` sends the POST, writes the time it was accepted to a file, and polls the operation URL until the operation finishes (Revision 2.1 addendum).
+   - It outputs `grace`, read from `properties.template.terminationGracePeriodSeconds` with 60 when it isn't set, for the start and recovery steps.
 4. **Deploy** (`:383-406`), changed:
    ```bash
    az containerapp update \
@@ -1141,6 +1202,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
      - no other revision reports replicas > 0.
    - Fail early if the latest revision's `properties.runningState` is `Failed`.
    - On success, `echo "started=true" >> "$GITHUB_OUTPUT"`.
+   - (Rev 2.1) Before the POST, wait until `grace + 5` s have passed since the stop was accepted, or the full `grace + 5` s if that time is unknown. The POST's operation is polled to completion. "Running" also requires the latest revision's `runningState` to be `Running` or `RunningAtMaxScale`, and `ActivationFailed` fails early like `Failed`.
 6. **New step "Verify state volume after deploy".** It re-runs the step 2 checker, then a second projection filtered by name:
    ```bash
    az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
@@ -1158,6 +1220,7 @@ All new steps run in the `deploy` job, after Azure login (`:179-183`).
    - If the image update didn't happen, the latest revision is the previous one, so the bot returns to the old version. Otherwise it runs the new image.
    - If the start POST itself fails, it prints `::error::The bot is STOPPED. Start it: az rest --method post --url "https://management.azure.com<app id>/start?api-version=2025-01-01" (or Portal → Start)`.
    - The job still fails, so promotion and release are skipped.
+   - (Rev 2.1) It waits out `grace + 5` s from the stop as the start step does, and polls the start operation. The 180 s check is no longer best effort: it needs app-level `Running` and a healthy latest revision, as in step 5. If it can't confirm them, it prints the manual steps and exits 1.
 8. **CI permissions.**
    - The identity needs `Microsoft.App/containerApps/read`, `write`, `stop/action` and `start/action`, plus `revisions/read`. `Contributor` at the resource group covers all of them.
    - No storage rights are needed in CI.
@@ -1460,7 +1523,9 @@ class PersistenceConfiguration:
     healthcheck_file = (
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
-    if os.path.realpath(path) == os.path.realpath(healthcheck_file):
+    if os.path.normcase(os.path.realpath(path)) == os.path.normcase(
+        os.path.realpath(healthcheck_file)
+    ):
         raise ValueError("PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files")
     del require_mount_value
 ```
@@ -1471,7 +1536,7 @@ class PersistenceConfiguration:
 - **`require_mount`.** Production sets `PERSISTENCE_REQUIRE_MOUNT=1` from the workflow. Local runs leave it unset.
   - `[author call]` Unknown values raise. A typo such as `ture` must not quietly disable the mount check.
 - **Disjoint paths.** `os.path.realpath` normalises the paths, resolves `..` and follows symlinks for the parts that exist. Equal resolved paths raise. So `post_shutdown`'s heartbeat cleanup (§7.1) can never delete the state file.
-  - Case-insensitive filesystems (local Windows) aren't normalised further. That matters only for a deliberate misconfiguration on a dev machine.
+  - (Rev 2.1) Both are also passed through `os.path.normcase`, so `bot_state.json` and `BOT_STATE.JSON` count as the same file on Windows. `JsonPersistence` resolves its directory with `realpath` too, so the file it writes is the one that was compared.
 - **`healthcheck_file` and `healthcheck.py` agree** in the container. The image doesn't contain `.env`, because `.dockerignore` excludes `.env` and `.env.*`. So there both read only the process environment:
   - `settings` merges `.env` with `os.environ`, with `os.environ` taking precedence (`settings.py:5-8`);
   - `healthcheck.heartbeat_path()` reads `os.environ` only.
@@ -1661,7 +1726,8 @@ if __name__ == "__main__":
   - `0 <= age < max_age` is fresh;
   - `-MAX_FUTURE_SKEW_SECONDS <= age < 0` is fresh. That tolerates small clock and filesystem timestamp jitter;
   - `age < -MAX_FUTURE_SKEW_SECONDS` is **not** fresh. An mtime absurdly far in the future would otherwise count as healthy forever;
-  - a missing file, or any `OSError`, is not fresh.
+  - a missing file, or any `OSError`, is not fresh;
+  - (Rev 2.1) anything but a regular file (`stat.S_ISREG`), such as a directory, is not fresh.
 - **No app imports.** It doesn't import `settings`, `utils` or `main`. A health probe mustn't need the bot's secrets or import its handlers. `settings` imports `default_heartbeat_file` from here (§6.2), never the other way round.
 - **The heartbeat lives on the container filesystem.** `/tmp` is the ephemeral container filesystem, **never** the share. Heartbeat writes don't touch Azure Files.
 - **Thresholds.** Freshness is 90 s against a 30 s writer interval, so three missed writes count as stale.
@@ -2039,9 +2105,9 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 
 4. The `Azure Deploy` run shows:
    - "Verify state volume is configured" ✔;
-   - "Drain the running replica" ✔ (immediate, already stopped);
+   - "Drain the running replica" ✔ (Rev 2.1: it stops again and polls the operation, which takes about 7 s);
    - Deploy ✔;
-   - "Start the app" ✔ (record the duration);
+   - "Start the app" ✔ (record the duration; it includes the wait until `grace + 5` s after the stop);
    - "Verify state volume after deploy" ✔, with no grace-period warning;
    - "Recover a stopped app" skipped;
    - Promote and Release ✔.
@@ -2072,12 +2138,13 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 
 10. **Restart survival.** Run `az containerapp revision restart -g ravebot-rg -n ravebot --revision <active>`.
     - This restarts the replica of the **same** revision. It doesn't create a revision, and it isn't drained by CI (§4.2 scope table).
-    - The logs show the state loaded with non-zero counts.
+    - The logs show the state loaded with non-zero counts: (Rev 2.1) `Loaded bot state (bot_data_keys=…, chats=…, users=…)`.
     - The next scheduled update **edits** the pinned announcement instead of posting a new one: `announcement_id` survived.
     - `/set` timers are restored ("Restored manual hourly update timer").
 11. **Revision handover survival.** It must be a **real new revision**, so never use a same-SHA `workflow_dispatch`: it reuses the image digest and may create no new revision. Use either:
     - **(a) Preferred.** The next ordinary CI deploy of a **new commit** on `main`, for example the first post-Phase-4 change, or a docs-only commit if one is due. Confirm `latestRevisionName` changed (record it before and after).
     - **(b) Owner, on demand.** POST `stop`, wait for `Stopped`, run `az containerapp update -g ravebot-rg -n ravebot --revision-suffix p4verify1 --output none` (a revision-scope change with the same image), POST `start`, and wait for one replica on the new revision.
+      - (Rev 2.1) As in the workflow, wait for each operation to finish before the next call (or 409 `ContainerAppOperationInProgress`), and send `start` only once at least `grace + 5` s (65 s) have passed since the stop.
 
     Then confirm:
     - a new revision name;

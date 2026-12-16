@@ -92,7 +92,15 @@ The active code is the bot:
 
 The bot is deployed to **Azure Container Apps** by `.github/workflows/azure-deploy.yml`. The workflow runs automatically after a successful `Test and Lint` run on a push to `main`, and can also be run on demand with `workflow_dispatch`. It builds a Docker image, pushes it to Azure Container Registry and deploys it to Container Apps.
 
-Each deploy briefly stops the bot, for about one to two minutes, so that exactly one instance owns the state file. The workflow stops the running replica, waits until its shutdown grace period has passed so its final state write is on disk, updates the image and then starts exactly one replica of the new revision. Telegram keeps the updates sent meanwhile and delivers them when the bot restarts.
+Each deploy briefly stops the bot, for about one to two minutes, so that exactly one instance owns the state file. The workflow:
+
+1. stops the app through Azure Resource Manager and polls the stop operation until it finishes. It stops the app even when it is already stopped, so that the grace period below always counts from a known time;
+2. checks that the app reports `Stopped` and that no revision reports a replica. Azure reports this within seconds, while the old process can still be saving its state;
+3. updates the image and settings while the app is stopped, which creates the new revision without starting it;
+4. waits until the old replica's shutdown grace period (`terminationGracePeriodSeconds`, 60 s by default) plus 5 s has passed since the stop was accepted. It never skips this wait; when the stop time is unknown it waits the full period. Container Apps stops the old process by then, at the latest;
+5. starts the app, polls the start operation until it finishes, and checks that the new revision runs one healthy replica.
+
+The old process saves its state when it receives `SIGTERM`, and otherwise saves changed state every 60 seconds; `#whois` and `/guestlist` approvals are saved at once. If the process is killed, or its last write fails, the changes since its last successful save are lost. If a deploy fails after the stop, a recovery step starts the app again; if it cannot confirm a healthy replica within 180 s, it fails with the manual steps. Telegram keeps the updates sent meanwhile and delivers them when the bot restarts.
 
 Production announcement updates are configured at deployment time. The deploy workflow preserves the Container App's existing runtime environment and applies the image update together with `ANNOUNCEMENT_CHAT_ID`, `ANNOUNCEMENT_INTERVAL_SECONDS=3600`, `ANNOUNCEMENT_FIRST_RUN_SECONDS=60`, `PERSISTENCE_PATH=/home/appuser/data/bot_state.json` and `PERSISTENCE_REQUIRE_MOUNT=1` in one Container Apps revision. The default production announcement chat is the workflow default `-1001897698612`; override it with the repository variable `ANNOUNCEMENT_CHAT_ID` if the target chat changes.
 
@@ -102,7 +110,9 @@ The bot keeps its state, such as the chats enabled with `/set`, the weekly event
 
 In production an Azure Files share is mounted at `/home/appuser/data`. The deploy workflow points `PERSISTENCE_PATH` at `/home/appuser/data/bot_state.json` and sets `PERSISTENCE_REQUIRE_MOUNT=1`, so the bot refuses to start without the share. Because each deploy stops the old replica before it starts the new one, only one instance ever writes the file. Avoid editing the Container App in the Azure Portal while the bot is running: a change that creates a new revision can start a second replica next to the first.
 
-State starts fresh at the Phase 4 cutover, so `/set` may need to be run once more in the announcement chat afterwards.
+State starts fresh at the Phase 4 cutover. The configured announcement chat (`ANNOUNCEMENT_CHAT_ID`) is scheduled automatically at every start, so it needs nothing; `/set` only needs to be run again in any other chats that had automatic updates enabled by hand.
+
+If the state file holds invalid JSON, or some of its entries are invalid, the bot keeps the original beside it as a private copy named `bot_state.json.corrupt.<UTC time>-<random>`, readable only by the bot's user. (A file it cannot read at all stops the bot instead, and is left as it is.) The bot never deletes these copies. They hold chat and member data, so don't share them: review them and delete them by hand from the file share once they are no longer needed.
 
 The one-time storage provisioning and cutover steps are in [§4.1 of the Phase 4 design](docs/superpowers/specs/2026-12-14-phase4-persistence-modernization-design.md).
 
@@ -160,12 +170,12 @@ pre-commit run --all-files
 cd apps/bot
 black --check --diff .
 flake8 --select=E9,F63,F7,F82 .
-cd ../..
 
 # Run the tests
-cd apps/bot && pytest
+pytest
+cd ../..
 
-# Run type checking (from the repository root)
+# Run type checking from the repository root
 mypy apps/bot
 ```
 
