@@ -157,17 +157,26 @@ jobs:
           python - <<'PY'
           import os
           import sys
+          # The same bounds as settings.py, checked before the drain stops the
+          # running replica.
           integer_values = (
-              "ANNOUNCEMENT_CHAT_ID",
-              "ANNOUNCEMENT_INTERVAL_SECONDS",
-              "ANNOUNCEMENT_FIRST_RUN_SECONDS",
+              ("ANNOUNCEMENT_CHAT_ID", None),
+              ("ANNOUNCEMENT_INTERVAL_SECONDS", 1),
+              ("ANNOUNCEMENT_FIRST_RUN_SECONDS", 0),
           )
           failed = False
-          for name in integer_values:
+          for name, minimum in integer_values:
               try:
-                  int(os.environ[name])
+                  value = int(os.environ[name])
               except ValueError:
                   print(f"::error::{name} must be an integer")
+                  failed = True
+                  continue
+              if name == "ANNOUNCEMENT_CHAT_ID" and value == 0:
+                  print("::error::ANNOUNCEMENT_CHAT_ID must be a non-zero chat ID")
+                  failed = True
+              if minimum is not None and value < minimum:
+                  print(f"::error::{name} must be an integer >= {minimum}")
                   failed = True
 
           if failed:
@@ -380,6 +389,581 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify state volume is configured
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        run: |
+          set -euo pipefail
+          # Read-only. Fail before the drain when the share is not mounted the way
+          # the one-time provisioning sets it up, so the bot is never stopped for a
+          # deploy that cannot start (PERSISTENCE_REQUIRE_MOUNT=1 refuses to run).
+          cat > "$RUNNER_TEMP/check_state_volume.py" <<'PY'
+          import json
+          import sys
+
+          SPEC = "docs/superpowers/specs/2026-12-14-phase4-persistence-modernization-design.md"
+          OPTIONS = ["dir_mode=0700", "file_mode=0600", "gid=10001", "uid=10001"]
+
+
+          def single(items):
+              if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+                  return items[0]
+              return None
+
+
+          def problems(doc):
+              if not isinstance(doc, dict):
+                  return ["The container app projection is not a JSON object"]
+              found = []
+              volume = single(doc.get("volumes"))
+              if volume is None or volume.get("name") != "data":
+                  found.append("Expected exactly one volume named data")
+              else:
+                  if volume.get("storageType") != "AzureFile":
+                      found.append("The data volume must have storageType AzureFile")
+                  if volume.get("storageName") != "ravebot-data":
+                      found.append("The data volume must use the ravebot-data storage")
+                  options = volume.get("mountOptions")
+                  if not isinstance(options, str) or sorted(
+                      option.strip() for option in options.split(",")
+                  ) != OPTIONS:
+                      found.append(
+                          "The data volume mountOptions must be exactly "
+                          "uid=10001,gid=10001,dir_mode=0700,file_mode=0600"
+                      )
+              mount = single(doc.get("mounts"))
+              if mount is None:
+                  found.append("Expected exactly one mount of the data volume")
+              else:
+                  if mount.get("mountPath") != "/home/appuser/data":
+                      found.append("The data volume must be mounted at /home/appuser/data")
+                  if mount.get("subPath") not in (None, ""):
+                      found.append("The data volume mount must not use a subPath")
+                  ro = mount.get("readOnly")
+                  # JSON 0 equals False in Python; only a literal false or no value is writable.
+                  if ro is not None and ro is not False:
+                      found.append("The data volume mount must not be read-only")
+              return found
+
+
+          def main():
+              try:
+                  found = problems(json.load(sys.stdin))
+              except ValueError:
+                  found = ["Could not read the container app projection as JSON"]
+              if found:
+                  for problem in found:
+                      print(f"::error::{problem}")
+                  print(f"::error::Run the one-time provisioning in {SPEC} §4.1")
+                  return 1
+              print("The data volume is AzureFile ravebot-data at /home/appuser/data")
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as e:
+                  print(f"::error::The state volume check failed ({type(e).__name__})")
+                  print(f"::error::Run the one-time provisioning in {SPEC} §4.1")
+                  sys.exit(1)
+          PY
+          az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
+            --query "{volumes: properties.template.volumes[?name=='data'], mounts: properties.template.containers[?name=='${CONTAINER_APP_NAME}'] | [0].volumeMounts[?volumeName=='data']}" \
+            | python3 "$RUNNER_TEMP/check_state_volume.py"
+
+      - name: Drain the running replica
+        id: drain
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        run: |
+          set -euo pipefail
+          # Stop the app so that no replica polls Telegram or writes state while
+          # the image changes. Azure reports Stopped with zero replicas within
+          # seconds, while the old process can still be flushing state until its
+          # grace period ends, so the start step always waits until grace + 5 s
+          # after the stop operation finished, timed on the monotonic clock.
+          cat > "$RUNNER_TEMP/check_revisions.py" <<'PY'
+          import json
+          import sys
+
+
+          HEALTHY = ("Running", "RunningAtMaxScale")
+          FAILED = ("Failed", "ActivationFailed")
+
+
+          def count(value):
+              return type(value) is int and value >= 0
+
+
+          def drained(revisions):
+              if not revisions:
+                  return 1, "no revision is listed yet"
+              for revision in revisions:
+                  active, replicas = revision.get("active"), revision.get("replicas")
+                  if type(active) is not bool:
+                      return 1, "a revision does not report whether it is active"
+                  if replicas is None and not active:
+                      continue
+                  if replicas is None:
+                      return 1, "an active revision has not reported its replicas yet"
+                  if not count(replicas):
+                      return 1, "a revision reports a replica count that is not a number"
+                  if replicas:
+                      return 1, "a revision still reports replicas"
+              return 0, "no revision reports a replica"
+
+
+          def started(revisions, latest):
+              matches = [r for r in revisions if r.get("name") == latest]
+              if len(matches) != 1:
+                  return 1, f"{latest} is not listed exactly once"
+              newest = matches[0]
+              state = newest.get("runningState")
+              if state in FAILED:
+                  return 2, f"{latest} failed ({state})"
+              if not count(newest.get("replicas")) or newest.get("replicas") != 1:
+                  return 1, f"{latest} does not run one replica yet"
+              if state not in HEALTHY:
+                  shown = state if isinstance(state, str) and state.isalpha() else "unknown"
+                  return 1, f"{latest} is not running yet (runningState {shown})"
+              for revision in revisions:
+                  if revision is newest:
+                      continue
+                  replicas = revision.get("replicas")
+                  if replicas is None and revision.get("active") is False:
+                      continue
+                  if not count(replicas) or replicas:
+                      return 1, "another revision reports, or may report, replicas"
+              return 0, f"{latest} runs one replica and no other revision runs any"
+
+
+          def main(argv):
+              if len(argv) == 2 and argv[1] == "drained":
+                  latest = None
+              elif len(argv) == 3 and argv[1] == "started" and argv[2]:
+                  latest = argv[2]
+              else:
+                  print("usage: check_revisions.py drained | started <latestRevisionName>")
+                  return 1
+              try:
+                  revisions = json.load(sys.stdin)
+              except ValueError:
+                  revisions = None
+              if not isinstance(revisions, list) or not all(
+                  isinstance(r, dict) for r in revisions
+              ):
+                  print("Revisions: the revision list is not readable yet")
+                  return 1
+              if latest is None:
+                  code, message = drained(revisions)
+              else:
+                  code, message = started(revisions, latest)
+              print(f"Revisions: {message}")
+              return code
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main(sys.argv))
+              except Exception as e:
+                  print(f"Revisions: the check failed ({type(e).__name__})")
+                  sys.exit(1)
+          PY
+          # POST stop or start, then poll the ARM operation to a terminal state:
+          # sending the next action while one is in flight returns HTTP 409
+          # ContainerAppOperationInProgress. The ARM token is only ever sent to
+          # https://management.azure.com and redirects are never followed.
+          cat > "$RUNNER_TEMP/arm_action.py" <<'PY'
+          import argparse
+          import http.client
+          import json
+          import math
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from time import monotonic, sleep
+
+          HOST = "management.azure.com"
+          API = "api-version=2025-01-01"
+          APP_ID = re.compile(
+              r"/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+              r"/resourceGroups/[-\w.()]{1,90}"
+              r"/providers/Microsoft\.App/containerApps/[a-z][-a-z0-9]{0,30}[a-z0-9]",
+              re.IGNORECASE,
+          )
+          RETRY = {409, 429, 500, 502, 503, 504}
+          NETWORK_ERRORS = (OSError, http.client.HTTPException)
+          JSON_SPACE = re.compile(r"[ \t\r\n]*")
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+
+          OPENER = urllib.request.build_opener(NoRedirect)
+
+
+          def fail(message):
+              print(f"::error::{message}", flush=True)
+              sys.exit(1)
+
+
+          def token():
+              try:
+                  result = subprocess.run(
+                      [
+                          "az",
+                          "account",
+                          "get-access-token",
+                          "--resource",
+                          f"https://{HOST}/",
+                          "--query",
+                          "accessToken",
+                          "-o",
+                          "tsv",
+                          "--only-show-errors",
+                      ],
+                      capture_output=True,
+                      text=True,
+                      timeout=120,
+                      check=False,
+                  )
+              except (OSError, subprocess.SubprocessError):
+                  fail("Could not get an Azure Resource Manager token")
+              value = result.stdout.strip()
+              if result.returncode != 0 or not value:
+                  fail("Could not get an Azure Resource Manager token")
+              return value
+
+
+          def send(method, url, bearer):
+              request = urllib.request.Request(url, method=method)
+              request.add_header("Authorization", f"Bearer {bearer}")
+              try:
+                  with OPENER.open(request, timeout=30) as response:
+                      return response.status, response.headers, response.read()
+              except urllib.error.HTTPError as e:
+                  try:
+                      body = e.read()
+                  except Exception:
+                      body = b""
+                  return e.code, e.headers, body
+
+
+          def retry_after(headers, default):
+              try:
+                  seconds = int(str(headers.get("Retry-After") or "").strip())
+              except ValueError:
+                  return default
+              return min(max(seconds, 1), 15)
+
+
+          def reject_constant(name):
+              raise ValueError(f"{name} is not valid JSON")
+
+
+          def finite_float(text):
+              value = float(text)
+              if not math.isfinite(value):
+                  raise ValueError("a number out of range")
+              return value
+
+
+          def parse_json(text):
+              # Python's json accepts NaN and Infinity, which aren't JSON, and reads a
+              # JSON number such as 1e999 as infinity, out of range: each makes the
+              # body invalid.
+              return json.loads(text, parse_constant=reject_constant, parse_float=finite_float)
+
+
+          def error_code(body):
+              try:
+                  code = parse_json(body)["error"]["code"]
+              except (ValueError, TypeError, KeyError, RecursionError):
+                  return "no error code"
+              if isinstance(code, str) and re.fullmatch(r"[\w.]{1,100}", code):
+                  return code
+              return "no error code"
+
+
+          def describe(status, body):
+              if status >= 400:
+                  return f"HTTP {status} ({error_code(body)})"
+              return f"HTTP {status}"
+
+
+          def operation_url(headers):
+              for name in ("Azure-AsyncOperation", "Location"):
+                  value = headers.get(name)
+                  if not value:
+                      continue
+                  try:
+                      parts = urllib.parse.urlsplit(value)
+                      port = parts.port
+                  except ValueError:
+                      fail(f"The {name} header is not a valid URL")
+                  if (
+                      parts.scheme != "https"
+                      or parts.hostname != HOST
+                      or parts.username is not None
+                      or parts.password is not None
+                      or port not in (None, 443)
+                  ):
+                      fail(f"Refusing to poll a {name} URL outside https://{HOST}")
+                  return value, name
+              fail("The ARM operation was accepted (HTTP 202) without an operation URL")
+
+
+          def operation_state(body, kind):
+              # An Azure-AsyncOperation status resource always has a status. A
+              # Location result is the finished resource or an empty body, with
+              # no status to read: the rehearsal's terminal 200 had none. The body
+              # is strict UTF-8 with no BOM (json.loads on bytes would also take
+              # UTF-16 and lone surrogates), and only JSON's own whitespace is empty.
+              try:
+                  text = (body or b"").decode("utf-8")
+              except UnicodeDecodeError:
+                  return "invalid", "a body that is not UTF-8"
+              if JSON_SPACE.fullmatch(text):
+                  if kind == "Location":
+                      return "done", "no body"
+                  return "invalid", "an empty body"
+              try:
+                  doc = parse_json(text)
+              except (ValueError, RecursionError):
+                  return "invalid", "a body that is not JSON"
+              if not isinstance(doc, dict):
+                  return "invalid", "a body that is not a JSON object"
+              if "status" not in doc:
+                  if kind == "Location":
+                      return "done", "no status field"
+                  return "invalid", "no status field"
+              status = doc["status"]
+              if not isinstance(status, str):
+                  return "invalid", "a status that is not text"
+              shown = status if re.fullmatch(r"[A-Za-z]{1,40}", status) else "unknown"
+              if status.lower() == "succeeded":
+                  return "done", shown
+              if status.lower() in ("failed", "canceled", "cancelled"):
+                  return "failed", shown
+              return "running", shown
+
+
+          def main(argv=None):
+              parser = argparse.ArgumentParser()
+              parser.add_argument("action", choices=("stop", "start"))
+              parser.add_argument("app_id")
+              parser.add_argument("--timeout", type=int, required=True)
+              args = parser.parse_args(argv)
+              action = args.action
+              if not APP_ID.fullmatch(args.app_id):
+                  fail("The container app ID is not a Microsoft.App/containerApps resource ID")
+              if args.timeout <= 0:
+                  fail(f"No time is left to {action} the app")
+              deadline = monotonic() + args.timeout
+              bearer = token()
+              url = f"https://{HOST}{args.app_id}/{action}?{API}"
+              begun = monotonic()
+              while True:
+                  try:
+                      status, headers, body = send("POST", url, bearer)
+                      reason = describe(status, body)
+                  except NETWORK_ERRORS as e:
+                      status, headers, body, reason = None, {}, b"", type(e).__name__
+                  if status in (200, 202, 204):
+                      break
+                  if status is not None and status not in RETRY:
+                      fail(f"POST {action} failed: {reason}")
+                  wait = retry_after(headers, 5)
+                  if monotonic() + wait > deadline:
+                      fail(f"POST {action} was not accepted within {args.timeout} s ({reason})")
+                  print(f"POST {action}: {reason}; retrying in {wait} s", flush=True)
+                  sleep(wait)
+              print(f"POST {action}: HTTP {status} after {monotonic() - begun:.1f} s", flush=True)
+              if status != 202:
+                  return 0
+              op, kind = operation_url(headers)
+              wait = retry_after(headers, 3)
+              while True:
+                  if monotonic() + wait > deadline:
+                      fail(f"The {action} operation did not finish within {args.timeout} s")
+                  sleep(wait)
+                  try:
+                      status, headers, body = send("GET", op, bearer)
+                      reason = describe(status, body)
+                  except NETWORK_ERRORS as e:
+                      status, headers, body, reason = None, {}, b"", type(e).__name__
+                  if status in (200, 201, 204):
+                      state, detail = operation_state(body, kind)
+                      if state == "done":
+                          elapsed = monotonic() - begun
+                          print(
+                              f"The {action} operation finished ({detail}) after {elapsed:.1f} s",
+                              flush=True,
+                          )
+                          return 0
+                      if state == "failed":
+                          fail(f"The {action} operation ended {detail}")
+                      if state == "invalid":
+                          fail(f"The {action} operation returned {detail}")
+                      reason = f"{reason} ({detail})"
+                  elif status is not None and status != 202 and status not in RETRY:
+                      fail(f"Polling the {action} operation failed: {reason}")
+                  wait = retry_after(headers, 3)
+                  print(f"The {action} operation is in progress ({reason})", flush=True)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          # Every step of this job runs on the same runner, so the kernel's
+          # monotonic uptime is one clock across steps: NTP never steps it, unlike
+          # the wall clock (date, bash SECONDS).
+          cat > "$RUNNER_TEMP/clock.py" <<'PY'
+          import math
+          import re
+          import sys
+          from time import monotonic, sleep
+
+          UPTIME = "/proc/uptime"
+          GRACE = re.compile(r"0|[1-9][0-9]{0,3}")
+          MARK = re.compile(r"(0|[1-9][0-9]{0,11})(\.[0-9]{1,9})?")
+
+
+          def uptime():
+              try:
+                  with open(UPTIME, encoding="ascii") as f:
+                      value = float(f.read().split()[0])
+              except (OSError, ValueError, IndexError):
+                  return None
+              if not math.isfinite(value) or value < 0:
+                  return None
+              return value
+
+
+          def pause(seconds):
+              end = monotonic() + seconds
+              while True:
+                  left = end - monotonic()
+                  if left <= 0:
+                      return
+                  sleep(left)
+
+
+          def wait(grace_text, mark_text):
+              # Start no sooner than grace + 5 s after the stop operation finished.
+              # Without a usable mark, wait the whole grace + 5 s from now.
+              grace = int(grace_text) if GRACE.fullmatch(grace_text) else 60
+              limit = grace + 5
+              remaining = limit
+              now = uptime()
+              if MARK.fullmatch(mark_text) and now is not None:
+                  mark = float(mark_text)
+                  if now >= mark:
+                      remaining = max(0, math.ceil(limit - (now - mark)))
+              if remaining > 0:
+                  print(f"Waiting {remaining} s for the old replica's {grace} s grace period to end", flush=True)
+                  pause(remaining)
+              return 0
+
+
+          def left(start_text, budget_text):
+              now = uptime()
+              if not MARK.fullmatch(start_text) or not GRACE.fullmatch(budget_text) or now is None:
+                  return 1
+              start = float(start_text)
+              if now < start:
+                  return 1
+              print(max(0, math.floor(start + int(budget_text) - now)))
+              return 0
+
+
+          def main(argv=None):
+              args = sys.argv[1:] if argv is None else argv
+              if args == ["now"]:
+                  now = uptime()
+                  if now is None:
+                      return 1
+                  print(f"{now:.2f}")
+                  return 0
+              if len(args) == 3 and args[0] == "wait":
+                  return wait(args[1], args[2])
+              if len(args) == 3 and args[0] == "left":
+                  return left(args[1], args[2])
+              print("usage: clock.py now | wait <grace> <mark> | left <start> <budget>", file=sys.stderr)
+              return 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          APP_ID="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query id -o tsv --only-show-errors)"
+          if [ -z "$APP_ID" ]; then
+            echo "::error::Could not read the container app ID"
+            exit 1
+          fi
+          echo "app_id=${APP_ID}" >> "$GITHUB_OUTPUT" # a resource ID, not a secret
+          ARM="https://management.azure.com${APP_ID}"
+          API="api-version=2025-01-01"
+          status="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"
+          grace="$(az rest --method get --url "${ARM}?${API}" --query 'properties.template.terminationGracePeriodSeconds || `60`' -o tsv --only-show-errors)"
+          if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]] || [ "$grace" -gt 3600 ]; then
+            echo "::error::terminationGracePeriodSeconds is not a whole number of seconds up to 3600"
+            exit 1
+          fi
+          if [ "$status" = "Stopped" ]; then was_running=false; else was_running=true; fi
+          echo "grace=${grace}" >> "$GITHUB_OUTPUT"
+          echo "was_running=${was_running}" >> "$GITHUB_OUTPUT"
+          deadline=$((SECONDS + 180))
+          echo "stopped=true" >> "$GITHUB_OUTPUT" # set first: a POST that errors may still have stopped the app
+          if [ "$status" = "Stopped" ]; then
+            # An earlier stop may have been seconds ago, and its replica may still
+            # be draining. Stopping again is accepted and gives the start step a
+            # known time to count the grace period from.
+            echo "The app is already stopped; stopping again so the grace period has a known start (grace period ${grace} s)"
+          else
+            echo "runningStatus is ${status:-unknown}; stopping the app (grace period ${grace} s)"
+          fi
+          rc=0
+          python3 "$RUNNER_TEMP/arm_action.py" stop "$APP_ID" \
+            --timeout "$((deadline - SECONDS))" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::The app did not stop; the image was not updated"
+            exit 1
+          fi
+          # The grace period is counted from here, once the stop operation has
+          # finished. The old replica got SIGTERM no later than this: in the
+          # rehearsal it came about 0.1 s after the POST, and the operation
+          # finished at 6.6 s. With no mark, the start waits the whole grace + 5 s.
+          if stop_mono="$(python3 "$RUNNER_TEMP/clock.py" now)"; then
+            echo "stop_mono=${stop_mono}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::/proc/uptime is unreadable; the start waits the full grace period"
+          fi
+          drained() {
+            local state revisions
+            state="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)" || return 1
+            [ "$state" = "Stopped" ] || return 1
+            revisions="$(az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
+              --query "[].{active: properties.active, replicas: properties.replicas}")" || return 1
+            printf '%s' "$revisions" | python3 "$RUNNER_TEMP/check_revisions.py" drained
+          }
+          until drained; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::The app did not drain within 180 s; the image was not updated"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "The app is stopped and no revision reports a replica"
+
       - name: Deploy to Azure Container Apps
         if: >-
           steps.current.outputs.deploy == 'true' &&
@@ -390,20 +974,145 @@ jobs:
           ANNOUNCEMENT_INTERVAL_SECONDS: ${{ vars.ANNOUNCEMENT_INTERVAL_SECONDS || '3600' }}
           ANNOUNCEMENT_FIRST_RUN_SECONDS: ${{ vars.ANNOUNCEMENT_FIRST_RUN_SECONDS || '60' }}
         run: |
+          set -euo pipefail
           if [ -z "$IMAGE_REF" ]; then
             echo "::error::No pushed image to deploy"
             exit 1
           fi
+          # The app is stopped, so this creates the new revision without starting
+          # it; the next step starts exactly one replica of it.
           az containerapp update \
             --only-show-errors \
             --resource-group "${RESOURCE_GROUP}" \
             --name "${CONTAINER_APP_NAME}" \
             --image "${IMAGE_REF}" \
+            --min-replicas 1 --max-replicas 1 \
             --set-env-vars \
               ANNOUNCEMENT_CHAT_ID="${ANNOUNCEMENT_CHAT_ID}" \
               ANNOUNCEMENT_INTERVAL_SECONDS="${ANNOUNCEMENT_INTERVAL_SECONDS}" \
               ANNOUNCEMENT_FIRST_RUN_SECONDS="${ANNOUNCEMENT_FIRST_RUN_SECONDS}" \
+              PERSISTENCE_PATH="/home/appuser/data/bot_state.json" \
+              PERSISTENCE_REQUIRE_MOUNT="1" \
             --output none
+
+      - name: Start the app
+        id: start
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        env:
+          APP_ID: ${{ steps.drain.outputs.app_id }}
+          GRACE: ${{ steps.drain.outputs.grace }}
+          STOP_MONO: ${{ steps.drain.outputs.stop_mono }}
+        run: |
+          set -euo pipefail
+          # The old replica is killed at the latest when its grace period ends.
+          # Start only after that, so the new replica loads the old one's final
+          # state write instead of racing it. The wait is never skipped: with no
+          # usable stop mark it is the full grace period + 5 s.
+          grace="${GRACE:-}"
+          if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
+          python3 "$RUNNER_TEMP/clock.py" wait "$grace" "${STOP_MONO:-}"
+          python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180
+          ARM="https://management.azure.com${APP_ID}"
+          API="api-version=2025-01-01"
+          LATEST="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"
+          if [ -z "$LATEST" ]; then
+            echo "::error::Could not read the latest revision name"
+            exit 1
+          fi
+          echo "Waiting for ${LATEST} to run one replica"
+          deadline=$((SECONDS + 300))
+          while true; do
+            if ! state="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
+              state=""
+            fi
+            if ! revisions="$(az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
+              --query "[].{name: name, active: properties.active, replicas: properties.replicas, runningState: properties.runningState}")"; then
+              revisions="null"
+            fi
+            rc=0
+            printf '%s' "$revisions" | python3 "$RUNNER_TEMP/check_revisions.py" started "$LATEST" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "::error::Revision ${LATEST} failed to start"
+              exit 1
+            fi
+            if [ "$state" = "Running" ] && [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::${LATEST} did not run one replica within 300 s"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify state volume after deploy
+        if: >-
+          steps.current.outputs.deploy == 'true' &&
+          steps.pre_deploy_current.outputs.deploy == 'true'
+        run: |
+          set -euo pipefail
+          # The bot is running again: a failure here blocks promotion and the
+          # release, not the bot. Fix forward.
+          az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
+            --query "{volumes: properties.template.volumes[?name=='data'], mounts: properties.template.containers[?name=='${CONTAINER_APP_NAME}'] | [0].volumeMounts[?volumeName=='data']}" \
+            | python3 "$RUNNER_TEMP/check_state_volume.py"
+          cat > "$RUNNER_TEMP/check_deployed_env.py" <<'PY'
+          import json
+          import sys
+
+          EXPECTED = {
+              "PERSISTENCE_PATH": "/home/appuser/data/bot_state.json",
+              "PERSISTENCE_REQUIRE_MOUNT": "1",
+          }
+
+
+          def main():
+              try:
+                  doc = json.load(sys.stdin)
+              except ValueError:
+                  doc = None
+              if not isinstance(doc, dict):
+                  print("::error::Could not read the deployed container settings")
+                  return 1
+              env = doc.get("env")
+              if not isinstance(env, list):
+                  env = []
+              failed = False
+              for name, value in EXPECTED.items():
+                  values = [
+                      item.get("value")
+                      for item in env
+                      if isinstance(item, dict) and item.get("name") == name
+                  ]
+                  if values != [value]:
+                      print(f"::error::{name} must be set once, to {value}")
+                      failed = True
+              grace = doc.get("grace")
+              if type(grace) is not int or grace != 60:
+                  shown = grace if type(grace) is int else "not set"
+                  print(
+                      f"::warning::terminationGracePeriodSeconds is {shown}, not 60; "
+                      "set it while the app is stopped"
+                  )
+              if failed:
+                  return 1
+              print("PERSISTENCE_PATH and PERSISTENCE_REQUIRE_MOUNT are deployed")
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as e:
+                  print(f"::error::The deployed settings check failed ({type(e).__name__})")
+                  sys.exit(1)
+          PY
+          az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --only-show-errors -o json \
+            --query "{env: properties.template.containers[?name=='${CONTAINER_APP_NAME}'] | [0].env[?name=='PERSISTENCE_PATH' || name=='PERSISTENCE_REQUIRE_MOUNT'].{name: name, value: value}, grace: properties.template.terminationGracePeriodSeconds}" \
+            | python3 "$RUNNER_TEMP/check_deployed_env.py"
 
       - name: Promote commit and latest image tags
         if: >-
@@ -449,3 +1158,89 @@ jobs:
             --verify-tag \
             --title "$VERSION" \
             --generate-notes
+
+      - name: Recover a stopped app
+        if: (failure() || cancelled()) && steps.drain.outputs.stopped == 'true' && steps.start.outputs.started != 'true'
+        env:
+          APP_ID: ${{ steps.drain.outputs.app_id }}
+          GRACE: ${{ steps.drain.outputs.grace }}
+          STOP_MONO: ${{ steps.drain.outputs.stop_mono }}
+        run: |
+          set -euo pipefail
+          echo "::error::Deploy failed after the app was stopped; starting the latest revision"
+          start_url="https://management.azure.com${APP_ID}/start?api-version=2025-01-01"
+          # As in the start step, the wait for the old replica's grace period is
+          # never skipped.
+          grace="${GRACE:-}"
+          if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
+          if ! python3 "$RUNNER_TEMP/clock.py" wait "$grace" "${STOP_MONO:-}"; then
+            echo "Waiting $((grace + 5)) s for the old replica's ${grace} s grace period to end"
+            sleep "$((grace + 5))"
+          fi
+          # arm_action.py retries while another operation is still in flight (HTTP 409).
+          if ! python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180; then
+            echo "::error::The bot is STOPPED. Start it: az rest --method post --url \"${start_url}\" (or Portal → Start)"
+            exit 1
+          fi
+          ARM="https://management.azure.com${APP_ID}"
+          API="api-version=2025-01-01"
+          state=""
+          latest=""
+          healthy=false
+          # Check for 180 s on the monotonic clock, however long each az call
+          # takes: every call runs under timeout with the budget left. bash
+          # SECONDS follows the wall clock, so it is only the fallback for a
+          # runner without /proc/uptime.
+          begun="$(python3 "$RUNNER_TEMP/clock.py" now)" || begun=""
+          fallback=$((SECONDS + 180))
+          # Sets rem to the whole seconds left of the budget, 0 once it has run out.
+          budget() {
+            if [ -z "$begun" ] || ! rem="$(python3 "$RUNNER_TEMP/clock.py" left "$begun" 180)"; then
+              rem=$((fallback - SECONDS))
+            fi
+            [[ "$rem" =~ ^-?[0-9]+$ ]] || rem=0
+            if [ "$rem" -lt 0 ]; then rem=0; fi
+          }
+          while true; do
+            budget
+            if [ "$rem" -le 0 ]; then break; fi
+            if ! state="$(timeout "$rem" az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
+              state=""
+            fi
+            if [ -z "$latest" ]; then
+              budget
+              if [ "$rem" -le 0 ]; then break; fi
+              if ! latest="$(timeout "$rem" az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"; then
+                latest=""
+              fi
+            fi
+            rc=1
+            if [ -n "$latest" ]; then
+              budget
+              if [ "$rem" -le 0 ]; then break; fi
+              if ! revisions="$(timeout "$rem" az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
+                --query "[].{name: name, active: properties.active, replicas: properties.replicas, runningState: properties.runningState}")"; then
+                revisions="null"
+              fi
+              rc=0
+              printf '%s' "$revisions" | python3 "$RUNNER_TEMP/check_revisions.py" started "$latest" || rc=$?
+            fi
+            if [ "$rc" -eq 2 ]; then
+              echo "::error::Revision ${latest} failed to start"
+              break
+            fi
+            if [ "$state" = "Running" ] && [ "$rc" -eq 0 ]; then
+              # A result that arrives after the budget ran out doesn't count.
+              budget
+              if [ "$rem" -gt 0 ]; then healthy=true; fi
+              break
+            fi
+            budget
+            if [ "$rem" -le 0 ]; then break; fi
+            sleep "$((rem < 5 ? rem : 5))"
+          done
+          echo "Recovery finished: runningStatus=${state:-unknown} latestRevisionName=${latest:-unknown}"
+          if [ "$healthy" != "true" ]; then
+            echo "::error::Recovery could not confirm that the bot is running. Check the revisions: az containerapp revision list -g \"${RESOURCE_GROUP}\" -n \"${CONTAINER_APP_NAME}\" --all -o table. If the app is stopped, start it: az rest --method post --url \"${start_url}\" (or Portal → Start). If the latest revision keeps failing, push a revert or a fix to main as a new commit, so that this workflow deploys the new main tip, or stop the app, update its image and start it by hand."
+            exit 1
+          fi

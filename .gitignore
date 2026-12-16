@@ -134,4 +134,7 @@ dmypy.json
 .vscode/settings.json
 /bot_data
 bot_data
+bot_state.json*
+.bot_state.json.*
+*.corrupt.*
 .worktrees/
