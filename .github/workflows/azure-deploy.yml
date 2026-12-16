@@ -157,13 +157,15 @@ jobs:
           python - <<'PY'
           import os
           import sys
+          # The same bounds as settings.py, checked before the drain stops the
+          # running replica.
           integer_values = (
-              "ANNOUNCEMENT_CHAT_ID",
-              "ANNOUNCEMENT_INTERVAL_SECONDS",
-              "ANNOUNCEMENT_FIRST_RUN_SECONDS",
+              ("ANNOUNCEMENT_CHAT_ID", None),
+              ("ANNOUNCEMENT_INTERVAL_SECONDS", 1),
+              ("ANNOUNCEMENT_FIRST_RUN_SECONDS", 0),
           )
           failed = False
-          for name in integer_values:
+          for name, minimum in integer_values:
               try:
                   value = int(os.environ[name])
               except ValueError:
@@ -172,6 +174,9 @@ jobs:
                   continue
               if name == "ANNOUNCEMENT_CHAT_ID" and value == 0:
                   print("::error::ANNOUNCEMENT_CHAT_ID must be a non-zero chat ID")
+                  failed = True
+              if minimum is not None and value < minimum:
+                  print(f"::error::{name} must be an integer >= {minimum}")
                   failed = True
 
           if failed:
@@ -474,11 +479,15 @@ jobs:
           # Stop the app so that no replica polls Telegram or writes state while
           # the image changes. Azure reports Stopped with zero replicas within
           # seconds, while the old process can still be flushing state until its
-          # grace period ends, so the start step also waits until grace + 5 s
+          # grace period ends, so the start step always waits until grace + 5 s
           # after the stop was accepted.
           cat > "$RUNNER_TEMP/check_revisions.py" <<'PY'
           import json
           import sys
+
+
+          HEALTHY = ("Running", "RunningAtMaxScale")
+          FAILED = ("Failed", "ActivationFailed")
 
 
           def count(value):
@@ -508,10 +517,14 @@ jobs:
               if len(matches) != 1:
                   return 1, f"{latest} is not listed exactly once"
               newest = matches[0]
-              if newest.get("runningState") == "Failed":
-                  return 2, f"{latest} failed"
+              state = newest.get("runningState")
+              if state in FAILED:
+                  return 2, f"{latest} failed ({state})"
               if not count(newest.get("replicas")) or newest.get("replicas") != 1:
                   return 1, f"{latest} does not run one replica yet"
+              if state not in HEALTHY:
+                  shown = state if isinstance(state, str) and state.isalpha() else "unknown"
+                  return 1, f"{latest} is not running yet (runningState {shown})"
               for revision in revisions:
                   if revision is newest:
                       continue
@@ -651,7 +664,7 @@ jobs:
           def error_code(body):
               try:
                   code = json.loads(body)["error"]["code"]
-              except (ValueError, TypeError, KeyError):
+              except (ValueError, TypeError, KeyError, RecursionError):
                   return "no error code"
               if isinstance(code, str) and re.fullmatch(r"[\w.]{1,100}", code):
                   return code
@@ -682,18 +695,32 @@ jobs:
                       or port not in (None, 443)
                   ):
                       fail(f"Refusing to poll a {name} URL outside https://{HOST}")
-                  return value
-              return None
+                  return value, name
+              fail("The ARM operation was accepted (HTTP 202) without an operation URL")
 
 
-          def operation_state(body):
+          def operation_state(body, kind):
+              # An Azure-AsyncOperation status resource always has a status. A
+              # Location result is the finished resource or an empty body, with
+              # no status to read: the rehearsal's terminal 200 had none.
+              text = (body or b"").strip()
+              if not text:
+                  if kind == "Location":
+                      return "done", "no body"
+                  return "invalid", "an empty body"
               try:
-                  doc = json.loads(body) if body else None
-              except ValueError:
-                  doc = None
-              status = doc.get("status") if isinstance(doc, dict) else None
+                  doc = json.loads(text)
+              except (ValueError, RecursionError):
+                  return "invalid", "a body that is not JSON"
+              if not isinstance(doc, dict):
+                  return "invalid", "a body that is not a JSON object"
+              if "status" not in doc:
+                  if kind == "Location":
+                      return "done", "no status field"
+                  return "invalid", "no status field"
+              status = doc["status"]
               if not isinstance(status, str):
-                  return "done", "no status field"
+                  return "invalid", "a status that is not text"
               shown = status if re.fullmatch(r"[A-Za-z]{1,40}", status) else "unknown"
               if status.lower() == "succeeded":
                   return "done", shown
@@ -741,13 +768,7 @@ jobs:
               print(f"POST {action}: HTTP {status} after {monotonic() - begun:.1f} s", flush=True)
               if status != 202:
                   return 0
-              op = operation_url(headers)
-              if op is None:
-                  print(
-                      f"::warning::POST {action} returned HTTP 202 without an operation URL",
-                      flush=True,
-                  )
-                  return 0
+              op, kind = operation_url(headers)
               wait = retry_after(headers, 3)
               while True:
                   if monotonic() + wait > deadline:
@@ -759,7 +780,7 @@ jobs:
                   except NETWORK_ERRORS as e:
                       status, headers, body, reason = None, {}, b"", type(e).__name__
                   if status in (200, 201, 204):
-                      state, detail = operation_state(body)
+                      state, detail = operation_state(body, kind)
                       if state == "done":
                           elapsed = monotonic() - begun
                           print(
@@ -769,6 +790,8 @@ jobs:
                           return 0
                       if state == "failed":
                           fail(f"The {action} operation ended {detail}")
+                      if state == "invalid":
+                          fail(f"The {action} operation returned {detail}")
                       reason = f"{reason} ({detail})"
                   elif status is not None and status != 202 and status not in RETRY:
                       fail(f"Polling the {action} operation failed: {reason}")
@@ -798,20 +821,23 @@ jobs:
           echo "was_running=${was_running}" >> "$GITHUB_OUTPUT"
           deadline=$((SECONDS + 180))
           echo "stopped=true" >> "$GITHUB_OUTPUT" # set first: a POST that errors may still have stopped the app
-          if [ "$status" != "Stopped" ]; then
-            echo "runningStatus is ${status:-unknown}; stopping the app (grace period ${grace} s)"
-            rc=0
-            python3 "$RUNNER_TEMP/arm_action.py" stop "$APP_ID" \
-              --timeout "$((deadline - SECONDS))" --epoch-file "$RUNNER_TEMP/stop_epoch" || rc=$?
-            if [ -s "$RUNNER_TEMP/stop_epoch" ]; then
-              echo "stop_epoch=$(cat "$RUNNER_TEMP/stop_epoch")" >> "$GITHUB_OUTPUT"
-            fi
-            if [ "$rc" -ne 0 ]; then
-              echo "::error::The app did not stop; the image was not updated"
-              exit 1
-            fi
+          if [ "$status" = "Stopped" ]; then
+            # An earlier stop may have been seconds ago, and its replica may still
+            # be draining. Stopping again is accepted and gives the start step a
+            # known time to count the grace period from.
+            echo "The app is already stopped; stopping again so the grace period has a known start (grace period ${grace} s)"
           else
-            echo "The app is already stopped"
+            echo "runningStatus is ${status:-unknown}; stopping the app (grace period ${grace} s)"
+          fi
+          rc=0
+          python3 "$RUNNER_TEMP/arm_action.py" stop "$APP_ID" \
+            --timeout "$((deadline - SECONDS))" --epoch-file "$RUNNER_TEMP/stop_epoch" || rc=$?
+          if [ -s "$RUNNER_TEMP/stop_epoch" ]; then
+            echo "stop_epoch=$(cat "$RUNNER_TEMP/stop_epoch")" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::The app did not stop; the image was not updated"
+            exit 1
           fi
           drained() {
             local state revisions
@@ -868,27 +894,26 @@ jobs:
           steps.pre_deploy_current.outputs.deploy == 'true'
         env:
           APP_ID: ${{ steps.drain.outputs.app_id }}
-          WAS_RUNNING: ${{ steps.drain.outputs.was_running }}
           GRACE: ${{ steps.drain.outputs.grace }}
           STOP_EPOCH: ${{ steps.drain.outputs.stop_epoch }}
         run: |
           set -euo pipefail
           # The old replica is killed at the latest when its grace period ends.
           # Start only after that, so the new replica loads the old one's final
-          # state write instead of racing it.
-          if [ "${WAS_RUNNING:-}" != "false" ]; then
-            grace="${GRACE:-}"
-            if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
-            limit=$((grace + 5))
-            remaining="$limit"
-            if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
-              remaining=$((limit - ($(date +%s) - STOP_EPOCH)))
-            fi
-            if [ "$remaining" -gt "$limit" ]; then remaining="$limit"; fi
-            if [ "$remaining" -gt 0 ]; then
-              echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
-              sleep "$remaining"
-            fi
+          # state write instead of racing it. The wait is never skipped: with no
+          # known stop time it is the full grace period + 5 s.
+          grace="${GRACE:-}"
+          if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
+          limit=$((grace + 5))
+          remaining="$limit"
+          if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            elapsed=$(($(date +%s) - STOP_EPOCH))
+            if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
+            remaining=$((limit - elapsed))
+          fi
+          if [ "$remaining" -gt 0 ]; then
+            echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
+            sleep "$remaining"
           fi
           python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180
           ARM="https://management.azure.com${APP_ID}"
@@ -1040,26 +1065,26 @@ jobs:
         if: (failure() || cancelled()) && steps.drain.outputs.stopped == 'true' && steps.start.outputs.started != 'true'
         env:
           APP_ID: ${{ steps.drain.outputs.app_id }}
-          WAS_RUNNING: ${{ steps.drain.outputs.was_running }}
           GRACE: ${{ steps.drain.outputs.grace }}
           STOP_EPOCH: ${{ steps.drain.outputs.stop_epoch }}
         run: |
           set -euo pipefail
           echo "::error::Deploy failed after the app was stopped; starting the latest revision"
           start_url="https://management.azure.com${APP_ID}/start?api-version=2025-01-01"
-          if [ "${WAS_RUNNING:-}" != "false" ]; then
-            grace="${GRACE:-}"
-            if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
-            limit=$((grace + 5))
-            remaining="$limit"
-            if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
-              remaining=$((limit - ($(date +%s) - STOP_EPOCH)))
-            fi
-            if [ "$remaining" -gt "$limit" ]; then remaining="$limit"; fi
-            if [ "$remaining" -gt 0 ]; then
-              echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
-              sleep "$remaining"
-            fi
+          # As in the start step, the wait for the old replica's grace period is
+          # never skipped.
+          grace="${GRACE:-}"
+          if ! [[ "$grace" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then grace=60; fi
+          limit=$((grace + 5))
+          remaining="$limit"
+          if [[ "${STOP_EPOCH:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then
+            elapsed=$(($(date +%s) - STOP_EPOCH))
+            if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
+            remaining=$((limit - elapsed))
+          fi
+          if [ "$remaining" -gt 0 ]; then
+            echo "Waiting ${remaining} s for the old replica's ${grace} s grace period to end"
+            sleep "$remaining"
           fi
           # arm_action.py retries while another operation is still in flight (HTTP 409).
           if ! python3 "$RUNNER_TEMP/arm_action.py" start "$APP_ID" --timeout 180; then
@@ -1069,17 +1094,41 @@ jobs:
           ARM="https://management.azure.com${APP_ID}"
           API="api-version=2025-01-01"
           state=""
-          deadline=$((SECONDS + 180))
-          while [ "$SECONDS" -lt "$deadline" ]; do
+          latest=""
+          healthy=false
+          # 36 checks 5 s apart: at least 180 s.
+          for ((attempt = 1; attempt <= 36; attempt++)); do
             if ! state="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
               state=""
             fi
-            if [ "$state" = "Running" ]; then
+            if [ -z "$latest" ]; then
+              if ! latest="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"; then
+                latest=""
+              fi
+            fi
+            rc=1
+            if [ -n "$latest" ]; then
+              if ! revisions="$(az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
+                --query "[].{name: name, active: properties.active, replicas: properties.replicas, runningState: properties.runningState}")"; then
+                revisions="null"
+              fi
+              rc=0
+              printf '%s' "$revisions" | python3 "$RUNNER_TEMP/check_revisions.py" started "$latest" || rc=$?
+            fi
+            if [ "$rc" -eq 2 ]; then
+              echo "::error::Revision ${latest} failed to start"
               break
             fi
-            sleep 5
+            if [ "$state" = "Running" ] && [ "$rc" -eq 0 ]; then
+              healthy=true
+              break
+            fi
+            if [ "$attempt" -lt 36 ]; then
+              sleep 5
+            fi
           done
-          if ! latest="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"; then
-            latest=""
-          fi
           echo "Recovery finished: runningStatus=${state:-unknown} latestRevisionName=${latest:-unknown}"
+          if [ "$healthy" != "true" ]; then
+            echo "::error::Recovery could not confirm that the bot is running. Check the revisions: az containerapp revision list -g \"${RESOURCE_GROUP}\" -n \"${CONTAINER_APP_NAME}\" --all -o table. If the app is stopped, start it: az rest --method post --url \"${start_url}\" (or Portal → Start). If the latest revision keeps failing, re-run this workflow for the last good commit."
+            exit 1
+          fi
