@@ -1,3 +1,4 @@
+import errno
 import importlib
 import os
 
@@ -358,6 +359,59 @@ def test_names_differing_in_case_under_one_directory_spelled_twice(
         assert settings.PersistenceConfiguration.path.endswith("state.json")
     assert not (group / "state.json").exists()
     assert not (upper / "STATE.JSON").exists()
+
+
+@pytest.mark.parametrize("check", ["file", "directory"])
+def test_a_same_file_check_that_cannot_stat_fails_closed(monkeypatch, tmp_path, check):
+    # An I/O error leaves it unknown whether the two paths are one file, so
+    # startup stops instead of guessing that they aren't.
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    if check == "file":
+        state, heartbeat = first / "state.json", second / "hb"
+        state.write_text("{}")
+        heartbeat.write_text("")
+        expected = {state, heartbeat}
+    else:
+        state, heartbeat = first / "state.json", second / "STATE.JSON"
+        expected = {first, second}
+    real_samefile = os.path.samefile
+    calls = []
+
+    def samefile(a, b):
+        calls.append({os.path.normcase(os.path.realpath(p)) for p in (a, b)})
+        if len(calls) == 1:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), a)
+        return real_samefile(a, b)
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    env = {"PERSISTENCE_PATH": str(state), "HEALTHCHECK_FILE": str(heartbeat)}
+
+    with pytest.raises(OSError) as exc:
+        reload_settings(monkeypatch, env=env)
+
+    assert exc.value.errno == errno.EIO
+    assert calls == [{os.path.normcase(os.path.realpath(p)) for p in expected}]
+
+
+def test_a_path_under_a_regular_file_is_not_another_name(monkeypatch, tmp_path):
+    # stat raises NotADirectoryError on POSIX and FileNotFoundError on Windows:
+    # no file is there, so it can't be another name for the heartbeat.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    heartbeat = tmp_path / "hb"
+    heartbeat.write_text("")
+
+    settings = reload_settings(
+        monkeypatch,
+        env={
+            "PERSISTENCE_PATH": str(blocker / "state.json"),
+            "HEALTHCHECK_FILE": str(heartbeat),
+        },
+    )
+
+    assert settings.PersistenceConfiguration.path.endswith("state.json")
 
 
 @pytest.mark.parametrize("name", ["PERSISTENCE_PATH", "HEALTHCHECK_FILE"])

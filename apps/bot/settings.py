@@ -43,14 +43,15 @@ def _file_path(name: str, raw: str) -> str:
 
 
 def _same_existing(path: str, other: str) -> bool:
-    """Whether two existing paths are one file or directory; False if gone."""
+    """Whether two paths are one existing file or directory.
+
+    A path that isn't there is no other name for anything, so it counts as
+    not the same. Any other ``OSError``, such as ``EIO`` or ``EACCES``,
+    leaves the answer unknown and propagates, so startup fails closed.
+    """
     try:
-        return (
-            os.path.exists(path)
-            and os.path.exists(other)
-            and os.path.samefile(path, other)
-        )
-    except OSError:
+        return os.path.samefile(path, other)
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 

@@ -1145,6 +1145,8 @@ class StartupCatchupBot(ExtBot):
     update queue. A short page doesn't prove that: Telegram can cut a page
     short, for example at its response size cap, while more updates wait. A
     failed call, a decoding error or a page with updates leaves it as it was.
+    Until then each call asks for ``timeout=0``, so Telegram answers at once
+    and an empty page doesn't wait for a quiet spell in every chat.
     """
 
     __slots__ = ("_caught_up",)
@@ -1160,6 +1162,8 @@ class StartupCatchupBot(ExtBot):
     async def get_updates(
         self, offset=None, limit=None, timeout=None, allowed_updates=None, **kwargs
     ):
+        if not self._caught_up:
+            timeout = 0
         updates = await super().get_updates(
             offset, limit, timeout, allowed_updates, **kwargs
         )

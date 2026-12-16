@@ -3920,6 +3920,37 @@ class TestBuildApplication:
         assert onboarding._has_polled(app) is True
 
     @pytest.mark.asyncio
+    async def test_catch_up_polls_return_at_once(self, tmp_path):
+        # Until the backlog is fetched, getUpdates asks for timeout 0, so a
+        # busy chat can't hold the restore; after that the caller's long poll
+        # goes through unchanged.
+        _, app = self._build(tmp_path)
+        pages = iter([1, 0, 0, 0])
+        sent = []
+
+        async def do_request(**kwargs):
+            sent.append(
+                (
+                    kwargs["request_data"].parameters.get("timeout"),
+                    kwargs["read_timeout"],
+                )
+            )
+            body = {"ok": True, "result": [{"update_id": 1}] * next(pages)}
+            return 200, json.dumps(body).encode()
+
+        with patch.object(
+            HTTPXRequest, "do_request", AsyncMock(side_effect=do_request)
+        ):
+            await app.bot.get_updates(offset=1, timeout=datetime.timedelta(seconds=10))
+            await app.bot.get_updates(offset=2, timeout=10)
+            assert onboarding._has_polled(app) is True
+            await app.bot.get_updates(offset=2, timeout=10)
+            await app.bot.get_updates(offset=2)
+
+        base = app.bot._request[0].read_timeout
+        assert sent == [(0, base), (0, base), (10, base + 10), (None, base)]
+
+    @pytest.mark.asyncio
     async def test_error_handler_logs_with_traceback(self):
         error = RuntimeError("boom")
         context = MagicMock(error=error)
