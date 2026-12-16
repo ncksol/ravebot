@@ -29,7 +29,7 @@ from telegram import (
     User,
 )
 from telegram.constants import ChatType
-from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -38,6 +38,7 @@ from telegram.ext import (
     ExtBot,
     JobQueue,
 )
+from telegram.request import HTTPXRequest
 from main import (
     MAX_MESSAGE_HTML_BYTES,
     create_event_command,
@@ -55,6 +56,7 @@ from models import Cache, Event
 import dice
 import healthcheck
 import main
+import onboarding
 from onboarding import RESTORE_JOB_KWARGS, restore_onboarding_job
 from persistence import JsonPersistence, PersistenceLoadError
 from text import (
@@ -3805,6 +3807,26 @@ class TestBuildApplication:
         assert not [
             value for value in vars(main).values() if isinstance(value, Application)
         ]
+
+    @pytest.mark.asyncio
+    async def test_only_a_successful_get_updates_is_the_first_poll(self, tmp_path):
+        _, app = self._build(tmp_path)
+
+        def respond(**kwargs):
+            return patch.object(HTTPXRequest, "do_request", AsyncMock(**kwargs))
+
+        assert onboarding._has_polled(app) is False
+        with respond(side_effect=NetworkError("down")):
+            with pytest.raises(NetworkError):
+                await app.bot.get_updates()
+        with respond(return_value=(200, b'{"ok":true,"result":true}')):
+            assert await app.bot.delete_webhook() is True
+        assert onboarding._has_polled(app) is False
+
+        with respond(return_value=(200, b'{"ok":true,"result":[]}')):
+            assert await app.bot.get_updates() == ()
+
+        assert onboarding._has_polled(app) is True
 
     @pytest.mark.asyncio
     async def test_error_handler_logs_with_traceback(self):

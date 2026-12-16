@@ -2,10 +2,12 @@ import asyncio
 import contextlib
 import copy
 import datetime
+import gc
 import math
 import pickle
 import re
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1177,7 +1179,7 @@ class TestIdleKick:
                 "queue_deferrals": next_deferrals,
             },
             "name": f"onboarding:{CHAT_ID}:7",
-            "job_kwargs": {"misfire_grace_time": 300},
+            "job_kwargs": {"misfire_grace_time": None},
         }
         assert context.chat_data == {PENDING_KEY: {7: entry}, "welcome_7": 11}
         assert onboarding._active_removals == set()
@@ -2409,6 +2411,41 @@ class TestRestoreOnboardingJobs:
         restore.assert_called_once()
         context.job_queue.run_once.assert_not_called()
 
+    async def test_restore_waits_for_the_first_successful_poll(self, mocker):
+        restore = mocker.patch("onboarding.restore_onboarding_jobs", return_value=0)
+        context = MagicMock()
+        context.application.updater.running = True
+        polled = []
+        onboarding.watch_first_poll(context.application, lambda: bool(polled))
+
+        await restore_onboarding_job(context)
+
+        restore.assert_not_called()
+        context.job_queue.run_once.assert_called_once_with(
+            restore_onboarding_job,
+            when=5,
+            name=onboarding.RESTORE_JOB_NAME,
+            job_kwargs=RESTORE_JOB_KWARGS,
+        )
+
+        polled.append(True)
+        context.job_queue.run_once.reset_mock()
+        await restore_onboarding_job(context)
+
+        restore.assert_called_once_with(context.application, now=mocker.ANY)
+        context.job_queue.run_once.assert_not_called()
+
+    async def test_first_poll_watch_does_not_keep_the_application(self):
+        application = MagicMock()
+        onboarding.watch_first_poll(application, lambda: False)
+        assert onboarding._has_polled(application) is False
+
+        ref = weakref.ref(application)
+        del application
+        gc.collect()
+
+        assert ref() is None
+
 
 @contextlib.asynccontextmanager
 async def job_app(path=None, start=True):
@@ -2521,6 +2558,77 @@ class TestRestoreWithJobQueue:
             assert entry["warn_msg_id"] == 71
             assert isinstance(entry["warned_at"], float)
             assert entry["joined_at"] == joined_at
+            assert errors == []
+
+    async def test_slow_first_poll_holds_off_restored_kicks(self, live_bot, mocker):
+        async with job_app(start=False) as (app, errors):
+            app.updater = SimpleNamespace(running=True, shutdown=AsyncMock())
+            polled = []
+            onboarding.watch_first_poll(app, lambda: bool(polled))
+            now = time.time()
+            app.chat_data[CHAT_ID][PENDING_KEY] = {
+                7: pending_entry(joined_at=now - 9000, warn=5, warned_at=now - 3600)
+            }
+            app.job_queue.run_once(
+                restore_onboarding_job,
+                when=1,
+                name=onboarding.RESTORE_JOB_NAME,
+                job_kwargs=RESTORE_JOB_KWARGS,
+            )
+
+            # Thirteen 5 s retries: more than 60 s without a successful getUpdates.
+            for _ in range(13):
+                (job,) = app.job_queue.get_jobs_by_name(onboarding.RESTORE_JOB_NAME)
+                job.schedule_removal()
+                await job.run(app)
+                assert member_jobs(app) == ()
+
+            polled.append(True)
+            (job,) = app.job_queue.get_jobs_by_name(onboarding.RESTORE_JOB_NAME)
+            job.schedule_removal()
+            spy = mocker.spy(JobQueue, "run_once")
+            await job.run(app)
+
+            assert app.job_queue.get_jobs_by_name(onboarding.RESTORE_JOB_NAME) == ()
+            ((callback, kwargs),) = [
+                (call.args[1], call.kwargs) for call in spy.call_args_list
+            ]
+            assert callback is kick_idle
+            assert kwargs["when"] == 60
+            assert kwargs["job_kwargs"] == RESTORE_JOB_KWARGS
+            live_bot.ban.assert_not_awaited()
+            assert errors == []
+
+    async def test_busy_queue_keeps_deferring_and_a_late_deferral_still_runs(
+        self, live_bot
+    ):
+        async with job_app() as (app, errors):
+            now = time.time()
+            app.chat_data[CHAT_ID][PENDING_KEY] = {
+                7: pending_entry(joined_at=now - 9000, warn=5, warned_at=now - 3600)
+            }
+            assert restore_onboarding_jobs(app, now=now) == 1
+            app.update_queue.put_nowait(object())
+
+            # Thirteen 10 s deferrals: updates still queued after more than 120 s.
+            for count in range(1, 14):
+                (job,) = member_jobs(app)
+                job.schedule_removal()
+                await job.run(app)
+                (deferred,) = member_jobs(app)
+                assert deferred.callback is kick_idle
+                assert deferred.data["queue_deferrals"] == count
+                assert deferred.job.misfire_grace_time is None
+            live_bot.lookup.assert_not_awaited()
+            live_bot.ban.assert_not_awaited()
+
+            app.update_queue.get_nowait()
+            (deferred,) = member_jobs(app)
+            # APScheduler drops a job that is later than its grace time.
+            deferred.job.modify(next_run_time=missed_by(400))
+            await wait_until(lambda: live_bot.ban.await_count == 1)
+
+            assert app.chat_data[CHAT_ID][PENDING_KEY] == {}
             assert errors == []
 
     async def test_second_restart_keeps_remaining_kick_window(

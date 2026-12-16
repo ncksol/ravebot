@@ -28,6 +28,7 @@ from telegram.ext import (
 )
 from telegram.constants import ChatType, MessageLimit, ParseMode
 from telegram.constants import MessageEntityType
+from telegram.request import HTTPXRequest
 
 from ra import process_ra_event
 from dice import process_dice_event
@@ -56,6 +57,7 @@ from onboarding import (  # noqa: F401
     register_onboarding_handlers,
     restore_onboarding_job,
     warn_idle,
+    watch_first_poll,
     whois_reply_command,
 )
 from events_calendar import (
@@ -1135,20 +1137,39 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+class FirstPollRequest(HTTPXRequest):
+    """The getUpdates transport; records when one call has first succeeded."""
+
+    __slots__ = ("succeeded",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.succeeded = False
+
+    async def post(self, *args, **kwargs):
+        result = await super().post(*args, **kwargs)
+        self.succeeded = True
+        return result
+
+
 def build_application(
     persistence: BasePersistence,
     *,
     token: str | None = None,
     heartbeat_path: str | None = None,
 ) -> Application:
+    # Same settings as PTB's default getUpdates request (one connection).
+    poll_request = FirstPollRequest(connection_pool_size=1)
     application = (
         ApplicationBuilder()
         .token(token or BotConfiguration.token)
         .persistence(persistence)
+        .get_updates_request(poll_request)
         .post_init(functools.partial(post_init, heartbeat_path=heartbeat_path))
         .post_shutdown(functools.partial(post_shutdown, heartbeat_path=heartbeat_path))
         .build()
     )
+    watch_first_poll(application, lambda: poll_request.succeeded)
     register_handlers(application)
     application.add_error_handler(error_handler)
     return application

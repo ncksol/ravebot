@@ -2,7 +2,7 @@
 
 Pending entries survive restarts in the persisted chat_data. A bootstrap job
 (``restore_onboarding_job``) re-creates the lost warn/kick timers once the job
-queue has started. Accepted edges:
+queue has started and the first getUpdates call has returned. Accepted edges:
 
 - A warning that failed to send is sent again after a restart, and the kick
   follows a full 30 minutes after it.
@@ -22,6 +22,8 @@ import math
 import re
 import time
 import uuid
+import weakref
+from collections.abc import Callable
 from typing import NamedTuple, NotRequired, TypedDict
 
 from telegram import Message, MessageEntity, Update, User
@@ -73,6 +75,7 @@ RESTORE_RETRY_SECONDS = 5
 RESTORE_JOB_NAME = "onboarding-restore"
 MAX_CLOCK_SKEW_SECONDS = 300
 RESTORE_JOB_KWARGS = {"misfire_grace_time": None}
+DEFER_JOB_KWARGS = {"misfire_grace_time": None}
 WHOIS_PATTERN = re.compile(r"(?i)(?:^|(?<!\w))#whois(?!\w)")
 
 _RESTORABLE_CHAT_TYPES = ("group", "supergroup")
@@ -86,6 +89,24 @@ _MESSAGE_ROLES = (
 
 # (chat_id, user_id) pairs with a removal in flight; process-local by design.
 _active_removals: set[tuple[int, int]] = set()
+
+# Whether each application's first getUpdates has succeeded; never persisted.
+_first_polls: "weakref.WeakKeyDictionary[Application, Callable[[], bool]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def watch_first_poll(application: Application, polled: Callable[[], bool]) -> None:
+    """Make the restore wait until ``polled()`` is true for ``application``."""
+    _first_polls[application] = polled
+
+
+def _has_polled(application) -> bool:
+    try:
+        polled = _first_polls.get(application)
+    except TypeError:
+        return True
+    return polled is None or bool(polled())
 
 
 class Entry(TypedDict):
@@ -589,7 +610,7 @@ def _defer_for_queued_updates(context: ContextTypes.DEFAULT_TYPE, job: Job) -> b
         user_id=job.user_id,
         data={**job.data, "queue_deferrals": deferrals + 1},
         name=onboarding_job_name(job.chat_id, job.user_id),
-        job_kwargs=JOB_KWARGS,
+        job_kwargs=DEFER_JOB_KWARGS,
     )
     return True
 
@@ -726,9 +747,11 @@ def _restorable(user_id, entry) -> bool:
 
 async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     # The restore floor gives a startup backlog time to arrive, so it must not
-    # start counting before getUpdates does.
-    updater = getattr(context.application, "updater", None)
-    if updater is not None and not updater.running:
+    # start counting before a getUpdates call has returned. The updater counts
+    # as running before its first call, which can retry for minutes.
+    application = context.application
+    updater = getattr(application, "updater", None)
+    if updater is not None and not (updater.running and _has_polled(application)):
         context.job_queue.run_once(
             restore_onboarding_job,
             when=RESTORE_RETRY_SECONDS,
@@ -736,7 +759,7 @@ async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             job_kwargs=RESTORE_JOB_KWARGS,
         )
         return
-    count = restore_onboarding_jobs(context.application, now=time.time())
+    count = restore_onboarding_jobs(application, now=time.time())
     logger.info(f"Restored {count} onboarding timers")
 
 

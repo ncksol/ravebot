@@ -138,6 +138,8 @@ Revision 2 was approved and built as written, except for the changes below. Text
   - The save is `update_persistence()` followed by `JsonPersistence.save_now()`, which ignores the 5 s failure back-off and reports the outcome; PTB itself passes write errors to the error handlers and never returns them (§3.4).
   - If the save fails, the member stays removed in memory, so this process won't kick them, and the next periodic save retries. `#whois` sends no thanks. `/guestlist` replies to the admin with the existing `event_creation_error_message` instead of the confirmation and sends no group welcome. Besides the store's `State write failed`, onboarding logs an ERROR naming the chat.
 - A kick is deferred, without limit, every 10 s while the update queue still holds the startup backlog. The restore waits for polling to start before it counts its 60 s backlog floor.
+  - (Rev 2.1) "Polling started" means a `getUpdates` call has returned, not just that the updater is running: PTB sets `Updater.running` before its first call, which may retry for minutes. `build_application` gives PTB a `FirstPollRequest` for `getUpdates` that records its first success, and the restore job retries every 5 s until then.
+  - (Rev 2.1) Deferred kicks use `misfire_grace_time=None`, so a stalled event loop can't make APScheduler drop the member's only kick job.
 - A timestamp too large to convert to a float counts as invalid, so one bad entry can't stop the restore of the others.
 
 **Runtime** (§6, §7):
@@ -764,13 +766,22 @@ The bot never polls without its state.
 5. **New public bootstrap job and restore function:**
    ```python
    async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-       count = restore_onboarding_jobs(context.application, now=time.time())
+       application = context.application
+       updater = getattr(application, "updater", None)
+       if updater is not None and not (updater.running and _has_polled(application)):
+           context.job_queue.run_once(
+               restore_onboarding_job, when=RESTORE_RETRY_SECONDS,
+               name=RESTORE_JOB_NAME, job_kwargs=RESTORE_JOB_KWARGS,
+           )
+           return
+       count = restore_onboarding_jobs(application, now=time.time())
        logger.info(f"Restored {count} onboarding timers")
 
 
    def restore_onboarding_jobs(application: Application, *, now: float) -> int:
        ...
    ```
+   - (Rev 2.1) **The restore waits for the first successful `getUpdates`.** `watch_first_poll(application, polled)` registers a callable in a module-level `weakref.WeakKeyDictionary` keyed by the `Application`, so it is never persisted and never keeps an application alive. `_has_polled` is true when nothing is registered (unit tests, `.updater(None)`) or when `polled()` is true. `build_application` registers `FirstPollRequest.succeeded` (§7.1).
    - **`post_init` doesn't schedule onboarding timers.** It only registers the bootstrap job (§7.1):
      ```python
      application.job_queue.run_once(
@@ -814,10 +825,10 @@ The bot never polls without its state.
      ```
      `chat_type` is a plain `str`. `_remove_member` compares it with `ChatType.SUPERGROUP`/`ChatType.GROUP` (`:439-442`), which works because `ChatType` is a `StrEnum`.
    - **Return value:** the number of jobs scheduled. The bootstrap job logs counts only.
-7. **Why there's a 60 s floor.** It counts from when the restore runs, after polling has started.
+7. **Why there's a 60 s floor.** It counts from when the restore runs, after the first `getUpdates` call has returned.
    - With `drop_pending_updates=False` (§5.3), Telegram delivers the backlog in the first `getUpdates` calls, so any `#whois` sent while the bot was down is processed in the first seconds.
    - `whois_reply_command` pops the entry and cancels the job by name, so the restored timer never fires for that member.
-   - `kick_idle` also still defers while PTB's update queue holds updates (`_defer_for_queued_updates`, `onboarding.py:514-533`). That's capped at 6 × 10 s and only sees updates already fetched, so the floor is the main protection.
+   - `kick_idle` also still defers while PTB's update queue holds updates (`_defer_for_queued_updates`). It defers every 10 s without limit, logging a WARNING every 6 deferrals, and each deferred job uses `DEFER_JOB_KWARGS = {"misfire_grace_time": None}`. It only sees updates already fetched, so the floor is the main protection for a backlog that hasn't arrived yet.
 
 **Phase 2 invariants preserved** (none of these functions change, apart from the two-line `warned_at` stamp):
 
@@ -827,7 +838,7 @@ The bot never polls without its state.
 - **Ban scope.** A supergroup ban is bounded by `until_date = now + BAN_WINDOW` (2 minutes; `:41`, `:439-441`) and never lifted. A basic group has no `until_date` (`:442-443`).
 - **Pass 1 has no awaits.**
 - **Primitive values only.** Stored values stay primitive; `float` joins the allowed set. See the `assert_plain` update in §3.7 and §9.1.
-- **Normal grace unchanged.** Jobs scheduled during normal operation keep `JOB_KWARGS` (300 s grace). Only restored jobs and the bootstrap job use `misfire_grace_time=None`.
+- **Normal grace unchanged.** Jobs scheduled during normal operation keep `JOB_KWARGS` (300 s grace). Only restored jobs, the bootstrap job and (Rev 2.1) kicks deferred behind queued updates use `misfire_grace_time=None`.
 
 **Accepted edges** (documented in the module docstring):
 
@@ -1586,25 +1597,32 @@ Move everything out of the `if __name__ == "__main__":` block (`main.py:1108-115
 - add `functools` and `sys`. `asyncio` and `os` are already imported (`:1`, `:6`);
 - add `from persistence import JsonPersistence, PersistenceLoadError` and `from healthcheck import write_heartbeat, remove_heartbeat`;
 - extend `:33` to `from settings import BotConfiguration, ENVIRONMENT, AnnouncementConfiguration, PersistenceConfiguration`;
-- add `RESTORE_JOB_KWARGS` and `restore_onboarding_job` to the existing `from onboarding import (...)` list (`:35-48`).
+- add `RESTORE_JOB_KWARGS` and `restore_onboarding_job` to the existing `from onboarding import (...)` list (`:35-48`);
+- (Rev 2.1) add `watch_first_poll` to that list, and `from telegram.request import HTTPXRequest` for `FirstPollRequest`.
 
 **`async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None`**: the same body as `:1124-1131`, now at module level.
 
 **`def build_application(persistence: BasePersistence, *, token: str | None = None, heartbeat_path: str | None = None) -> Application`:**
 
 ```python
+# Same settings as PTB's default getUpdates request (one connection).
+poll_request = FirstPollRequest(connection_pool_size=1)
 application = (
     ApplicationBuilder()
     .token(token or BotConfiguration.token)
     .persistence(persistence)
+    .get_updates_request(poll_request)
     .post_init(functools.partial(post_init, heartbeat_path=heartbeat_path))
     .post_shutdown(functools.partial(post_shutdown, heartbeat_path=heartbeat_path))
     .build()
 )
+watch_first_poll(application, lambda: poll_request.succeeded)
 register_handlers(application)
 application.add_error_handler(error_handler)
 return application
 ```
+
+(Rev 2.1) `FirstPollRequest(HTTPXRequest)` overrides `post` and sets `succeeded = True` after `super().post()` returns. PTB uses the `get_updates_request` only for `getUpdates` (`_bot.py:729`), so neither a failed call nor any other method, such as `deleteWebhook` during bootstrap, sets the flag. With nothing else configured, `ApplicationBuilder` builds the same `HTTPXRequest(connection_pool_size=1)`.
 
 - `Application` uses `__slots__`, so per-app values go through `partial`, not attributes.
 - Tests that need no network build their own application with `.updater(None)` and patch `ExtBot.initialize`/`shutdown`. `test_post_create_pickle_round_trip` (`test_main.py:3482-3538`) does that today. `build_application` itself is tested by inspecting the handlers, the error handler and the `post_init`/`post_shutdown` partials (§9.1).
@@ -1963,7 +1981,8 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
   - `register_handlers` is called once;
   - `error_handler` is registered;
   - `application.post_init` and `application.post_shutdown` are `functools.partial` objects whose `keywords == {"heartbeat_path": <given>}`;
-  - the persistence object is the one passed in.
+  - the persistence object is the one passed in;
+  - (Rev 2.1) `test_only_a_successful_get_updates_is_the_first_poll`: with `HTTPXRequest.do_request` patched, a failing `getUpdates` and a successful `deleteWebhook` leave `_has_polled(app)` false, and a successful `getUpdates` makes it true.
 - **New `TestPostInit`**, using a real `Application` built with `.updater(None)` plus a `JobQueue`, or the existing context mocks:
   - the configured announcement job is registered (existing behaviour);
   - an `int`-keyed `update_timers` entry restores `update_{chat_id}`, and the configured chat is skipped;
@@ -2029,9 +2048,12 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
   - **Every scheduled call** passes `data={"generation": ..., "chat_type": ...}`, `name=onboarding_job_name(chat_id, user_id)` and `job_kwargs=RESTORE_JOB_KWARGS` (`misfire_grace_time=None`).
   - **Return value:** counts only scheduled jobs.
   - **`restore_onboarding_job`** calls `restore_onboarding_jobs(context.application, now=time.time())` and logs counts only.
+  - (Rev 2.1) `test_restore_waits_for_the_first_successful_poll`: with the updater running but `polled()` false, it only reschedules itself (`when=5`); once `polled()` is true it restores. `test_first_poll_watch_does_not_keep_the_application`: the registry doesn't keep a dropped application alive.
 - **End-to-end with a real `JobQueue`.** Build an `Application` with `.updater(None)` and start the job queue in the test loop.
   - **Slow bootstrap.** Register the bootstrap job, then advance past the 300 s misfire window before the queue starts: patch the scheduler clock, or start the queue later with `when` in the past. The job still runs (`misfire_grace_time=None`), and so do restored jobs with a past due time.
   - **Second restart.** Restore, run `warn_idle` (which stamps `warned_at`), then "restart" by restoring again 100 s later. The scheduled kick is `1800 - 100`, not 60.
+  - (Rev 2.1) **Slow first poll.** With the updater running and no successful `getUpdates`, thirteen 5 s restore retries (over 60 s) schedule no member job. After the first success, the overdue kick is restored with `when=60`.
+  - (Rev 2.1) **Busy queue.** With an update left in the queue, thirteen deferrals (over 120 s) each reschedule the kick with `queue_deferrals` counting up and `misfire_grace_time=None`. Once the queue drains, a deferred kick 400 s late, past the old 300 s grace, still runs and bans.
   - **Generation mismatch.** A restored `warn_idle` whose generation doesn't match (the member rejoined) is a no-op, through the existing `_entry_matches`.
   - **`chat_type` flows through.** A restored `kick_idle` passes `chat_type="supergroup"` to `_remove_member`. The supergroup branch sets `until_date` (`:439-441`); with `"group"`, no `until_date` (`:442-443`).
 
