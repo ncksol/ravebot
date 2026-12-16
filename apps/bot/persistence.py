@@ -162,8 +162,10 @@ def _remove_stale_temps(directory: str, name: str) -> None:
 def _probe_writable(directory: str, name: str) -> None:
     """Create and remove a temp file, so a read-only mount fails at startup.
 
-    The name matches the stale-temp pattern, so a probe left by a crash is
-    removed at the next start.
+    A directory that lets the bot create files but not remove them fails too:
+    every atomic save renames over the state file. The name matches the
+    stale-temp pattern, so a probe left by a crash is removed at the next
+    start.
     """
     try:
         fd, probe = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=directory)
@@ -177,12 +179,17 @@ def _probe_writable(directory: str, name: str) -> None:
         finally:
             os.close(fd)
     except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(probe)
         raise PersistenceLoadError(
             f"state directory is not writable: {type(exc).__name__}"
         ) from exc
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(probe)
+    try:
+        os.unlink(probe)
+    except OSError as exc:
+        raise PersistenceLoadError(
+            f"state directory does not allow removing files: {type(exc).__name__}"
+        ) from exc
 
 
 def _parse_document(data: bytes) -> dict[str, Any]:
@@ -232,15 +239,19 @@ def _read_state_file(path: str) -> tuple[bytes, tuple[int, int]]:
 
     Symlinks, FIFOs, sockets, devices and directories are refused before they
     are opened. O_NOFOLLOW and O_NONBLOCK, with a regular-file check on the
-    open descriptor, cover a swap between the lstat and the open.
+    open descriptor, cover a swap between the lstat and the open. Windows has
+    no O_NOFOLLOW, so the open descriptor must also be the file the lstat saw.
     """
-    if not stat.S_ISREG(os.lstat(path).st_mode):
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode):
         raise PersistenceLoadError("state file is not a regular file")
     fd = os.open(path, _READ_FLAGS)
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise PersistenceLoadError("state file is not a regular file")
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            raise PersistenceLoadError("state file changed while being opened")
         data = fh.read(MAX_STATE_FILE_BYTES + 1)
     if len(data) > MAX_STATE_FILE_BYTES:
         raise PersistenceLoadError(

@@ -754,6 +754,37 @@ class TestLoadPolicy:
 
         probe.assert_not_called()
 
+    async def test_require_mount_probe_that_cannot_be_removed_is_fatal(
+        self, tmp_path, mocker
+    ):
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+        real_unlink = os.unlink
+
+        def refuse_probe(target, *args, **kwargs):
+            if os.fspath(target).endswith(".tmp"):
+                raise PermissionError(errno.EACCES, "x")
+            return real_unlink(target, *args, **kwargs)
+
+        mocker.patch.object(persistence.os, "unlink", side_effect=refuse_probe)
+        store = JsonPersistence(path, require_mount=True)
+
+        with pytest.raises(
+            PersistenceLoadError,
+            match="^state directory does not allow removing files: PermissionError$",
+        ):
+            await store.get_bot_data()
+
+        assert path.read_bytes() == VALID
+        assert not store._loaded
+        mocker.stopall()
+        mocker.patch.object(persistence.os.path, "ismount", return_value=True)
+        assert await JsonPersistence(path, require_mount=True).get_bot_data() == {
+            "k": 1
+        }
+        assert sorted(os.listdir(tmp_path)) == ["bot_state.json"]
+
     @pytest.mark.parametrize(
         ("code", "kind"),
         [(errno.EROFS, "OSError"), (errno.EACCES, "PermissionError")],
@@ -1014,6 +1045,68 @@ class TestLoadPolicy:
             await JsonPersistence(path).get_bot_data()
 
         assert path.is_symlink() and target.read_bytes() == VALID
+
+    @staticmethod
+    def _swap_before_open(mocker, store, swap):
+        real_open = os.open
+        swapped = []
+
+        def swap_then_open(target, flags, *args, **kwargs):
+            if os.fspath(target) == store.filepath and not swapped:
+                swapped.append(True)
+                swap()
+            return real_open(target, flags, *args, **kwargs)
+
+        mocker.patch.object(persistence.os, "open", side_effect=swap_then_open)
+        return swapped
+
+    async def test_file_swapped_between_lstat_and_open_is_refused(
+        self, tmp_path, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(b"{")
+        other = tmp_path / "other.json"
+        other.write_bytes(VALID)
+        store = JsonPersistence(path)
+        swapped = self._swap_before_open(mocker, store, lambda: os.replace(other, path))
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file changed while being opened$"
+        ):
+            await store.get_bot_data()
+
+        assert swapped == [True]
+        assert path.read_bytes() == VALID
+        assert _corrupt_files(tmp_path) == []
+        assert not store._loaded
+
+    async def test_symlink_swapped_in_without_o_nofollow_is_refused(
+        self, tmp_path, mocker
+    ):
+        # Windows has no O_NOFOLLOW, so the open follows a symlink swapped in
+        # after the lstat; the identity check is what refuses it.
+        target = tmp_path / "elsewhere.json"
+        target.write_bytes(VALID)
+        path = tmp_path / "bot_state.json"
+        path.write_bytes(VALID)
+        link = tmp_path / "link.json"
+        _symlink_or_skip(target, link)
+        mocker.patch.object(
+            persistence,
+            "_READ_FLAGS",
+            persistence._READ_FLAGS & ~getattr(os, "O_NOFOLLOW", 0),
+        )
+        store = JsonPersistence(path)
+        swapped = self._swap_before_open(mocker, store, lambda: os.replace(link, path))
+
+        with pytest.raises(
+            PersistenceLoadError, match="^state file changed while being opened$"
+        ):
+            await store.get_bot_data()
+
+        assert swapped == [True]
+        assert path.is_symlink() and target.read_bytes() == VALID
+        assert not store._loaded
 
     async def test_quarantine_keeps_a_file_replaced_before_unlink(
         self, tmp_path, mocker

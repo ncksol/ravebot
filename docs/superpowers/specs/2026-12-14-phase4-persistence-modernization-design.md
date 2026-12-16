@@ -115,7 +115,7 @@ Revision 2 was approved and built as written, except for the changes below. Text
   - On `Azure-AsyncOperation`, the body must be JSON with a string `status`.
   - On `Location`, a terminal 200 with an empty body, or a JSON object without `status`, counts as done, which is what the rehearsal returned. The Stop API reference likewise documents only `Location` and `Retry-After` on the 202 and a container app body on the 200.
   - Invalid JSON, a non-object body and a `status` that isn't a string fail the step on both.
-  - **Strict JSON.** Every ARM body is parsed with `parse_constant` and `parse_float` hooks. `NaN`, `Infinity`, `-Infinity` and numbers that overflow to infinity, such as `1e999`, aren't JSON, so such a body is invalid: an operation body fails the step, and an error body reads as "no error code". An empty `Location` 200 body, or a JSON object without `status`, still counts as done.
+  - **Strict JSON.** Every ARM body is parsed with `parse_constant` and `parse_float` hooks. `NaN`, `Infinity` and `-Infinity` aren't JSON. A number such as `1e999` is valid JSON syntax, but it overflows to a non-finite float, so it's rejected as out of range. Either way the body is invalid: an operation body fails the step, and an error body reads as "no error code". An empty `Location` 200 body, or a JSON object without `status`, still counts as done.
 - **The drain always stops.** It sends `stop` even when the app is already `Stopped`, because the time of an earlier stop is unknown. It polls the stop operation to a terminal 200, then records the runner's monotonic uptime (the first field of `/proc/uptime`) as `stop_mono`. Then it checks `Stopped` and the replica counts:
   - every active revision must report an integer `replicas == 0`;
   - `check_revisions.py` deliberately skips an inactive older revision that reports `replicas: null`: Azure doesn't run replicas for an inactive revision, so a missing count there can't hide a running one. The rehearsal saw a literal `0` for drained revisions. An inactive revision that does report a count must report 0.
@@ -143,8 +143,8 @@ Revision 2 was approved and built as written, except for the changes below. Text
 - **Cancellation-safe I/O.** A `threading.Lock` serialises every filesystem operation, and the write in flight is tracked until it settles. A cancelled caller can't let a newer write start while an older worker thread still runs, and an older snapshot never replaces a newer committed version.
 - **Failed writes.** Any error during an atomic write clears the cached payload, so an unchanged payload is written again. A failure while closing the directory handle after `os.replace` is only a warning.
 - **Read bound.** The loader reads at most 32 MiB + 1 byte. A larger file fails the load and isn't touched. Writes above 32 MiB fail too.
-- **Quarantine copy.** A corrupt file is copied byte for byte into a new `{path}.corrupt.<suffix>` file, created with `O_CREAT | O_EXCL` and mode `0600` and fsynced, and then the original is unlinked. It's never renamed, so its old permissions aren't kept and an existing backup is never overwritten. A state path that isn't a regular file, such as a symlink (valid or dangling), a FIFO or a directory, fails the load before it is opened and isn't moved. The unlink happens only if the path still has the device and inode that were read; a file replaced in between is left in place and the load fails.
-- **Read-only mount.** With `PERSISTENCE_REQUIRE_MOUNT=1`, the load creates and removes a probe file in the state directory, so a read-only share fails at startup.
+- **Quarantine copy.** A corrupt file is copied byte for byte into a new `{path}.corrupt.<suffix>` file, created with `O_CREAT | O_EXCL` and mode `0600` and fsynced, and then the original is unlinked. It's never renamed, so its old permissions aren't kept and an existing backup is never overwritten. A state path that isn't a regular file, such as a symlink (valid or dangling), a FIFO or a directory, fails the load before it is opened and isn't moved. The descriptor that was read must have the device and inode the `lstat` saw, so a file swapped in between fails the load. The unlink happens only if the path still has the device and inode that were read; a file replaced in between is left in place and the load fails. That check is a best-effort guard: it assumes the bot is the only writer during startup, which the deploy drain provides. It isn't an atomic compare-and-unlink, so an external edit in the moment between the check and the unlink can still be removed.
+- **Read-only mount.** With `PERSISTENCE_REQUIRE_MOUNT=1`, the load creates and removes a probe file in the state directory, so a read-only share fails at startup. A share that allows creating the probe but not removing it fails at startup too, since every save renames over the state file.
 - **Lossy decode.** Dropped unknown keys or malformed known fields in a `Cache` or `Event` also keep a private copy before the next commit. So do invalid `update_timers` values (anything but `true`), a non-integer or boolean `announcement_id`, and a `last_announcement_update` that isn't an object.
 - **Log privacy.** Logs name only fixed schema labels. Unknown keys are logged as `<unknown_key>`.
 - **Clean load log.** A successful load logs `Loaded bot state (bot_data_keys=N, chats=N, users=N)` at INFO. §9.4 checks this line.
@@ -663,14 +663,14 @@ No other `fsync` or `replace` error is special-cased (recon).
    - `ismount` proves only that *something* is mounted there, not which share. The workflow's JSON guard checks the configured share (§4.3).
    - Locally and in tests the flag is off.
 2. **Directory check.** If the parent directory doesn't exist, raise `PersistenceLoadError("state directory missing")`. That's misconfiguration, and the bot never silently falls back to local disk.
-   - (Rev 2.1) **Write probe.** If `require_mount`, create a temp file in the directory with `tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp")`, write one byte, close and unlink it. An `OSError` raises `PersistenceLoadError("state directory is not writable: <type>")`, so a `ReadOnly` share fails at startup instead of at the first write. The probe name matches the stale-temp pattern in step 3.
+   - (Rev 2.1) **Write probe.** If `require_mount`, create a temp file in the directory with `tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp")`, write one byte, close and unlink it. An `OSError` while creating or writing it raises `PersistenceLoadError("state directory is not writable: <type>")`, so a `ReadOnly` share fails at startup instead of at the first write. An `OSError` from the unlink raises `PersistenceLoadError("state directory does not allow removing files: <type>")`, because every atomic save replaces the state file. The probe name matches the stale-temp pattern in step 3, so a probe that couldn't be removed is cleaned up at a later start.
 3. **Stale temp cleanup.** Unlink files in the directory matching `^\.{re.escape(name)}\.[a-z0-9_]+\.tmp$` (`mkstemp` uses the alphabet `a-z0-9_`).
    - Log the count at INFO. An unlink error becomes a WARNING and the load continues.
    - This is safe because the CI drain guarantees a single process on deploys (§4.2).
    - In an unplanned overlap, deleting the other process's in-flight temp file makes its `os.replace` fail with `FileNotFoundError`. That process retries next cycle, and no file is torn.
 4. **Read the bytes.**
    - (Rev 2.1) `os.lstat` the path first. Anything but a regular file (a symlink, valid or dangling, a FIFO, a socket, a device or a directory) raises `PersistenceLoadError("state file is not a regular file")` before anything is opened, and nothing is moved.
-   - (Rev 2.1) Open with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (each where the platform has it) and check `stat.S_ISREG(os.fstat(fd).st_mode)`, so a swap between the `lstat` and the open can't follow a symlink or block on a FIFO. Keep the descriptor's `(st_dev, st_ino)` for step 8.
+   - (Rev 2.1) Open with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (each where the platform has it) and check `stat.S_ISREG(os.fstat(fd).st_mode)`, so a swap between the `lstat` and the open can't follow a symlink or block on a FIFO. Then check that the descriptor's `(st_dev, st_ino)` is the one the `lstat` saw, or raise `PersistenceLoadError("state file changed while being opened")`. Windows has no `O_NOFOLLOW`, so this is what stops a symlink swapped in there; on POSIX it also refuses a regular file swapped in. Keep the descriptor's `(st_dev, st_ino)` for step 8.
    - `FileNotFoundError`: start empty (INFO `"No state file; starting empty"`).
    - **Any other `OSError`, including `IsADirectoryError` and `PermissionError`, raises `PersistenceLoadError` and is fatal.** Starting empty on a transient SMB error, or on an unreadable file, would overwrite good state 60 s later.
    - (Rev 2.1) At most `MAX_STATE_FILE_BYTES + 1` bytes (32 MiB + 1) are read. A larger file raises `PersistenceLoadError` and is left untouched.
@@ -678,7 +678,7 @@ No other `fsync` or `replace` error is special-cased (recon).
    - Decode as UTF-8 (strict).
    - Then `json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)`:
      - `_reject_constant` raises `ValueError` for `NaN`, `Infinity` and `-Infinity`;
-     - `_finite_float` raises `ValueError` when `float(s)` isn't finite, for example `1e400`.
+     - `_finite_float` raises `ValueError` when `float(s)` isn't finite, for example `1e400`. That's valid JSON syntax, so it's rejected as an out-of-range number, not as a syntax error.
    - `UnicodeDecodeError`, `ValueError` (including `json.JSONDecodeError`) or `RecursionError` leads to **quarantine** (step 8). An empty file counts as invalid JSON.
    - Duplicate object keys follow `json`'s default: the last one wins. That's accepted and documented.
 6. **Validate the envelope.**
@@ -696,7 +696,7 @@ No other `fsync` or `replace` error is special-cased (recon).
 8. **Quarantine** (only for a file that was read successfully and whose content failed steps 5–6).
    - (Rev 2.1) Step 4 has already refused anything that isn't a regular file, so nothing else reaches quarantine.
    - (Rev 2.1) Copy the bytes that were read into a new `{path}.corrupt.{suffix}` file, created with `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o600)` and fsynced. It isn't renamed, so local `0644` permissions aren't carried over and an existing backup is never overwritten. The suffix is **always** `f"{utc:%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"`.
-   - (Rev 2.1) Right before the unlink, `os.lstat` the path again. Unlink it only if it is still a regular file with the `(st_dev, st_ino)` read in step 4. If someone replaced it in between, remove the new backup, log a WARNING that the new file is left in place and raise `PersistenceLoadError("state file changed while being quarantined")`; the next start loads the replacement.
+   - (Rev 2.1) Right before the unlink, `os.lstat` the path again. Unlink it only if it is still a regular file with the `(st_dev, st_ino)` read in step 4. If someone replaced it in between, remove the new backup, log a WARNING that the new file is left in place and raise `PersistenceLoadError("state file changed while being quarantined")`; the next start loads the replacement. This is a best-effort guard that assumes the bot has the state directory to itself during startup (the drain, §4.2). The `lstat` and the unlink are two calls, not an atomic compare-and-unlink, so it doesn't protect against an external edit that lands between them.
    - Then start empty. Log one ERROR naming the quarantine file's basename and the reason class only (for example `json`, `schema`, `nan`), never content.
    - If the copy or the unlink fails, raise `PersistenceLoadError` (fatal).
    - Quarantine files stay private: `file_mode=0600` on the share, `0600` locally. The bot never deletes them (README).
@@ -946,7 +946,8 @@ function Get-ArmUri([string]$url, [string]$header) {
   return $u
 }
 function Test-FiniteJson([Text.Json.JsonElement]$e) {
-  # JsonDocument rejects NaN and Infinity but reads 1e999 as infinity; none of them is JSON.
+  # NaN and Infinity aren't JSON, and JsonDocument rejects them. 1e999 is JSON but
+  # reads as infinity, so it's refused as out of range, as in CI.
   switch ($e.ValueKind) {
     "Number" { $x = 0.0; return ($e.TryGetDouble([ref]$x) -and [double]::IsFinite($x)) }
     "Object" { foreach ($p in $e.EnumerateObject()) { if (-not (Test-FiniteJson $p.Value)) { return $false } } }
@@ -2088,8 +2089,10 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 | `test_require_mount_mounted_loads` | `require_mount=True` with `ismount` patched to `True` loads normally, and the write probe leaves only the state file behind |
 | (Rev 2.1) `test_require_mount_probes_that_the_mount_is_writable`, `test_no_write_probe_without_require_mount` | The probe is a `.bot_state.json.*.tmp` `mkstemp` in the state directory, made only with `require_mount` |
 | (Rev 2.1) `test_require_mount_read_only_is_fatal[read-only/denied]`, `test_require_mount_unwritable_directory_is_fatal` | `EROFS`/`EACCES` from the probe, or a real `0555` directory (POSIX, not root), raise `PersistenceLoadError`, and nothing is read or created |
+| (Rev 2.1) `test_require_mount_probe_that_cannot_be_removed_is_fatal` | A `PermissionError` from the probe's unlink raises `PersistenceLoadError("state directory does not allow removing files: PermissionError")`; the next start removes the leftover probe |
 | (Rev 2.1) `test_symlink_to_valid_state_is_refused`, `test_dangling_symlink_is_refused`, `test_fifo_is_refused_without_blocking` | POSIX. A symlink (valid or dangling) or a FIFO at the state path raises `PersistenceLoadError` before any open, and nothing is moved |
 | (Rev 2.1) `test_fifo_swapped_in_after_lstat_is_refused`, `test_symlink_swapped_in_after_lstat_is_refused` | POSIX. A swap between the `lstat` and the open is refused by the `fstat` check or `O_NOFOLLOW`, without blocking |
+| (Rev 2.1) `test_file_swapped_between_lstat_and_open_is_refused`, `test_symlink_swapped_in_without_o_nofollow_is_refused` | A regular file, or (POSIX, with `O_NOFOLLOW` masked off as on Windows) a symlink, swapped in between the `lstat` and the open fails the identity check, and nothing is quarantined |
 | (Rev 2.1) `test_quarantine_keeps_a_file_replaced_before_unlink` | A file replaced between the read and the unlink is kept with its new bytes, the backup is removed, a WARNING is logged and the load fails |
 | (Rev 2.1) `test_filepath_follows_a_symlink_before_dotdot` | POSIX. `JsonPersistence("base/link/../x").filepath` is `other/x` for `link -> other/subdir`, matching `healthcheck.canonical_path` |
 | `test_unreadable_file_is_fatal[permission/isdir/oserror]` | A read raising `PermissionError`, a directory at the path, or a generic `OSError` raises `PersistenceLoadError`. Nothing is renamed or written |
