@@ -4,6 +4,7 @@ import copy
 import functools
 import gc
 import io
+import json
 import logging
 import os
 import re
@@ -3826,6 +3827,92 @@ class TestBuildApplication:
         with respond(return_value=(200, b'{"ok":true,"result":[]}')):
             assert await app.bot.get_updates() == ()
 
+        assert onboarding._has_polled(app) is True
+
+    def test_bot_matches_the_default_builder_bot(self, tmp_path):
+        _, app = self._build(tmp_path)
+        stock = ApplicationBuilder().token("123:ABC").build().bot
+
+        assert isinstance(app.bot, ExtBot)
+        for mine, theirs in zip(app.bot._request, stock._request):
+            assert type(mine) is type(theirs)
+            assert mine._client_kwargs == theirs._client_kwargs
+            assert mine._media_write_timeout == theirs._media_write_timeout
+        assert (app.bot.base_url, app.bot.defaults, app.bot.rate_limiter) == (
+            stock.base_url,
+            stock.defaults,
+            stock.rate_limiter,
+        )
+        assert app.bot.callback_data_cache is None
+
+    @staticmethod
+    def _page(count):
+        body = {"ok": True, "result": [{"update_id": n} for n in range(count)]}
+        return patch.object(
+            HTTPXRequest,
+            "do_request",
+            AsyncMock(return_value=(200, json.dumps(body).encode())),
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_update_that_fails_to_decode_leaves_the_gate_closed(
+        self, tmp_path
+    ):
+        _, app = self._build(tmp_path)
+
+        with (
+            self._page(1),
+            patch.object(Update, "de_list", side_effect=ValueError("bad update")),
+        ):
+            with pytest.raises(ValueError):
+                await app.bot.get_updates()
+
+        assert onboarding._has_polled(app) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("limit", "count", "caught_up"),
+        [
+            (None, 0, True),
+            (None, 1, True),
+            (None, 99, True),
+            (None, 100, False),
+            (5, 4, True),
+            (5, 5, False),
+            (500, 99, True),
+            (500, 100, False),
+        ],
+    )
+    async def test_only_a_short_page_means_the_backlog_is_fetched(
+        self, tmp_path, limit, count, caught_up
+    ):
+        _, app = self._build(tmp_path)
+
+        with self._page(count):
+            updates = await app.bot.get_updates(limit=limit)
+
+        assert len(updates) == count
+        assert onboarding._has_polled(app) is caught_up
+
+    @pytest.mark.asyncio
+    async def test_a_full_page_waits_for_the_next_short_page(self, tmp_path):
+        _, app = self._build(tmp_path)
+
+        with self._page(100):
+            await app.bot.get_updates(offset=1, timeout=10)
+        assert onboarding._has_polled(app) is False
+        with patch.object(
+            HTTPXRequest, "do_request", AsyncMock(side_effect=NetworkError("down"))
+        ):
+            with pytest.raises(NetworkError):
+                await app.bot.get_updates(offset=101, timeout=10)
+        assert onboarding._has_polled(app) is False
+
+        with self._page(3):
+            await app.bot.get_updates(offset=101, timeout=10)
+        assert onboarding._has_polled(app) is True
+        with self._page(100):
+            await app.bot.get_updates(offset=104, timeout=10)
         assert onboarding._has_polled(app) is True
 
     @pytest.mark.asyncio

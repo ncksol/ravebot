@@ -23,12 +23,12 @@ from telegram.ext import (
     BasePersistence,
     ContextTypes,
     CommandHandler,
+    ExtBot,
     filters,
     CallbackQueryHandler,
 )
-from telegram.constants import ChatType, MessageLimit, ParseMode
+from telegram.constants import ChatType, MessageLimit, ParseMode, PollingLimit
 from telegram.constants import MessageEntityType
-from telegram.request import HTTPXRequest
 
 from ra import process_ra_event
 from dice import process_dice_event
@@ -1137,19 +1137,38 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
-class FirstPollRequest(HTTPXRequest):
-    """The getUpdates transport; records when one call has first succeeded."""
+class StartupCatchupBot(ExtBot):
+    """An ``ExtBot`` that records when ``getUpdates`` has fetched the backlog.
 
-    __slots__ = ("succeeded",)
+    ``caught_up`` turns true once a call has returned and decoded a page that
+    is shorter than its limit, so every update queued while the bot was down
+    is already in PTB's update queue. A failed call, a decoding error or a
+    full page leaves it as it was.
+    """
+
+    __slots__ = ("_caught_up",)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.succeeded = False
+        self._caught_up = False
 
-    async def post(self, *args, **kwargs):
-        result = await super().post(*args, **kwargs)
-        self.succeeded = True
-        return result
+    @property
+    def caught_up(self) -> bool:
+        return self._caught_up
+
+    async def get_updates(
+        self, offset=None, limit=None, timeout=None, allowed_updates=None, **kwargs
+    ):
+        updates = await super().get_updates(
+            offset, limit, timeout, allowed_updates, **kwargs
+        )
+        # Telegram returns at most 100 updates, which is also its default.
+        page = PollingLimit.MAX_LIMIT
+        if isinstance(limit, int) and PollingLimit.MIN_LIMIT <= limit < page:
+            page = limit
+        if len(updates) < page:
+            self._caught_up = True
+        return updates
 
 
 def build_application(
@@ -1158,18 +1177,17 @@ def build_application(
     token: str | None = None,
     heartbeat_path: str | None = None,
 ) -> Application:
-    # Same settings as PTB's default getUpdates request (one connection).
-    poll_request = FirstPollRequest(connection_pool_size=1)
+    # With only a token, ExtBot builds the same requests as ApplicationBuilder.
+    bot = StartupCatchupBot(token=token or BotConfiguration.token)
     application = (
         ApplicationBuilder()
-        .token(token or BotConfiguration.token)
+        .bot(bot)
         .persistence(persistence)
-        .get_updates_request(poll_request)
         .post_init(functools.partial(post_init, heartbeat_path=heartbeat_path))
         .post_shutdown(functools.partial(post_shutdown, heartbeat_path=heartbeat_path))
         .build()
     )
-    watch_first_poll(application, lambda: poll_request.succeeded)
+    watch_first_poll(application, lambda: bot.caught_up)
     register_handlers(application)
     application.add_error_handler(error_handler)
     return application

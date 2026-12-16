@@ -2,7 +2,8 @@
 
 Pending entries survive restarts in the persisted chat_data. A bootstrap job
 (``restore_onboarding_job``) re-creates the lost warn/kick timers once the job
-queue has started and the first getUpdates call has returned. Accepted edges:
+queue has started and getUpdates has returned a short page, so the startup
+backlog is already queued. Accepted edges:
 
 - A warning that failed to send is sent again after a restart, and the kick
   follows a full 30 minutes after it.
@@ -90,7 +91,8 @@ _MESSAGE_ROLES = (
 # (chat_id, user_id) pairs with a removal in flight; process-local by design.
 _active_removals: set[tuple[int, int]] = set()
 
-# Whether each application's first getUpdates has succeeded; never persisted.
+# Whether each application's getUpdates has fetched the startup backlog;
+# never persisted.
 _first_polls: "weakref.WeakKeyDictionary[Application, Callable[[], bool]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -746,9 +748,9 @@ def _restorable(user_id, entry) -> bool:
 
 
 async def restore_onboarding_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    # The restore floor gives a startup backlog time to arrive, so it must not
-    # start counting before a getUpdates call has returned. The updater counts
-    # as running before its first call, which can retry for minutes.
+    # The restore floor gives a startup backlog time to be handled, so it must
+    # not start counting before getUpdates has fetched all of it. The updater
+    # counts as running before its first call, which can retry for minutes.
     application = context.application
     updater = getattr(application, "updater", None)
     if updater is not None and not (updater.running and _has_polled(application)):
