@@ -440,7 +440,9 @@ jobs:
                       found.append("The data volume must be mounted at /home/appuser/data")
                   if mount.get("subPath") not in (None, ""):
                       found.append("The data volume mount must not use a subPath")
-                  if mount.get("readOnly") not in (None, False):
+                  ro = mount.get("readOnly")
+                  # JSON 0 equals False in Python; only a literal false or no value is writable.
+                  if ro is not None and ro is not False:
                       found.append("The data volume mount must not be read-only")
               return found
 
@@ -1179,22 +1181,37 @@ jobs:
           latest=""
           healthy=false
           # Check for 180 s on the monotonic clock, however long each az call
-          # takes. bash SECONDS follows the wall clock, so it is only the fallback
-          # for a runner without /proc/uptime.
+          # takes: every call runs under timeout with the budget left. bash
+          # SECONDS follows the wall clock, so it is only the fallback for a
+          # runner without /proc/uptime.
           begun="$(python3 "$RUNNER_TEMP/clock.py" now)" || begun=""
           fallback=$((SECONDS + 180))
+          # Sets rem to the whole seconds left of the budget, 0 once it has run out.
+          budget() {
+            if [ -z "$begun" ] || ! rem="$(python3 "$RUNNER_TEMP/clock.py" left "$begun" 180)"; then
+              rem=$((fallback - SECONDS))
+            fi
+            [[ "$rem" =~ ^-?[0-9]+$ ]] || rem=0
+            if [ "$rem" -lt 0 ]; then rem=0; fi
+          }
           while true; do
-            if ! state="$(az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
+            budget
+            if [ "$rem" -le 0 ]; then break; fi
+            if ! state="$(timeout "$rem" az rest --method get --url "${ARM}?${API}" --query properties.runningStatus -o tsv --only-show-errors)"; then
               state=""
             fi
             if [ -z "$latest" ]; then
-              if ! latest="$(az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"; then
+              budget
+              if [ "$rem" -le 0 ]; then break; fi
+              if ! latest="$(timeout "$rem" az containerapp show -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --query properties.latestRevisionName -o tsv --only-show-errors)"; then
                 latest=""
               fi
             fi
             rc=1
             if [ -n "$latest" ]; then
-              if ! revisions="$(az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
+              budget
+              if [ "$rem" -le 0 ]; then break; fi
+              if ! revisions="$(timeout "$rem" az containerapp revision list -g "$RESOURCE_GROUP" -n "$CONTAINER_APP_NAME" --all -o json --only-show-errors \
                 --query "[].{name: name, active: properties.active, replicas: properties.replicas, runningState: properties.runningState}")"; then
                 revisions="null"
               fi
@@ -1206,17 +1223,14 @@ jobs:
               break
             fi
             if [ "$state" = "Running" ] && [ "$rc" -eq 0 ]; then
-              healthy=true
+              # A result that arrives after the budget ran out doesn't count.
+              budget
+              if [ "$rem" -gt 0 ]; then healthy=true; fi
               break
             fi
-            if [ -z "$begun" ] || ! left="$(python3 "$RUNNER_TEMP/clock.py" left "$begun" 180)"; then
-              left=$((fallback - SECONDS))
-            fi
-            [[ "$left" =~ ^-?[0-9]+$ ]] || left=0
-            if [ "$left" -le 0 ]; then
-              break
-            fi
-            sleep "$((left < 5 ? left : 5))"
+            budget
+            if [ "$rem" -le 0 ]; then break; fi
+            sleep "$((rem < 5 ? rem : 5))"
           done
           echo "Recovery finished: runningStatus=${state:-unknown} latestRevisionName=${latest:-unknown}"
           if [ "$healthy" != "true" ]; then
