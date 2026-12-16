@@ -135,6 +135,8 @@ Revision 2 was approved and built as written, except for the changes below. Text
 
 **Onboarding** (`onboarding.py`, §3.8):
 - `#whois` and `/guestlist` save the removal of the pending entry at once, before replying. A crash inside the 60 s save interval can't bring the entry back and kick an approved member.
+  - The save is `update_persistence()` followed by `JsonPersistence.save_now()`, which ignores the 5 s failure back-off and reports the outcome; PTB itself passes write errors to the error handlers and never returns them (§3.4).
+  - If the save fails, the member stays removed in memory, so this process won't kick them, and the next periodic save retries. `#whois` sends no thanks. `/guestlist` replies to the admin with the existing `event_creation_error_message` instead of the confirmation and sends no group welcome. Besides the store's `State write failed`, onboarding logs an ERROR naming the chat.
 - A kick is deferred, without limit, every 10 s while the update queue still holds the startup backlog. The restore waits for polling to start before it counts its 60 s backlog floor.
 - A timestamp too large to convert to a float counts as invalid, so one bad entry can't stop the restore of the others.
 
@@ -597,6 +599,7 @@ async def _commit(self, *, final: bool = False) -> None:
 - **Mutations made during a write** bump `_version`, so the next waiter writes again. The bytes being written were frozen before the `await`.
 - **Dirty state is kept on failure.** The tree already holds the new data, and `_written_version` and `_last_payload` don't advance. PTB calls `update_bot_data` every cycle, so the next cycle (60 s later) retries even if nothing else changed.
 - **`flush()` (`final=True`)** ignores the 5 s back-off. It records and logs a failure instead of raising.
+- (Rev 2.1) **`save_now() -> bool`** runs `_commit(force=True)`, which also ignores the back-off but logs a failure as a normal `State write failed`. It catches the `OSError` and returns whether `_written_version` has reached the `_version` it saw on entry, so a caller learns whether every change up to that point is on disk.
 - **Blocking I/O** (reads, writes, `fsync`, `replace`) always runs in `asyncio.to_thread`.
 
 ### 3.5 Atomic write (`_write_atomic(payload: bytes) -> None`, worker thread)
@@ -1912,6 +1915,7 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
 | `test_write_failure_keeps_dirty_and_retries` | The first `_write_atomic` raises `OSError`:<br>- `update_bot_data` re-raises, and the file is unchanged;<br>- `last_commit_failed` is `True`;<br>- a call within 5 s (with `time.monotonic` patched) is a silent no-op;<br>- after the window, a call with **identical** data writes the pending state, and `last_commit_failed` becomes `False` |
 | `test_flush_failure_is_recorded_not_raised` | `_write_atomic` raises `OSError` during `flush()`. `flush()` returns, `last_commit_failed` is `True`, and one ERROR log contains `"Final state write failed"`. With a real app (as in the first row), `post_shutdown` still runs after the failing final flush |
 | `test_flush_ignores_retry_window` | A failure, then `flush()` within 5 s, still attempts a write |
+| (Rev 2.1) `test_save_now_ignores_retry_window`, `test_save_now_reports_a_failed_write`, `test_save_now_without_changes_is_true_and_writes_nothing`, `test_save_now_waits_for_a_write_in_flight` | `save_now()` writes inside the back-off and returns `True`; a failing write returns `False` with `last_commit_failed` set and no "Final" log; no change means no write; a write in flight is waited for |
 | `test_atomic_write_cleans_temp_on_error[write/fsync/replace]` | An `OSError` at each point leaves no `.bot_state.json.*.tmp`, and the previous file content is intact. This holds because every one of these errors happens **before or at** `os.replace` |
 | `test_directory_fsync_failure_is_logged_not_raised` | POSIX only (`skipif` on Windows). With `os.fsync` on the directory fd raising `OSError`, the commit succeeds (`last_commit_failed` is `False`), one WARNING is logged, and the dir fd is closed. The test makes **no** assertion about the old bytes |
 | `test_directory_fsync_skipped_on_windows` | With `os.name` patched to `"nt"`, no `os.open` of the directory happens |

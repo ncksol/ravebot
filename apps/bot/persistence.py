@@ -466,6 +466,19 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
     async def flush(self) -> None:
         await self._commit(final=True)
 
+    async def save_now(self) -> bool:
+        """Write every change made so far, ignoring the failure back-off.
+
+        Returns whether those changes are on disk, so a handler can avoid
+        acknowledging a change that a restart would lose.
+        """
+        target = self._version
+        try:
+            await self._commit(force=True)
+        except OSError:
+            pass
+        return self._written_version >= target
+
     # Tree updates
 
     def _store(self, section: str, key: int, data: dict[Any, Any]) -> None:
@@ -810,14 +823,14 @@ class JsonPersistence(BasePersistence[dict[Any, Any], dict[Any, Any], dict[Any, 
                     )
         return _dumps(self._envelope())
 
-    async def _commit(self, *, final: bool = False) -> None:
+    async def _commit(self, *, final: bool = False, force: bool = False) -> None:
         async with self._get_lock():
             await self._settle_inflight()
             # Let the other gathered update_* calls land first.
             await asyncio.sleep(0)
             if self._version == self._written_version:
                 return
-            if not final and time.monotonic() < self._retry_not_before:
+            if not (final or force) and time.monotonic() < self._retry_not_before:
                 return
             version = self._version
             payload = self._serialise()

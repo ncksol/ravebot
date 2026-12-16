@@ -41,6 +41,7 @@ from handler_utils import remove_job_if_exists, should_ignore_command
 from settings import BotConfiguration
 from text import (
     admin_access_error_message,
+    event_creation_error_message,
     group_only_command_message,
     guest_list_success_message,
     kick_failed_message,
@@ -181,14 +182,28 @@ def _cancel_onboarding_jobs(
 
 async def _persist_now(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int | None = None
-) -> None:
-    # Without this, a crash before the next periodic save would restore the
-    # member's timer and kick someone who has already been let in.
+) -> bool:
+    """Save the chat right away; ``False`` if the change isn't on disk.
+
+    Without this, a crash before the next periodic save would restore the
+    member's timer and kick someone who has already been let in.
+    """
     application = getattr(context, "application", None)
-    if not isinstance(getattr(application, "persistence", None), BasePersistence):
-        return
+    persistence = getattr(application, "persistence", None)
+    if not isinstance(persistence, BasePersistence):
+        return True
     application.mark_data_for_update_persistence(chat_ids=chat_id, user_ids=user_id)
     await application.update_persistence()
+    # update_persistence() hands write errors to the error handlers and skips
+    # writes during the failure back-off, so ask the store itself.
+    save_now = getattr(persistence, "save_now", None)
+    if save_now is None or await save_now():
+        return True
+    logger.error(
+        f"Could not save onboarding state for chat {chat_id}; "
+        "the next periodic save will retry"
+    )
+    return False
 
 
 def _pop_legacy_keys(chat_data: dict, user_id: int) -> list[int]:
@@ -865,7 +880,10 @@ async def whois_reply_command(
     _cancel_onboarding_jobs(context, chat_id, user.id)
     _pop_legacy_keys(context.chat_data, user.id)
     context.user_data.pop("new_member", None)
-    await _persist_now(context, chat_id, user.id)
+    if not await _persist_now(context, chat_id, user.id):
+        # Still removed in memory, so this process won't kick them. No thanks
+        # until it's saved: a restart now would restore their timer.
+        return
 
     mention = get_mention(user.id, get_name(user.first_name, user.last_name))
     try:
@@ -936,7 +954,10 @@ async def guest_list_command(
     entry = pending.pop(user_id, None)
     _cancel_onboarding_jobs(context, chat_id, user_id)
     ids = _take_message_ids(context.chat_data, user_id, entry, include_joined=False)
-    await _persist_now(context, chat_id)
+    if not await _persist_now(context, chat_id):
+        await _reply_text(message, event_creation_error_message)
+        await _delete_ids(context, chat_id, ids)
+        return
     stored = entry.get("name") if isinstance(entry, dict) else None
     mention = get_mention(user_id, stored or target.name or None)
 

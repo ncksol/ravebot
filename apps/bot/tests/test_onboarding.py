@@ -60,6 +60,7 @@ from onboarding import (
 from persistence import JsonPersistence
 from text import (
     admin_access_error_message,
+    event_creation_error_message,
     group_only_command_message,
     guest_list_success_message,
     kick_failed_message,
@@ -2664,6 +2665,129 @@ class TestImmediatePersistence:
             assert seen == [{}]
             assert errors == []
             live_bot.send.assert_awaited_once()
+
+    async def back_off(self, app, path):
+        # A failed periodic save leaves the store inside its 5 s retry window.
+        fail_writes(app.persistence, 1)
+        app.chat_data[CHAT_ID]["touched"] = True
+        app.mark_data_for_update_persistence(chat_ids=CHAT_ID)
+        await app.update_persistence()
+        assert app.persistence.last_commit_failed is True
+        assert list(await stored_pending(path)) == [7]
+
+    async def test_whois_is_saved_inside_the_retry_window(
+        self, tmp_path, live_bot, replies
+    ):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            await self.back_off(app, path)
+            errors.clear()
+            update = whois_update()
+            context = CallbackContext.from_update(update, app)
+            seen = []
+
+            async def reply(text):
+                seen.append(await stored_pending(path))
+
+            replies.html.side_effect = reply
+
+            await whois_reply_command(update, context)
+
+            assert seen == [{}]
+            assert app.persistence.last_commit_failed is False
+            assert errors == []
+
+    async def test_guestlist_is_saved_inside_the_retry_window(
+        self, tmp_path, admin, live_bot, replies
+    ):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            await self.back_off(app, path)
+            errors.clear()
+            update = admin_command("/guestlist Guest", text_mentions=[("Guest", GUEST)])
+            context = CallbackContext.from_update(update, app)
+            seen = []
+
+            async def reply(text):
+                seen.append(await stored_pending(path))
+
+            replies.html.side_effect = reply
+
+            await guest_list_command(update, context)
+
+            assert seen == [{}]
+            assert app.persistence.last_commit_failed is False
+            assert errors == []
+            live_bot.send.assert_awaited_once()
+
+    async def test_whois_is_not_thanked_when_the_save_fails(
+        self, tmp_path, live_bot, replies, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            fail_writes(app.persistence)
+            logger = mocker.patch.object(onboarding, "logger")
+            update = whois_update()
+            context = CallbackContext.from_update(update, app)
+
+            await whois_reply_command(update, context)
+
+            replies.html.assert_not_awaited()
+            replies.text.assert_not_awaited()
+            live_bot.send.assert_not_awaited()
+            assert 7 not in app.chat_data[CHAT_ID][PENDING_KEY]
+            assert member_jobs(app) == ()
+            assert app.persistence.last_commit_failed is True
+            assert list(await stored_pending(path)) == [7]
+            logger.error.assert_called_once()
+            assert await onboarding._persist_now(context, CHAT_ID, 7) is False
+            assert list(await stored_pending(path)) == [7]
+
+    async def test_guestlist_reports_a_failed_save(
+        self, tmp_path, admin, live_bot, replies, mocker
+    ):
+        path = tmp_path / "bot_state.json"
+        async with job_app(path) as (app, errors):
+            await self.seed(app, path)
+            fail_writes(app.persistence)
+            logger = mocker.patch.object(onboarding, "logger")
+            update = admin_command("/guestlist Guest", text_mentions=[("Guest", GUEST)])
+            context = CallbackContext.from_update(update, app)
+
+            await guest_list_command(update, context)
+
+            replies.html.assert_not_awaited()
+            replies.text.assert_awaited_once_with(event_creation_error_message)
+            live_bot.send.assert_not_awaited()
+            assert [
+                call.kwargs["message_id"] for call in live_bot.delete.await_args_list
+            ] == [11]
+            assert 7 not in app.chat_data[CHAT_ID][PENDING_KEY]
+            assert app.persistence.last_commit_failed is True
+            assert list(await stored_pending(path)) == [7]
+            logger.error.assert_called_once()
+
+    async def test_without_json_persistence_nothing_is_saved(self):
+        context = SimpleNamespace(application=SimpleNamespace(persistence=None))
+
+        assert await onboarding._persist_now(context, CHAT_ID, 7) is True
+
+
+def fail_writes(store, times=math.inf):
+    real_write = store._write_atomic
+    failures = []
+
+    def write(payload):
+        if len(failures) < times:
+            failures.append(payload)
+            raise OSError(5, "x")
+        real_write(payload)
+
+    store._write_atomic = write
+    return failures
 
 
 def left_update(member, chat=None):

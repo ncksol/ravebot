@@ -1403,6 +1403,80 @@ class TestCommit:
         assert _read_state(path)["bot_data"] == {"k": 1}
         assert store.last_commit_failed is False
 
+    async def test_save_now_ignores_retry_window(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        calls = _counting(store, fail_on=(1,))
+        fake_time = mocker.patch.object(persistence, "time")
+        logger = mocker.patch.object(persistence, "logger")
+        fake_time.monotonic.return_value = 1000.0
+        with pytest.raises(OSError):
+            await store.update_bot_data({"k": 1})
+        fake_time.monotonic.return_value = 1001.0
+        await store.update_bot_data({"k": 2})
+        assert len(calls) == 1
+
+        assert await store.save_now() is True
+
+        assert len(calls) == 2
+        assert _read_state(path)["bot_data"] == {"k": 2}
+        assert store.last_commit_failed is False
+        assert not any(
+            "Final state write failed" in call.args[0]
+            for call in logger.error.call_args_list
+        )
+
+    async def test_save_now_reports_a_failed_write(self, tmp_path, mocker):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        before = path.read_bytes()
+        calls = _counting(store, fail_on=(1, 2))
+        logger = mocker.patch.object(persistence, "logger")
+        store._tree["bot_data"]["k"] = 1
+        store._version += 1
+
+        assert await store.save_now() is False
+
+        assert len(calls) == 1
+        assert path.read_bytes() == before
+        assert store.last_commit_failed is True
+        logger.error.assert_called_once_with("State write failed: OSError")
+        assert await store.save_now() is False
+        assert len(calls) == 2
+
+    async def test_save_now_without_changes_is_true_and_writes_nothing(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        calls = _counting(store)
+
+        assert await store.save_now() is True
+
+        assert calls == []
+
+    async def test_save_now_waits_for_a_write_in_flight(self, tmp_path):
+        path = tmp_path / "bot_state.json"
+        store = await _loaded_store(path, {"k": 0})
+        real_write = store._write_atomic
+        started = threading.Event()
+        release = threading.Event()
+
+        def gated(payload):
+            started.set()
+            assert release.wait(5)
+            real_write(payload)
+
+        store._write_atomic = gated
+        update = asyncio.create_task(store.update_bot_data({"k": 1}))
+        assert await asyncio.to_thread(started.wait, 5)
+        save = asyncio.create_task(store.save_now())
+        await asyncio.sleep(0.05)
+        assert not save.done()
+        release.set()
+
+        assert await save is True
+        await update
+        assert _read_state(path)["bot_data"] == {"k": 1}
+
     @pytest.mark.parametrize("stage", ["write", "fsync", "replace"])
     def test_atomic_write_cleans_temp_on_error(self, tmp_path, mocker, stage):
         path = tmp_path / "bot_state.json"
