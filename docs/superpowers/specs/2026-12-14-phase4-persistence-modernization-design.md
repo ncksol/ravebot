@@ -155,7 +155,7 @@ Revision 2 was approved and built as written, except for the changes below. Text
 
 **Runtime** (§6, §7):
 - `main.py`: a cached timestamp that can't be converted counts as stale. Message sizing replaces unpaired surrogates. `/status` and `update_announcement` tolerate a malformed `announcement_id` or `last_announcement_update`, and `/status` HTML-escapes what it shows.
-- `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` go through one shared `healthcheck.canonical_path` (directory `realpath`, file name kept), which `JsonPersistence` and the heartbeat use too, and are refused when their canonical or lexical (`abspath`) forms match under `normcase` (§6.2). `healthcheck.is_fresh` accepts only a regular file (§7.3).
+- `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` go through one shared `healthcheck.canonical_path` (directory `realpath`, file name kept), which `JsonPersistence` and the heartbeat use too. Directory spellings (`x/`, `x/.`, `x/..`) and empty paths are refused. The two are refused when their canonical or lexical (`abspath`) forms match under `normcase`, when they are case-folded names in one directory, or when both exist and `os.path.samefile` says they are one file (§6.2). `healthcheck.is_fresh` accepts only a regular file (§7.3).
 - The Dockerfile copies named runtime files only (§7.2).
 
 ## 1. Intent, goals, non-goals, anti-goals and constraints
@@ -1560,13 +1560,18 @@ def heartbeat_path() -> str:
 def canonical_path(path) -> str:
     # (Rev 2.1) realpath on the directory only, with no abspath first, so `link/..`
     # follows `link` as the kernel does and a symlinked file name is kept.
-    directory, name = os.path.split(os.fspath(path))
-    if name in ("", os.curdir, os.pardir):
-        return os.path.realpath(path)
+    raw = os.fspath(path)
+    if not raw.strip():
+        raise ValueError("The path is empty")
+    directory, name = os.path.split(raw)
+    separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if raw.endswith(separators) or name in ("", os.curdir, os.pardir):
+        raise ValueError("The path names a directory, not a file")
     return os.path.join(os.path.realpath(directory or os.curdir), name)
 ```
 
 - **No import-time side effects.** These are functions, not constants. `tempfile.gettempdir()` probes the filesystem on first call, so it isn't called at import.
+- (Rev 2.1) **Only file spellings.** `canonical_path` raises `ValueError` for an empty or blank path, a trailing `os.sep` or `os.altsep`, and a last part of `.` or `..`, before `realpath` runs. So `README.md/` can't become the file `README.md`, and `link/.` can't step past the symlink refusal on load. `healthcheck.main()` returns 1 for such a `HEALTHCHECK_FILE` instead of raising.
 
 `PersistenceConfiguration` (after `AnnouncementConfiguration`):
 
@@ -1584,14 +1589,36 @@ class PersistenceConfiguration:
     raw_healthcheck_file = (
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
-    path = canonical_path(raw_path)
-    healthcheck_file = canonical_path(raw_healthcheck_file)
-    if os.path.normcase(path) == os.path.normcase(healthcheck_file) or (
-        os.path.normcase(os.path.abspath(raw_path))
-        == os.path.normcase(os.path.abspath(raw_healthcheck_file))
-    ):
+    path = _file_path("PERSISTENCE_PATH", raw_path)
+    healthcheck_file = _file_path("HEALTHCHECK_FILE", raw_healthcheck_file)
+    if _may_be_one_file(path, raw_path, healthcheck_file, raw_healthcheck_file):
         raise ValueError("PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files")
     del require_mount_value, raw_path, raw_healthcheck_file
+```
+
+(Rev 2.1) The two module-level helpers before the configuration classes:
+
+```python
+def _file_path(name: str, raw: str) -> str:
+    try:
+        return canonical_path(raw)
+    except ValueError:
+        raise ValueError(f"{name} must name a file, not a directory") from None
+
+
+def _may_be_one_file(path: str, raw: str, other: str, raw_other: str) -> bool:
+    if os.path.normcase(path) == os.path.normcase(other):
+        return True
+    if os.path.normcase(os.path.abspath(raw)) == os.path.normcase(os.path.abspath(raw_other)):
+        return True
+    directory, name = os.path.split(path)
+    other_directory, other_name = os.path.split(other)
+    if (
+        os.path.normcase(directory) == os.path.normcase(other_directory)
+        and name.casefold() == other_name.casefold()
+    ):
+        return True
+    return os.path.exists(path) and os.path.exists(other) and os.path.samefile(path, other)
 ```
 
 - **`path`.**
@@ -1603,6 +1630,9 @@ class PersistenceConfiguration:
   - (Rev 2.1) Both are also passed through `os.path.normcase`, so `bot_state.json` and `BOT_STATE.JSON` count as the same file on Windows.
   - (Rev 2.1) **One canonical form.** `healthcheck.canonical_path` resolves the directory with `realpath` and keeps the file name, with no `abspath` first: `abspath` would collapse `link/..` before following `link`, while the kernel follows `link` first. `settings` stores the canonical `path` and `healthcheck_file`, and `JsonPersistence.filepath` and `healthcheck.heartbeat_path()` use the same helper, so the file each one opens is the one that was compared. On POSIX, with `/base/link -> /other/subdir`, `/base/link/../hb` is `/other/hb` everywhere.
   - (Rev 2.1) The lexical forms (`normcase(abspath(raw))`) must differ too. `/base/link/../hb` next to a heartbeat at `/base/hb` is two files on POSIX, but it reads as one, so it is refused rather than left to the reader.
+  - (Rev 2.1) **Case-folded names in one directory clash on every OS.** When the canonical directories are equal under `normcase`, names equal under `str.casefold()` are refused on POSIX too, because a case-insensitive mount such as Azure Files over SMB makes `hb` and `HB` one file there.
+  - (Rev 2.1) **Other names for an existing file.** When both canonical paths exist, `os.path.samefile` must be false, which catches hard links and Windows 8.3 short names such as `BOT_ST~1.JSO`. `os.path.exists` hides errors, so `samefile` only runs when both paths could be stat'ed; if one vanishes in between, its `OSError` stops startup.
+  - (Rev 2.1) A path that names a directory raises `"PERSISTENCE_PATH must name a file, not a directory"` (or the same for `HEALTHCHECK_FILE`), with the `canonical_path` error suppressed.
 - **`healthcheck_file` and `healthcheck.py` agree** in the container. The image doesn't contain `.env`, because `.dockerignore` excludes `.env` and `.env.*`. So there both read only the process environment:
   - `settings` merges `.env` with `os.environ`, with `os.environ` taking precedence (`settings.py:5-8`);
   - `healthcheck.heartbeat_path()` reads `os.environ` only.
@@ -1791,11 +1821,11 @@ MAX_FUTURE_SKEW_SECONDS = 30
 
 def default_heartbeat_file() -> str: ...   # §6.2: "/tmp/ravebot-heartbeat" on POSIX; tempfile.gettempdir() on Windows (lazy)
 def heartbeat_path() -> str: ...           # canonical_path(os.environ HEALTHCHECK_FILE (stripped) or default_heartbeat_file())
-def canonical_path(path) -> str: ...       # §6.2 (Rev 2.1): realpath of the directory + the file name; no abspath first
+def canonical_path(path) -> str: ...       # §6.2 (Rev 2.1): realpath of the directory + the file name; no abspath first; ValueError for a directory spelling
 def write_heartbeat(path: str) -> None: ...  # atomic: mkstemp in the same dir, write str(time.time()), close, os.replace; no fsync
 def remove_heartbeat(path: str) -> None: ... # os.remove; FileNotFoundError suppressed; other OSError -> logging.getLogger("utils.healthcheck").warning(type name)
 def is_fresh(path: str, *, max_age: float = MAX_AGE_SECONDS, now: float | None = None) -> bool: ...
-def main() -> int: ...                       # 0 if is_fresh(heartbeat_path()) else 1
+def main() -> int: ...                       # 0 if is_fresh(heartbeat_path()) else 1; (Rev 2.1) 1 if heartbeat_path() raises ValueError
 if __name__ == "__main__":
     sys.exit(main())
 ```
@@ -2132,6 +2162,8 @@ All new and changed tests live under `apps/bot/tests/`. No test may write to the
   - `"ture"` raises;
   - `PERSISTENCE_PATH` and `HEALTHCHECK_FILE` resolving to the same file (`tmp_path/x` and `tmp_path/./x`) raise `"PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"`;
   - (Rev 2.1) POSIX, with `base/link -> other/subdir`: `base/link/../hb` next to a heartbeat at `base/hb` is refused (the lexical forms match), and `base/link/../bot_state.json` is stored as `other/bot_state.json`, equal to `JsonPersistence(raw).filepath`.
+  - (Rev 2.1) `test_same_directory_names_that_differ_only_in_case_clash` on every OS (`bot_state.json`/`BOT_STATE.JSON` and `straße`/`STRASSE`); `test_names_differing_in_case_in_different_directories_are_allowed`; `test_two_names_for_one_existing_file_clash` (a hard link); `test_persistence_paths_must_name_a_file` for each variable with a trailing `os.sep`, `/`, `/.` and `/..` after an existing file.
+  - (Rev 2.1) `test_healthcheck.py`: `test_canonical_path_refuses_a_directory_spelling` (empty, blank, trailing separators, `.` and `..`), and `test_main_fails_cleanly_on_a_directory_spelling` returns 1.
 
 **Protected tests** (`test_ra.py`, `test_dice.py`, `test_events_calendar.py`, `test_utils.py`) are unchanged and must pass as they are on PTB 22.6. They did in recon.
 

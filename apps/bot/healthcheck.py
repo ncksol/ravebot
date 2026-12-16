@@ -20,16 +20,22 @@ def default_heartbeat_file() -> str:
 
 
 def canonical_path(path: "str | os.PathLike[str]") -> str:
-    """The absolute path the OS opens for ``path``.
+    """The absolute path the OS opens for the file ``path``.
 
     The directory is resolved with ``realpath`` without a lexical ``abspath``
     first, so ``link/..`` follows ``link`` the way the kernel does. The file
     name is kept, so a symlinked file is still seen as a symlink.
+
+    Raises ``ValueError`` for an empty path or one that names a directory:
+    a trailing separator, or a last part of ``.`` or ``..``.
     """
     raw = os.fspath(path)
+    if not raw.strip():
+        raise ValueError("The path is empty")
     directory, name = os.path.split(raw)
-    if name in ("", os.curdir, os.pardir):
-        return os.path.realpath(raw)
+    separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if raw.endswith(separators) or name in ("", os.curdir, os.pardir):
+        raise ValueError("The path names a directory, not a file")
     return os.path.join(os.path.realpath(directory or os.curdir), name)
 
 
@@ -76,7 +82,11 @@ def is_fresh(
 
 
 def main() -> int:
-    return 0 if is_fresh(heartbeat_path()) else 1
+    try:
+        path = heartbeat_path()
+    except ValueError:
+        return 1
+    return 0 if is_fresh(path) else 1
 
 
 if __name__ == "__main__":

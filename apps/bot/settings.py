@@ -35,6 +35,36 @@ def _parse_int_env(
     return value
 
 
+def _file_path(name: str, raw: str) -> str:
+    try:
+        return canonical_path(raw)
+    except ValueError:
+        raise ValueError(f"{name} must name a file, not a directory") from None
+
+
+def _may_be_one_file(path: str, raw: str, other: str, raw_other: str) -> bool:
+    """Whether two configured paths could open the same file."""
+    if os.path.normcase(path) == os.path.normcase(other):
+        return True
+    if os.path.normcase(os.path.abspath(raw)) == os.path.normcase(
+        os.path.abspath(raw_other)
+    ):
+        return True
+    # A case-insensitive mount, such as Azure Files over SMB, can make two
+    # names in one directory one file on any OS.
+    directory, name = os.path.split(path)
+    other_directory, other_name = os.path.split(other)
+    if (
+        os.path.normcase(directory) == os.path.normcase(other_directory)
+        and name.casefold() == other_name.casefold()
+    ):
+        return True
+    # Hard links and Windows short names are other names for an existing file.
+    return (
+        os.path.exists(path) and os.path.exists(other) and os.path.samefile(path, other)
+    )
+
+
 class RAConfiguration:
     query_template_path = config_env["RA_QUERY_TEMPLATE_PATH"]
 
@@ -111,13 +141,11 @@ class PersistenceConfiguration:
         config_env.get("HEALTHCHECK_FILE") or ""
     ).strip() or default_heartbeat_file()
     # The same canonical form that JsonPersistence and the heartbeat use, plus
-    # a lexical check so two spellings that look like one file are refused too.
-    path = canonical_path(raw_path)
-    healthcheck_file = canonical_path(raw_healthcheck_file)
-    if os.path.normcase(path) == os.path.normcase(healthcheck_file) or (
-        os.path.normcase(os.path.abspath(raw_path))
-        == os.path.normcase(os.path.abspath(raw_healthcheck_file))
-    ):
+    # lexical, case-folded and same-file checks, so two spellings that may be
+    # one file are refused too.
+    path = _file_path("PERSISTENCE_PATH", raw_path)
+    healthcheck_file = _file_path("HEALTHCHECK_FILE", raw_healthcheck_file)
+    if _may_be_one_file(path, raw_path, healthcheck_file, raw_healthcheck_file):
         raise ValueError(
             "PERSISTENCE_PATH and HEALTHCHECK_FILE must be different files"
         )

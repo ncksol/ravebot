@@ -118,9 +118,28 @@ def test_canonical_path_is_absolute(monkeypatch, tmp_path):
     assert healthcheck.canonical_path("hb") == os.path.join(
         os.path.realpath(tmp_path), "hb"
     )
-    assert healthcheck.canonical_path(str(tmp_path / "a" / "..")) == (
-        os.path.realpath(tmp_path)
+    assert healthcheck.canonical_path(str(tmp_path / "a" / ".." / "hb")) == (
+        os.path.join(os.path.realpath(tmp_path), "hb")
     )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["", "   ", "f" + os.sep, "f/", "f" + os.sep + ".", "f" + os.sep + "..", ".", ".."],
+    ids=["empty", "blank", "sep", "slash", "dot", "dotdot", "bare-dot", "bare-dotdot"],
+)
+def test_canonical_path_refuses_a_directory_spelling(monkeypatch, tmp_path, spelling):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f").write_text("x")
+
+    with pytest.raises(ValueError):
+        healthcheck.canonical_path(spelling)
+
+
+def test_main_fails_cleanly_on_a_directory_spelling(monkeypatch, tmp_path):
+    monkeypatch.setenv("HEALTHCHECK_FILE", str(tmp_path) + os.sep)
+
+    assert healthcheck.main() == 1
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX follows a symlink before ..")

@@ -280,15 +280,66 @@ def test_persistence_paths_resolve_relative_to_cwd(monkeypatch, tmp_path):
         )
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows paths ignore case")
-def test_persistence_and_heartbeat_paths_differing_in_case_clash(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("bot_state.json", "BOT_STATE.JSON"), ("straße", "STRASSE")],
+    ids=["ascii", "casefold"],
+)
+def test_same_directory_names_that_differ_only_in_case_clash(
+    monkeypatch, tmp_path, first, second
+):
     env = {
-        "PERSISTENCE_PATH": str(tmp_path / "bot_state.json"),
-        "HEALTHCHECK_FILE": str(tmp_path / "BOT_STATE.JSON"),
+        "PERSISTENCE_PATH": str(tmp_path / first),
+        "HEALTHCHECK_FILE": str(tmp_path / second),
     }
 
     with pytest.raises(ValueError, match="must be different files"):
         reload_settings(monkeypatch, env=env)
+
+
+def test_names_differing_in_case_in_different_directories_are_allowed(
+    monkeypatch, tmp_path
+):
+    settings = reload_settings(
+        monkeypatch,
+        env={
+            "PERSISTENCE_PATH": str(tmp_path / "a" / "hb"),
+            "HEALTHCHECK_FILE": str(tmp_path / "b" / "HB"),
+        },
+    )
+
+    assert settings.PersistenceConfiguration.path.endswith("hb")
+
+
+def test_two_names_for_one_existing_file_clash(monkeypatch, tmp_path):
+    first = tmp_path / "state"
+    first.write_text("{}")
+    second = tmp_path / "other-name"
+    try:
+        os.link(first, second)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links are not available")
+    env = {"PERSISTENCE_PATH": str(first), "HEALTHCHECK_FILE": str(second)}
+
+    with pytest.raises(ValueError, match="must be different files"):
+        reload_settings(monkeypatch, env=env)
+
+
+@pytest.mark.parametrize("name", ["PERSISTENCE_PATH", "HEALTHCHECK_FILE"])
+@pytest.mark.parametrize(
+    "suffix",
+    [os.sep, "/", os.sep + ".", os.sep + ".."],
+    ids=["sep", "slash", ".", ".."],
+)
+def test_persistence_paths_must_name_a_file(monkeypatch, tmp_path, name, suffix):
+    existing = tmp_path / "README.md"
+    existing.write_text("x")
+
+    with pytest.raises(ValueError) as exc:
+        reload_settings(monkeypatch, env={name: str(existing) + suffix})
+
+    assert str(exc.value) == f"{name} must name a file, not a directory"
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
 
 
 def test_persistence_and_heartbeat_paths_through_a_symlink_clash(monkeypatch, tmp_path):
